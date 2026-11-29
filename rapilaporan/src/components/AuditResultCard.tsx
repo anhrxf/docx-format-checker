@@ -1,0 +1,165 @@
+"use client";
+
+import {
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Sparkles,
+  Download,
+  Loader2,
+  FileText,
+} from "lucide-react";
+import { AuditReport } from "@/types/format";
+
+interface AuditResultCardProps {
+  report: AuditReport;
+  fixing: boolean;
+  fixedDone: boolean;
+  onAutoFix: () => void;
+}
+
+export function AuditResultCard({
+  report,
+  fixing,
+  fixedDone,
+  onAutoFix,
+}: AuditResultCardProps) {
+  const scoreColor =
+    report.score >= 80
+      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+      : report.score >= 50
+      ? "text-amber-700 bg-amber-50 border-amber-200"
+      : "text-rose-700 bg-rose-50 border-rose-200";
+
+  const hasFixableIssues = report.issues.some((i) => i.autoFixable);
+
+  return (
+    <div className="space-y-4">
+      {/* Kartu Skor */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
+              <FileText className="h-4 w-4 text-indigo-600" />
+              <span className="truncate">{report.fileName}</span>
+            </div>
+            <h2 className="mt-1 text-lg font-bold text-slate-900">Hasil Audit Format</h2>
+            <p className="text-xs text-slate-500">
+              {report.passedChecks} dari {report.totalChecks} kriteria utama terpenuhi ·{" "}
+              {report.stats.paragraphCount} paragraf diperiksa
+            </p>
+          </div>
+
+          <div className={`rounded-2xl border px-4 py-2.5 text-center ${scoreColor}`}>
+            <p className="text-2xl font-extrabold leading-none">{report.score}%</p>
+            <p className="mt-1 text-[11px] font-semibold uppercase tracking-wide">Skor Format</p>
+          </div>
+        </div>
+
+        {/* Ringkasan Deteksi */}
+        <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-3">
+          <div>
+            <span className="text-slate-500">Kertas</span>
+            <p className="font-semibold text-slate-900">{report.stats.detectedPaper}</p>
+          </div>
+          <div>
+            <span className="text-slate-500">Margin (A-Ki-Ka-B)</span>
+            <p className="font-semibold text-slate-900">
+              {report.stats.detectedMarginsCm
+                ? `${report.stats.detectedMarginsCm.top}-${report.stats.detectedMarginsCm.left}-${report.stats.detectedMarginsCm.right}-${report.stats.detectedMarginsCm.bottom} cm`
+                : "Tidak terdeteksi"}
+            </p>
+          </div>
+          <div className="col-span-2 sm:col-span-1">
+            <span className="text-slate-500">Font Terdeteksi</span>
+            <p className="truncate font-semibold text-slate-900">
+              {report.stats.detectedFonts.join(", ") || "-"}
+            </p>
+          </div>
+        </div>
+
+        {/* Tombol Auto-Fix */}
+        {hasFixableIssues && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-100 bg-indigo-50/70 p-3.5">
+            <div className="text-xs text-indigo-950">
+              <p className="font-semibold">Perbaiki otomatis dalam 1 klik</p>
+              <p className="text-indigo-700">
+                File asli aman—hasil perbaikan diunduh sebagai file `.docx` baru.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={fixing}
+              onClick={onAutoFix}
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {fixing ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Merapikan...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  Auto-Rapikan & Unduh
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {fixedDone && (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
+            <Download className="h-4 w-4 shrink-0" />
+            File hasil perbaikan berhasil diunduh! Coba buka di Word untuk pengecekan akhir.
+          </div>
+        )}
+      </div>
+
+      {/* Daftar Temuan */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <h3 className="mb-3 text-sm font-semibold text-slate-900">
+          Daftar Temuan ({report.issues.length})
+        </h3>
+
+        {report.issues.length === 0 ? (
+          <div className="flex items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
+            <div>
+              <p className="font-semibold">Format dokumen sudah rapi!</p>
+              <p className="text-xs text-emerald-700">
+                Semua kriteria kertas, margin, font, dan spasi sesuai dengan aturan yang dipilih.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <ul className="space-y-2.5">
+            {report.issues.map((issue) => (
+              <li
+                key={issue.id}
+                className="flex items-start gap-3 rounded-xl border border-slate-200 p-3.5"
+              >
+                {issue.severity === "error" ? (
+                  <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-500" />
+                ) : (
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-slate-900">{issue.title}</p>
+                    {issue.autoFixable && (
+                      <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                        Auto-Fix
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-600">{issue.detail}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
