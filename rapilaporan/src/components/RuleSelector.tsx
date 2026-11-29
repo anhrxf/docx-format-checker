@@ -141,7 +141,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
   };
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="mb-3 flex items-center justify-between">
         <div>
           <h2 className="text-base font-semibold text-slate-900">1. Pilih Aturan Format</h2>

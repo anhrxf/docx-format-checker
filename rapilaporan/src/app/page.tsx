@@ -107,7 +107,7 @@ export default function HomePage() {
         {/* Grid Utama */}
         <div className="grid gap-6 lg:grid-cols-12">
           {/* Kolom Kiri: Aturan & Upload */}
-          <div className="space-y-5 lg:col-span-5">
+          <div className="min-w-0 space-y-5 lg:col-span-5">
             <RuleSelector rule={rule} onChange={handleRuleChange} />
 
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -168,7 +168,7 @@ export default function HomePage() {
           </div>
 
           {/* Kolom Kanan: Hasil Audit */}
-          <div className="lg:col-span-7">
+          <div className="min-w-0 lg:col-span-7">
             {loading ? (
               <div className="flex h-64 flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-8 text-slate-500 shadow-sm">
                 <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
