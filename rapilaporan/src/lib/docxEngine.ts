@@ -376,8 +376,12 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
       const hasThemeColor = Boolean(colorEl && getWAttr(colorEl, "themeColor"));
       const isNonBlack =
         hasThemeColor || Boolean(colorVal && colorVal !== "000000" && colorVal !== "AUTO" && colorVal !== "1A1A1A");
+      const indEl = pPr ? getDirectChild(pPr, "ind") : null;
+      const leftCm = indEl && getWAttr(indEl, "left") ? twipsToCm(Number(getWAttr(indEl, "left"))) : 0;
+      const expectedLeftCm = role === "h1" ? 0 : role === "h2" ? 0.5 : 1.0;
+      const badIndent = Math.abs(leftCm - expectedLeftCm) > 0.15;
 
-      if (!hasOutline || !hasKeepNext || Math.abs(effPt - targetPt) > 0.5 || isNonBlack) {
+      if (!hasOutline || !hasKeepNext || Math.abs(effPt - targetPt) > 0.5 || isNonBlack || badIndent) {
         unformattedHeadings++;
       }
     }
@@ -639,8 +643,16 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(spacing, "line", targetLine);
       setWAttr(spacing, "lineRule", "auto");
 
-      const ind = getDirectChild(pPr, "ind");
-      if (ind) pPr.removeChild(ind);
+      const existingInd = getDirectChild(pPr, "ind");
+      if (role === "h1") {
+        if (existingInd) pPr.removeChild(existingInd);
+      } else {
+        const ind = existingInd ?? getOrCreateChild(docXml, pPr, "ind");
+        removeWAttr(ind, "firstLine");
+        removeWAttr(ind, "hanging");
+        const leftCm = role === "h2" ? 0.5 : 1.0;
+        setWAttr(ind, "left", String(cmToTwips(leftCm)));
+      }
 
       for (const r of runs) {
         applyRunFormatting(docXml, r, rule.fontFamily, sizePt, {
@@ -716,11 +728,14 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     const stylesXml = parser.parseFromString(await stylesEntry.async("text"), "application/xml");
     const styles = Array.from(stylesXml.getElementsByTagNameNS(W_NS, "style"));
 
-    const styleConfig: Record<string, { pt: number; bold: boolean; black: boolean; center?: boolean }> = {
+    const styleConfig: Record<
+      string,
+      { pt: number; bold: boolean; black: boolean; center?: boolean; leftCm?: number }
+    > = {
       Normal: { pt: rule.fontSizePt, bold: false, black: true },
-      Heading1: { pt: rule.headings.h1Pt, bold: true, black: true, center: rule.headings.h1Center },
-      Heading2: { pt: rule.headings.h2Pt, bold: true, black: true, center: false },
-      Heading3: { pt: rule.headings.h3Pt, bold: true, black: true, center: false },
+      Heading1: { pt: rule.headings.h1Pt, bold: true, black: true, center: rule.headings.h1Center, leftCm: 0 },
+      Heading2: { pt: rule.headings.h2Pt, bold: true, black: true, center: false, leftCm: 0.5 },
+      Heading3: { pt: rule.headings.h3Pt, bold: true, black: true, center: false, leftCm: 1.0 },
     };
 
     for (const s of styles) {
@@ -750,6 +765,12 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(spacing, "after", bodyAfterTwips);
       if (typeof cfg.center === "boolean") {
         setWAttr(getOrCreateChild(stylesXml, pPr, "jc"), "val", cfg.center ? "center" : "left");
+      }
+      if (typeof cfg.leftCm === "number") {
+        const ind = getOrCreateChild(stylesXml, pPr, "ind");
+        removeWAttr(ind, "firstLine");
+        removeWAttr(ind, "hanging");
+        setWAttr(ind, "left", String(cmToTwips(cfg.leftCm)));
       }
     }
     zip.file("word/styles.xml", serializer.serializeToString(stylesXml));
