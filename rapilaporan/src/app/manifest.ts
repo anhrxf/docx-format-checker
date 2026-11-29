@@ -6,14 +6,15 @@ export default function manifest(): MetadataRoute.Manifest {
     short_name: "RapiLaporan",
     description: "Audit dan rapikan otomatis format file .docx skripsi atau laporan langsung di browser.",
     start_url: "/",
+    scope: "/",
     display: "standalone",
     background_color: "#f8fafc",
     theme_color: "#4f46e5",
     icons: [
       {
-        src: "/favicon.ico",
-        sizes: "any",
-        type: "image/x-icon",
+        src: "/icon",
+        sizes: "512x512",
+        type: "image/png",
       },
     ],
   };
