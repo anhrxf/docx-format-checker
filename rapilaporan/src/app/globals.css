@@ -4,15 +4,9 @@
   color-scheme: light;
 }
 
+html,
 body {
   background-color: #f8fafc;
   color: #0f172a;
-}
-
-@media (max-width: 768px) {
-  input,
-  select,
-  textarea {
-    font-size: 16px !important;
-  }
+  touch-action: manipulation;
 }

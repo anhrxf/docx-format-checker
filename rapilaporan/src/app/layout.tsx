@@ -8,12 +8,18 @@ export const metadata: Metadata = {
   title: "RapiLaporan — Cek & Rapikan Format Dokumen Akademik",
   description:
     "Audit dan perbaiki otomatis margin, kertas A4, font, serta spasi file .docx skripsi atau laporan langsung di browser.",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "RapiLaporan",
+  },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
+  userScalable: false,
 };
 
 export default function RootLayout({

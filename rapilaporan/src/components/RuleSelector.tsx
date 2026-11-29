@@ -42,10 +42,23 @@ function saveCustomPresets(next: FormatRule[]) {
   listeners.forEach((l) => l());
 }
 
+type MarginDraft = Record<keyof FormatRule["marginsCm"], string>;
+
+function toMarginDraft(m: FormatRule["marginsCm"]): MarginDraft {
+  return {
+    top: String(m.top),
+    left: String(m.left),
+    right: String(m.right),
+    bottom: String(m.bottom),
+  };
+}
+
 export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
   const [showCustom, setShowCustom] = useState(false);
   const [category, setCategory] = useState<Category>("Semua");
   const [customName, setCustomName] = useState("");
+  const [marginDraft, setMarginDraft] = useState<MarginDraft>(() => toMarginDraft(rule.marginsCm));
+  const [fontSizeDraft, setFontSizeDraft] = useState<string>(() => String(rule.fontSizePt));
 
   const savedPresets = useSyncExternalStore(
     subscribeCustomPresets,
@@ -55,19 +68,53 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
 
   const allPresets = [...savedPresets, ...FORMAT_PRESETS];
   const filteredPresets =
-    category === "Semua"
-      ? allPresets
-      : allPresets.filter((p) => p.badge === category);
+    category === "Semua" ? allPresets : allPresets.filter((p) => p.badge === category);
 
-  const updateMargin = (side: keyof FormatRule["marginsCm"], raw: string) => {
-    const val = parseFloat(raw);
-    if (Number.isNaN(val) || val < 0) return;
-    onChange({
-      ...rule,
-      id: "custom",
-      name: "Aturan Custom",
-      marginsCm: { ...rule.marginsCm, [side]: val },
-    });
+  const selectPreset = (preset: FormatRule) => {
+    onChange(preset);
+    setMarginDraft(toMarginDraft(preset.marginsCm));
+    setFontSizeDraft(String(preset.fontSizePt));
+    setShowCustom(false);
+  };
+
+  const handleToggleCustom = () => {
+    if (!showCustom) {
+      setMarginDraft(toMarginDraft(rule.marginsCm));
+      setFontSizeDraft(String(rule.fontSizePt));
+    }
+    setShowCustom((prev) => !prev);
+  };
+
+  const handleMarginInput = (side: keyof FormatRule["marginsCm"], raw: string) => {
+    // Izinkan angka, titik, koma, atau kosong saat mengetik di HP
+    const cleaned = raw.replace(/[^0-9.,]/g, "");
+    setMarginDraft((prev) => ({ ...prev, [side]: cleaned }));
+
+    const normalized = cleaned.replace(",", ".");
+    const val = parseFloat(normalized);
+    if (!Number.isNaN(val) && val >= 0.5 && val <= 8) {
+      onChange({
+        ...rule,
+        id: "custom",
+        name: "Aturan Custom",
+        marginsCm: { ...rule.marginsCm, [side]: val },
+      });
+    }
+  };
+
+  const handleFontSizeInput = (raw: string) => {
+    const cleaned = raw.replace(/[^0-9.,]/g, "");
+    setFontSizeDraft(cleaned);
+
+    const val = parseFloat(cleaned.replace(",", "."));
+    if (!Number.isNaN(val) && val >= 8 && val <= 16) {
+      onChange({
+        ...rule,
+        id: "custom",
+        name: "Aturan Custom",
+        fontSizePt: val,
+      });
+    }
   };
 
   const handleSaveCustom = () => {
@@ -90,7 +137,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
   const handleDeleteCustom = (id: string) => {
     const next = savedPresets.filter((p) => p.id !== id);
     saveCustomPresets(next);
-    if (rule.id === id) onChange(FORMAT_PRESETS[0]);
+    if (rule.id === id) selectPreset(FORMAT_PRESETS[0]);
   };
 
   return (
@@ -104,7 +151,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
         </div>
         <button
           type="button"
-          onClick={() => setShowCustom((prev) => !prev)}
+          onClick={handleToggleCustom}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -146,17 +193,11 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
             return (
               <div
                 key={preset.id}
-                onClick={() => {
-                  onChange(preset);
-                  setShowCustom(false);
-                }}
+                onClick={() => selectPreset(preset)}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    onChange(preset);
-                    setShowCustom(false);
-                  }
+                  if (e.key === "Enter" || e.key === " ") selectPreset(preset);
                 }}
                 className={`flex cursor-pointer items-start justify-between rounded-xl border p-3 text-left transition ${
                   active
@@ -170,9 +211,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                     {preset.badge && (
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          active
-                            ? "bg-indigo-600 text-white"
-                            : "bg-slate-100 text-slate-600"
+                          active ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-600"
                         }`}
                       >
                         {preset.badge}
@@ -209,10 +248,11 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
       </div>
 
       <p className="mt-2.5 text-[11px] text-slate-500">
-        Preset kampus bersifat acuan umum; sesuaikan kembali dengan pedoman resmi kampus/penerbit lewat <strong>Atur Manual</strong>.
+        Preset kampus bersifat acuan umum; sesuaikan kembali dengan pedoman resmi kampus/penerbit lewat{" "}
+        <strong>Atur Manual</strong>.
       </p>
 
-      {/* Panel Custom */}
+      {/* Panel Custom (semua input/select memakai text-base = 16px agar anti auto-zoom di HP) */}
       {showCustom && (
         <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -231,13 +271,14 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
               <label key={side} className="block">
                 <span className="text-xs font-medium text-slate-600">{label}</span>
                 <input
-                  type="number"
-                  step="0.1"
-                  min="0.5"
-                  max="8"
-                  value={rule.marginsCm[side]}
-                  onChange={(e) => updateMargin(side, e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  type="text"
+                  inputMode="decimal"
+                  value={marginDraft[side]}
+                  onChange={(e) => handleMarginInput(side, e.target.value)}
+                  onBlur={() =>
+                    setMarginDraft((prev) => ({ ...prev, [side]: String(rule.marginsCm[side]) }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
                 />
               </label>
             ))}
@@ -249,9 +290,14 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
               <select
                 value={rule.paper}
                 onChange={(e) =>
-                  onChange({ ...rule, id: "custom", name: "Aturan Custom", paper: e.target.value as PaperSize })
+                  onChange({
+                    ...rule,
+                    id: "custom",
+                    name: "Aturan Custom",
+                    paper: e.target.value as PaperSize,
+                  })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value="A4">A4</option>
                 <option value="Letter">US Letter</option>
@@ -270,7 +316,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                     columns: Number(e.target.value) as 1 | 2,
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value={1}>1 Kolom</option>
                 <option value={2}>2 Kolom</option>
@@ -289,7 +335,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                     spaceAfterPt: Number(e.target.value),
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value={0}>0 pt (APA/MLA)</option>
                 <option value={4}>4 pt</option>
@@ -304,7 +350,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                 onChange={(e) =>
                   onChange({ ...rule, id: "custom", name: "Aturan Custom", fontFamily: e.target.value })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value="Times New Roman">Times New Roman</option>
                 <option value="Arial">Arial</option>
@@ -316,18 +362,12 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
             <label className="block">
               <span className="text-xs font-medium text-slate-600">Ukuran (pt)</span>
               <input
-                type="number"
-                step="0.5"
-                min="8"
-                max="14"
-                value={rule.fontSizePt}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (!Number.isNaN(val)) {
-                    onChange({ ...rule, id: "custom", name: "Aturan Custom", fontSizePt: val });
-                  }
-                }}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                type="text"
+                inputMode="decimal"
+                value={fontSizeDraft}
+                onChange={(e) => handleFontSizeInput(e.target.value)}
+                onBlur={() => setFontSizeDraft(String(rule.fontSizePt))}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               />
             </label>
 
@@ -343,7 +383,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                     lineSpacing: parseFloat(e.target.value),
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value={1.0}>1.0</option>
                 <option value={1.15}>1.15</option>
@@ -353,23 +393,22 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
             </label>
           </div>
 
-          {/* Simpan Preset Sendiri */}
           <div className="flex gap-2 pt-1">
             <input
               type="text"
               placeholder="Nama preset kampus (mis. Skripsi UNTAR)"
               value={customName}
               onChange={(e) => setCustomName(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+              className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
             <button
               type="button"
               onClick={handleSaveCustom}
               disabled={!customName.trim()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <BookmarkPlus className="h-3.5 w-3.5" />
-              Simpan Preset
+              Simpan
             </button>
           </div>
         </div>
