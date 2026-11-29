@@ -60,7 +60,7 @@ export default function HomePage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = file.name.replace(/\.docx$/i, "_rapi.docx");
+      a.download = file.name.replace(/(_rapi)+\.docx$|\.docx$/i, "_rapi.docx");
       document.body.appendChild(a);
       a.click();
       a.remove();

@@ -61,7 +61,6 @@ function getOrCreateFirstChild(doc: Document, parent: Element, localName: string
   return created;
 }
 
-// Sisipkan elemen di dalam w:pPr sesuai urutan resmi OOXML (keepNext -> tabs -> spacing -> ind -> jc -> outlineLvl)
 const PPR_ORDER = [
   "pStyle",
   "keepNext",
@@ -188,7 +187,6 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
   const outlineVal = getWAttr(outlineEl, "val");
   const firstLine = text.split("\n")[0].trim();
 
-  // Hormati Caption / KeteranganTabel dulu
   if (
     styleId === "caption" ||
     styleId.includes("keterangantabel") ||
@@ -199,7 +197,6 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
     return "caption";
   }
 
-  // Heading 1
   if (
     styleId === "heading1" ||
     styleId === "heading 1" ||
@@ -211,7 +208,6 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
     return "h1";
   }
 
-  // Heading 4: 1.1.1.1 ... atau sub-subbab huruf bold pendek (a. Efisiensi Operasional)
   if (
     styleId === "heading4" ||
     styleId === "heading 4" ||
@@ -222,7 +218,6 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
     return "h4";
   }
 
-  // Heading 3: 2.1.1 ...
   if (
     styleId === "heading3" ||
     styleId === "heading 3" ||
@@ -232,7 +227,6 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
     return "h3";
   }
 
-  // Heading 2: 1.1 ... atau Lampiran A: ...
   if (
     styleId === "heading2" ||
     styleId === "heading 2" ||
@@ -246,7 +240,10 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
   return "body";
 }
 
-function isCenteredOrList(p: Element, text: string): { isCentered: boolean; isList: boolean; hasHanging: boolean } {
+function isCenteredOrList(
+  p: Element,
+  text: string
+): { isCentered: boolean; isList: boolean; hasHanging: boolean } {
   const pPr = getDirectChild(p, "pPr");
   const jc = pPr ? getDirectChild(pPr, "jc") : null;
   const jcVal = (getWAttr(jc, "val") || "").toLowerCase();
@@ -337,7 +334,7 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
   const issues: AuditIssue[] = [];
   const tol = rule.toleranceCm ?? 0.15;
 
-  // 1. Cek Kertas, Margin, & Jumlah Kolom
+  // 1. Cek Kertas, Margin, & Jumlah Kolom (section isi utama = sectPr terakhir)
   const sectPrs = Array.from(docXml.getElementsByTagNameNS(W_NS, "sectPr"));
   let detectedPaper = "Tidak terdeteksi";
   let detectedColumns = 1;
@@ -641,7 +638,6 @@ function applyRunFormatting(
   if (options?.forceBlack) setBlackColor(doc, rPr);
 }
 
-// Ubah <w:tab/> di dalam judul heading menjadi spasi tunggal agar tidak meloncat ke tab stop lama
 function replaceHeadingTabsWithSpace(doc: Document, p: Element) {
   const tabs = Array.from(p.getElementsByTagNameNS(W_NS, "tab"));
   for (const tab of tabs) {
@@ -650,6 +646,55 @@ function replaceHeadingTabsWithSpace(doc: Document, p: Element) {
       t.setAttribute("xml:space", "preserve");
       t.textContent = " ";
       tab.parentNode.replaceChild(t, tab);
+    }
+  }
+}
+
+// Auto-fit semua tabel agar tidak pernah kepotong di preset 2 kolom (IEEE/ACM) maupun margin sempit (LNCS)
+function fitTablesToColumnWidth(doc: Document, rule: FormatRule) {
+  const targetPaper = PAPER_DIMS_TWIPS[rule.paper];
+  const bodyW =
+    targetPaper.w - cmToTwips(rule.marginsCm.left) - cmToTwips(rule.marginsCm.right);
+  const colW =
+    rule.columns === 2
+      ? Math.floor((bodyW - cmToTwips(rule.columnGapCm ?? 0.64)) / 2)
+      : bodyW;
+
+  const tables = Array.from(doc.getElementsByTagNameNS(W_NS, "tbl"));
+  const tableFontPt = rule.columns === 2 ? 8 : rule.fontSizePt <= 10 ? 9 : null;
+
+  for (const tbl of tables) {
+    const tblPr = getOrCreateFirstChild(doc, tbl, "tblPr");
+    const tblW = getDirectChild(tblPr, "tblW");
+    const curW = tblW && getWAttr(tblW, "type") === "dxa" ? Number(getWAttr(tblW, "w") || "0") : 0;
+
+    // Cek apakah tabel perlu di-autofit (mode 2 kolom atau lebar tabel > area cetak)
+    if (rule.columns === 2 || curW === 0 || curW > colW) {
+      const wEl = getOrCreateChild(doc, tblPr, "tblW");
+      setWAttr(wEl, "w", "5000"); // 100% dari lebar kolom (dalam 1/50%)
+      setWAttr(wEl, "type", "pct");
+
+      const layout = getOrCreateChild(doc, tblPr, "tblLayout");
+      setWAttr(layout, "type", "autofit");
+
+      // Lepas lebar fixed dxa di setiap sel agar Word membagi kolom proporsional tanpa terpotong
+      const cells = Array.from(tbl.getElementsByTagNameNS(W_NS, "tc"));
+      for (const tc of cells) {
+        const tcPr = getDirectChild(tc, "tcPr");
+        const tcW = tcPr ? getDirectChild(tcPr, "tcW") : null;
+        if (tcW) {
+          setWAttr(tcW, "w", "0");
+          setWAttr(tcW, "type", "auto");
+        }
+      }
+    }
+
+    // Sesuaikan ukuran font tabel untuk 2 kolom (8pt standar IEEE/ACM) atau preset 10pt (9pt)
+    if (tableFontPt !== null) {
+      const runs = Array.from(tbl.getElementsByTagNameNS(W_NS, "r"));
+      for (const r of runs) {
+        applyRunFormatting(doc, r, rule.fontFamily, tableFontPt);
+      }
     }
   }
 }
@@ -665,10 +710,11 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
   const serializer = new XMLSerializer();
   const docXml = parser.parseFromString(await docEntry.async("text"), "application/xml");
 
-  // 1. Rapikan Kertas (A4/Letter), Margin, dan Kolom (1/2 kolom) di semua sectPr
+  // 1. Rapikan Kertas (A4/Letter), Margin, dan Kolom di semua sectPr
+  // Jika dokumen punya >1 section dan rule.columns === 2, jaga section pertama (Sampul/Daftar Isi) tetap 1 kolom
   const targetPaper = PAPER_DIMS_TWIPS[rule.paper];
   const sectPrs = Array.from(docXml.getElementsByTagNameNS(W_NS, "sectPr"));
-  for (const sectPr of sectPrs) {
+  sectPrs.forEach((sectPr, idx) => {
     const pgSz = getOrCreateChild(docXml, sectPr, "pgSz");
     const isLandscape = getWAttr(pgSz, "orient") === "landscape";
     setWAttr(pgSz, "w", String(isLandscape ? targetPaper.h : targetPaper.w));
@@ -680,14 +726,16 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     setWAttr(pgMar, "left", String(cmToTwips(rule.marginsCm.left)));
     setWAttr(pgMar, "right", String(cmToTwips(rule.marginsCm.right)));
 
+    const isFrontMatterSect = sectPrs.length > 1 && idx === 0;
+    const colsNum = isFrontMatterSect ? 1 : rule.columns;
     const cols = getOrCreateChild(docXml, sectPr, "cols");
-    setWAttr(cols, "num", String(rule.columns));
-    if (rule.columns === 2) {
+    setWAttr(cols, "num", String(colsNum));
+    if (colsNum === 2) {
       setWAttr(cols, "space", String(cmToTwips(rule.columnGapCm ?? 0.64)));
     } else {
       removeWAttr(cols, "space");
     }
-  }
+  });
 
   const targetLine = String(Math.round(rule.lineSpacing * 240));
   const bodyAfterTwips = String(Math.round(rule.spaceAfterPt * 20));
@@ -737,7 +785,6 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
           : rule.headings.h3Pt;
       const jcVal = role === "h1" && rule.headings.h1Center ? "center" : "left";
 
-      // Bersihkan tab stop lama pada heading & ubah <w:tab/> menjadi spasi tunggal
       const oldTabs = getDirectChild(pPr, "tabs");
       if (oldTabs) pPr.removeChild(oldTabs);
       replaceHeadingTabsWithSpace(docXml, p);
@@ -751,7 +798,6 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(spacing, "line", targetLine);
       setWAttr(spacing, "lineRule", "auto");
 
-      // Set <w:ind> eksplisit (left + firstLine="0") agar tidak mewarisi firstLine dari style Normal
       const leftCm = getHeadingLeftCm(role, rule);
       const ind = getOrCreatePPrChild(docXml, pPr, "ind");
       removeWAttr(ind, "hanging");
@@ -788,7 +834,7 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(getOrCreatePPrChild(docXml, pPr, "jc"), "val", "center");
 
       for (const r of runs) {
-        applyRunFormatting(docXml, r, rule.fontFamily, Math.max(9, rule.fontSizePt - 1), {
+        applyRunFormatting(docXml, r, rule.fontFamily, Math.max(8, rule.fontSizePt - 1), {
           forceBold: true,
           forceBlack: true,
         });
@@ -841,9 +887,12 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     }
   }
 
+  // 2. Auto-fit seluruh tabel agar tidak kepotong di preset 2 kolom maupun margin sempit
+  fitTablesToColumnWidth(docXml, rule);
+
   zip.file("word/document.xml", serializer.serializeToString(docXml));
 
-  // 2. Perbarui Normal, Heading1–Heading4 di word/styles.xml
+  // 3. Perbarui Normal & Heading1–Heading4 di word/styles.xml
   const stylesEntry = zip.file("word/styles.xml");
   if (stylesEntry) {
     const stylesXml = parser.parseFromString(await stylesEntry.async("text"), "application/xml");
