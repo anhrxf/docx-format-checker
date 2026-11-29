@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
 
@@ -8,6 +8,12 @@ export const metadata: Metadata = {
   title: "RapiLaporan — Cek & Rapikan Format Dokumen Akademik",
   description:
     "Audit dan perbaiki otomatis margin, kertas A4, font, serta spasi file .docx skripsi atau laporan langsung di browser.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
 };
 
 export default function RootLayout({
