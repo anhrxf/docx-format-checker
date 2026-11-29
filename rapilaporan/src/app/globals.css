@@ -8,5 +8,8 @@ html,
 body {
   background-color: #f8fafc;
   color: #0f172a;
+  max-width: 100%;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
   touch-action: manipulation;
 }
