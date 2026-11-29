@@ -61,6 +61,43 @@ function getOrCreateFirstChild(doc: Document, parent: Element, localName: string
   return created;
 }
 
+// Sisipkan elemen di dalam w:pPr sesuai urutan resmi OOXML (keepNext -> tabs -> spacing -> ind -> jc -> outlineLvl)
+const PPR_ORDER = [
+  "pStyle",
+  "keepNext",
+  "keepLines",
+  "pageBreakBefore",
+  "numPr",
+  "tabs",
+  "spacing",
+  "ind",
+  "jc",
+  "outlineLvl",
+];
+
+function getOrCreatePPrChild(doc: Document, pPr: Element, localName: string): Element {
+  const existing = getDirectChild(pPr, localName);
+  if (existing) return existing;
+
+  const created = doc.createElementNS(W_NS, `w:${localName}`);
+  const targetIdx = PPR_ORDER.indexOf(localName);
+  if (targetIdx !== -1) {
+    for (let i = 0; i < pPr.childNodes.length; i++) {
+      const node = pPr.childNodes[i];
+      if (node.nodeType === 1) {
+        const el = node as Element;
+        const idx = PPR_ORDER.indexOf(el.localName);
+        if (idx > targetIdx) {
+          pPr.insertBefore(created, el);
+          return created;
+        }
+      }
+    }
+  }
+  pPr.appendChild(created);
+  return created;
+}
+
 function isInsideTable(el: Element): boolean {
   let cur: Node | null = el.parentNode;
   while (cur) {
@@ -101,7 +138,8 @@ function hasPageBreak(p: Element): boolean {
   const brs = Array.from(p.getElementsByTagNameNS(W_NS, "br"));
   if (brs.some((b) => getWAttr(b, "type") === "page")) return true;
   const pPr = getDirectChild(p, "pPr");
-  return Boolean(pPr && getDirectChild(pPr, "pageBreakBefore"));
+  const pbb = pPr ? getDirectChild(pPr, "pageBreakBefore") : null;
+  return Boolean(pbb && getWAttr(pbb, "val") !== "0");
 }
 
 function isTocLine(p: Element, text: string): boolean {
@@ -119,6 +157,16 @@ function isTocLine(p: Element, text: string): boolean {
       )
   );
   return hasDotLeader || (hasRunTab && /\t\s*\d+$/.test(text));
+}
+
+function isBoldParagraph(p: Element): boolean {
+  const runs = Array.from(p.getElementsByTagNameNS(W_NS, "r")).filter(
+    (r) => (r.textContent || "").trim().length > 0
+  );
+  if (runs.length === 0) return false;
+  const rPr = getDirectChild(runs[0], "rPr");
+  const b = rPr ? getDirectChild(rPr, "b") : null;
+  return Boolean(b && getWAttr(b, "val") !== "0");
 }
 
 function classifyParagraph(p: Element, inCover: boolean): ParaRole {
@@ -140,64 +188,76 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
   const outlineVal = getWAttr(outlineEl, "val");
   const firstLine = text.split("\n")[0].trim();
 
+  // Hormati Caption / KeteranganTabel dulu
+  if (
+    styleId === "caption" ||
+    styleId.includes("keterangantabel") ||
+    styleId.includes("keterangangambar") ||
+    (/^(Tabel|Gambar|Table|Fig\.?|Figure)\s+[A-Z0-9]+(\.\d+)?(\s|:|\.)/i.test(firstLine) &&
+      text.length < 180)
+  ) {
+    return "caption";
+  }
+
+  // Heading 1
   if (
     styleId === "heading1" ||
     styleId === "heading 1" ||
     outlineVal === "0" ||
-    /^(BAB\s+[IVX0-9]+|DAFTAR\s+(ISI|TABEL|GAMBAR|PUSTAKA|LAMPIRAN)|KATA\s+PENGANTAR|ABSTRAK|ABSTRACT|REFERENCES|LAMPIRAN)\b/i.test(
+    /^(BAB\s+[IVX0-9]+|DAFTAR\s+(ISI|TABEL|GAMBAR|PUSTAKA|LAMPIRAN)|KATA\s+PENGANTAR|ABSTRAK|ABSTRACT|REFERENCES|LAMPIRAN\s*$)/i.test(
       firstLine
     )
   ) {
     return "h1";
   }
 
+  // Heading 4: 1.1.1.1 ... atau sub-subbab huruf bold pendek (a. Efisiensi Operasional)
   if (
     styleId === "heading4" ||
     styleId === "heading 4" ||
     outlineVal === "3" ||
-    (/^\d+\.\d+\.\d+\.\d+\.?\s+\S+/.test(firstLine) && text.length < 140)
+    (/^\d+\.\d+\.\d+\.\d+\.?[\s\t]+\S+/.test(firstLine) && text.length < 140) ||
+    (/^[a-z]\.[\s\t]+\S+/.test(firstLine) && isBoldParagraph(p) && text.length < 90)
   ) {
     return "h4";
   }
 
+  // Heading 3: 2.1.1 ...
   if (
     styleId === "heading3" ||
     styleId === "heading 3" ||
     outlineVal === "2" ||
-    (/^\d+\.\d+\.\d+\.?\s+\S+/.test(firstLine) && text.length < 140)
+    (/^\d+\.\d+\.\d+\.?[\s\t]+\S+/.test(firstLine) && text.length < 140)
   ) {
     return "h3";
   }
 
+  // Heading 2: 1.1 ... atau Lampiran A: ...
   if (
     styleId === "heading2" ||
     styleId === "heading 2" ||
     outlineVal === "1" ||
-    (/^\d+\.\d+\.?\s+\S+/.test(firstLine) && text.length < 140)
+    (/^\d+\.\d+\.?[\s\t]+\S+/.test(firstLine) && text.length < 140) ||
+    (/^Lampiran\s+[A-Z0-9]+(\s|:|\.)/i.test(firstLine) && text.length < 140)
   ) {
     return "h2";
-  }
-
-  if (
-    styleId === "caption" ||
-    (/^(Tabel|Gambar|Table|Fig\.?|Figure)\s+\d+(\.\d+)?(\s|:|\.)/i.test(firstLine) &&
-      text.length < 180)
-  ) {
-    return "caption";
   }
 
   return "body";
 }
 
-function isCenteredOrList(p: Element, text: string): { isCentered: boolean; isList: boolean } {
+function isCenteredOrList(p: Element, text: string): { isCentered: boolean; isList: boolean; hasHanging: boolean } {
   const pPr = getDirectChild(p, "pPr");
   const jc = pPr ? getDirectChild(pPr, "jc") : null;
   const jcVal = (getWAttr(jc, "val") || "").toLowerCase();
   const hasNumPr = Boolean(pPr && getDirectChild(pPr, "numPr"));
-  const manualList = /^(\d+[\.\)]|[a-zA-Z][\.\)]|[-•–])\s+/.test(text);
+  const ind = pPr ? getDirectChild(pPr, "ind") : null;
+  const hasHanging = Boolean(ind && Number(getWAttr(ind, "hanging") || "0") > 0);
+  const manualList = /^(\d+[\.\)]|[a-zA-Z][\.\)]|[-•–]|A-\d+:|B-\d+:)\s+/.test(text);
   return {
     isCentered: jcVal === "center",
     isList: hasNumPr || manualList,
+    hasHanging,
   };
 }
 
@@ -398,9 +458,11 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
         Boolean(colorVal && colorVal !== "000000" && colorVal !== "AUTO" && colorVal !== "1A1A1A");
 
       const indEl = pPr ? getDirectChild(pPr, "ind") : null;
-      const leftCm = indEl && getWAttr(indEl, "left") ? twipsToCm(Number(getWAttr(indEl, "left"))) : 0;
+      const leftCm = indEl && getWAttr(indEl, "left") ? twipsToCm(Number(getWAttr(indEl, "left"))) : -1;
+      const firstLineVal = indEl ? Number(getWAttr(indEl, "firstLine") || "0") : -1;
       const expectedLeftCm = getHeadingLeftCm(role, rule);
-      const badIndent = Math.abs(leftCm - expectedLeftCm) > 0.15;
+      const badIndent =
+        leftCm < 0 || Math.abs(leftCm - expectedLeftCm) > 0.15 || firstLineVal !== 0;
 
       if (!hasOutline || !hasKeepNext || Math.abs(effPt - targetPt) > 0.5 || isNonBlack || badIndent) {
         unformattedHeadings++;
@@ -408,7 +470,7 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
     }
 
     if (role === "body") {
-      const { isCentered, isList } = isCenteredOrList(p, text);
+      const { isCentered, isList, hasHanging } = isCenteredOrList(p, text);
       const spacing = pPr ? getDirectChild(pPr, "spacing") : null;
       const lineVal = getWAttr(spacing, "line");
       const effSpacing = lineVal ? Number((Number(lineVal) / 240).toFixed(2)) : defaults.lineSpacing;
@@ -416,7 +478,7 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
         wrongSpacingParas++;
       }
 
-      if (rule.justifyBody && !isCentered && !isList && text.length > 80) {
+      if (rule.justifyBody && !isCentered && !isList && !hasHanging && text.length > 80) {
         const jc = pPr ? getDirectChild(pPr, "jc") : null;
         const jcVal = (getWAttr(jc, "val") || "").toLowerCase();
         if (jcVal !== "both") {
@@ -483,7 +545,7 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
       category: "heading",
       severity: "warning",
       title: "Format Heading 1 / 2 / 3 / 4 belum standar",
-      detail: `${unformattedHeadings} judul bab/subbab belum seragam (H1 ${rule.headings.h1Pt}pt, H2 ${rule.headings.h2Pt}pt rata kiri, H3/H4 menjorok sesuai standar, bold hitam, keepNext, & outline Daftar Isi).`,
+      detail: `${unformattedHeadings} judul bab/subbab belum seragam (H1 tengah/0cm, H2 rata kiri 0cm, H3/H4 menjorok berjenjang, bold hitam, keepNext, & outline Daftar Isi).`,
       autoFixable: true,
     });
   }
@@ -579,6 +641,19 @@ function applyRunFormatting(
   if (options?.forceBlack) setBlackColor(doc, rPr);
 }
 
+// Ubah <w:tab/> di dalam judul heading menjadi spasi tunggal agar tidak meloncat ke tab stop lama
+function replaceHeadingTabsWithSpace(doc: Document, p: Element) {
+  const tabs = Array.from(p.getElementsByTagNameNS(W_NS, "tab"));
+  for (const tab of tabs) {
+    if (tab.parentNode && (tab.parentNode as Element).localName === "r") {
+      const t = doc.createElementNS(W_NS, "w:t");
+      t.setAttribute("xml:space", "preserve");
+      t.textContent = " ";
+      tab.parentNode.replaceChild(t, tab);
+    }
+  }
+}
+
 export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docEntry = zip.file("word/document.xml");
@@ -618,6 +693,7 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
   const bodyAfterTwips = String(Math.round(rule.spaceAfterPt * 20));
   const paragraphs = Array.from(docXml.getElementsByTagNameNS(W_NS, "p"));
   let inCover = hasCoverPage(paragraphs);
+  let inBibliography = false;
 
   for (const p of paragraphs) {
     const text = getParagraphText(p);
@@ -626,6 +702,10 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     }
 
     const role = classifyParagraph(p, inCover);
+    if (role === "h1") {
+      inBibliography = /^(DAFTAR\s+PUSTAKA|REFERENCES)\b/i.test(text);
+    }
+
     const runs = Array.from(p.getElementsByTagNameNS(W_NS, "r"));
 
     for (const r of runs) {
@@ -657,27 +737,29 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
           : rule.headings.h3Pt;
       const jcVal = role === "h1" && rule.headings.h1Center ? "center" : "left";
 
-      setWAttr(getOrCreateChild(docXml, pPr, "jc"), "val", jcVal);
-      getOrCreateChild(docXml, pPr, "keepNext");
-      setWAttr(getOrCreateChild(docXml, pPr, "outlineLvl"), "val", level);
+      // Bersihkan tab stop lama pada heading & ubah <w:tab/> menjadi spasi tunggal
+      const oldTabs = getDirectChild(pPr, "tabs");
+      if (oldTabs) pPr.removeChild(oldTabs);
+      replaceHeadingTabsWithSpace(docXml, p);
 
-      const spacing = getOrCreateChild(docXml, pPr, "spacing");
+      getOrCreatePPrChild(docXml, pPr, "keepNext");
+
+      const spacing = getOrCreatePPrChild(docXml, pPr, "spacing");
       const zeroExtra = rule.spaceAfterPt === 0;
       setWAttr(spacing, "before", zeroExtra ? "0" : role === "h1" ? "0" : role === "h2" ? "240" : "160");
       setWAttr(spacing, "after", zeroExtra ? "0" : role === "h1" ? "240" : role === "h2" ? "120" : "80");
       setWAttr(spacing, "line", targetLine);
       setWAttr(spacing, "lineRule", "auto");
 
+      // Set <w:ind> eksplisit (left + firstLine="0") agar tidak mewarisi firstLine dari style Normal
       const leftCm = getHeadingLeftCm(role, rule);
-      const existingInd = getDirectChild(pPr, "ind");
-      if (leftCm === 0) {
-        if (existingInd) pPr.removeChild(existingInd);
-      } else {
-        const ind = existingInd ?? getOrCreateChild(docXml, pPr, "ind");
-        removeWAttr(ind, "firstLine");
-        removeWAttr(ind, "hanging");
-        setWAttr(ind, "left", String(cmToTwips(leftCm)));
-      }
+      const ind = getOrCreatePPrChild(docXml, pPr, "ind");
+      removeWAttr(ind, "hanging");
+      setWAttr(ind, "left", String(cmToTwips(leftCm)));
+      setWAttr(ind, "firstLine", "0");
+
+      setWAttr(getOrCreatePPrChild(docXml, pPr, "jc"), "val", jcVal);
+      setWAttr(getOrCreatePPrChild(docXml, pPr, "outlineLvl"), "val", level);
 
       for (const r of runs) {
         applyRunFormatting(docXml, r, rule.fontFamily, sizePt, {
@@ -689,15 +771,21 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     }
 
     if (role === "caption") {
-      setWAttr(getOrCreateChild(docXml, pPr, "jc"), "val", "center");
       if (/^(Tabel|Table)\b/i.test(text)) {
-        getOrCreateChild(docXml, pPr, "keepNext");
+        getOrCreatePPrChild(docXml, pPr, "keepNext");
       }
-      const spacing = getOrCreateChild(docXml, pPr, "spacing");
+      const spacing = getOrCreatePPrChild(docXml, pPr, "spacing");
       setWAttr(spacing, "before", "120");
       setWAttr(spacing, "after", "100");
       setWAttr(spacing, "line", "276");
       setWAttr(spacing, "lineRule", "auto");
+
+      const ind = getOrCreatePPrChild(docXml, pPr, "ind");
+      removeWAttr(ind, "hanging");
+      setWAttr(ind, "left", "0");
+      setWAttr(ind, "firstLine", "0");
+
+      setWAttr(getOrCreatePPrChild(docXml, pPr, "jc"), "val", "center");
 
       for (const r of runs) {
         applyRunFormatting(docXml, r, rule.fontFamily, Math.max(9, rule.fontSizePt - 1), {
@@ -709,10 +797,10 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     }
 
     // role === "body"
-    const { isCentered, isList } = isCenteredOrList(p, text);
+    const { isCentered, isList, hasHanging } = isCenteredOrList(p, text);
     const isShortLeadIn = text.endsWith(":") && text.length < 140;
 
-    const spacing = getOrCreateChild(docXml, pPr, "spacing");
+    const spacing = getOrCreatePPrChild(docXml, pPr, "spacing");
     setWAttr(spacing, "line", targetLine);
     setWAttr(spacing, "lineRule", "auto");
     if (!isCentered) {
@@ -720,12 +808,20 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(spacing, "after", isList ? String(Math.min(60, Number(bodyAfterTwips))) : bodyAfterTwips);
     }
 
-    if (!isCentered && text.length > 60) {
-      setWAttr(getOrCreateChild(docXml, pPr, "jc"), "val", rule.justifyBody ? "both" : "left");
+    if (!isCentered && !inBibliography && !hasHanging && text.length > 60) {
+      setWAttr(getOrCreatePPrChild(docXml, pPr, "jc"), "val", rule.justifyBody ? "both" : "left");
     }
 
-    if (rule.firstLineIndentCm > 0 && !isCentered && !isList && !isShortLeadIn && text.length > 80) {
-      const ind = getOrCreateChild(docXml, pPr, "ind");
+    if (
+      rule.firstLineIndentCm > 0 &&
+      !isCentered &&
+      !isList &&
+      !hasHanging &&
+      !inBibliography &&
+      !isShortLeadIn &&
+      text.length > 80
+    ) {
+      const ind = getOrCreatePPrChild(docXml, pPr, "ind");
       setWAttr(ind, "firstLine", String(cmToTwips(rule.firstLineIndentCm)));
     }
 
@@ -747,7 +843,7 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
 
   zip.file("word/document.xml", serializer.serializeToString(docXml));
 
-  // 2. Perbarui Normal, Heading1, Heading2, Heading3, Heading4 di word/styles.xml
+  // 2. Perbarui Normal, Heading1–Heading4 di word/styles.xml
   const stylesEntry = zip.file("word/styles.xml");
   if (stylesEntry) {
     const stylesXml = parser.parseFromString(await stylesEntry.async("text"), "application/xml");
@@ -785,18 +881,18 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       if (cfg.black) setBlackColor(stylesXml, rPr);
 
       const pPr = getOrCreateChild(stylesXml, s, "pPr");
-      const spacing = getOrCreateChild(stylesXml, pPr, "spacing");
+      const spacing = getOrCreatePPrChild(stylesXml, pPr, "spacing");
       setWAttr(spacing, "line", targetLine);
       setWAttr(spacing, "lineRule", "auto");
       setWAttr(spacing, "after", bodyAfterTwips);
-      if (typeof cfg.center === "boolean") {
-        setWAttr(getOrCreateChild(stylesXml, pPr, "jc"), "val", cfg.center ? "center" : "left");
-      }
       if (typeof cfg.leftCm === "number") {
-        const ind = getOrCreateChild(stylesXml, pPr, "ind");
-        removeWAttr(ind, "firstLine");
+        const ind = getOrCreatePPrChild(stylesXml, pPr, "ind");
         removeWAttr(ind, "hanging");
         setWAttr(ind, "left", String(cmToTwips(cfg.leftCm)));
+        setWAttr(ind, "firstLine", "0");
+      }
+      if (typeof cfg.center === "boolean") {
+        setWAttr(getOrCreatePPrChild(stylesXml, pPr, "jc"), "val", cfg.center ? "center" : "left");
       }
     }
     zip.file("word/styles.xml", serializer.serializeToString(stylesXml));
