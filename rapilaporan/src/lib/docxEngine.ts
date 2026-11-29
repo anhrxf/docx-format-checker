@@ -12,7 +12,13 @@ const PAPER_DIMS_TWIPS: Record<PaperSize, { w: number; h: number; label: string 
 const cmToTwips = (cm: number) => Math.round(cm * TWIPS_PER_CM);
 const twipsToCm = (twips: number) => Number((twips / TWIPS_PER_CM).toFixed(2));
 
-type ParaRole = "cover" | "toc" | "h1" | "h2" | "h3" | "caption" | "body" | "skip";
+type ParaRole = "cover" | "toc" | "h1" | "h2" | "h3" | "h4" | "caption" | "body" | "skip";
+
+function getHeadingLeftCm(role: "h1" | "h2" | "h3" | "h4", rule: FormatRule): number {
+  if (role === "h1" || role === "h2") return 0;
+  if (role === "h3") return rule.id === "apa-standar" ? 0 : 0.6;
+  return rule.id === "apa-standar" ? 1.27 : 1.2;
+}
 
 function getWAttr(el: Element | null, localName: string): string | null {
   if (!el) return null;
@@ -143,6 +149,15 @@ function classifyParagraph(p: Element, inCover: boolean): ParaRole {
     )
   ) {
     return "h1";
+  }
+
+  if (
+    styleId === "heading4" ||
+    styleId === "heading 4" ||
+    outlineVal === "3" ||
+    (/^\d+\.\d+\.\d+\.\d+\.?\s+\S+/.test(firstLine) && text.length < 140)
+  ) {
+    return "h4";
   }
 
   if (
@@ -334,7 +349,7 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
     }
   }
 
-  // 2. Cek Paragraf, Heading, Font, Spasi, Justify
+  // 2. Cek Paragraf, Heading 1–4, Font, Spasi, Justify
   const paragraphs = Array.from(docXml.getElementsByTagNameNS(W_NS, "p"));
   const nonEmptyParagraphs = paragraphs.filter((p) => getParagraphText(p).length > 0);
   const detectedFonts = new Set<string>();
@@ -362,10 +377,14 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
       (r) => (r.textContent || "").trim().length > 0
     );
 
-    if (role === "h1" || role === "h2" || role === "h3") {
-      headingCounts[role]++;
+    if (role === "h1" || role === "h2" || role === "h3" || role === "h4") {
+      if (role !== "h4") headingCounts[role]++;
       const targetPt =
-        role === "h1" ? rule.headings.h1Pt : role === "h2" ? rule.headings.h2Pt : rule.headings.h3Pt;
+        role === "h1"
+          ? rule.headings.h1Pt
+          : role === "h2"
+          ? rule.headings.h2Pt
+          : rule.headings.h3Pt;
       const hasOutline = Boolean(pPr && getDirectChild(pPr, "outlineLvl"));
       const hasKeepNext = Boolean(pPr && getDirectChild(pPr, "keepNext"));
       const firstRunPr = runs[0] ? getDirectChild(runs[0], "rPr") : null;
@@ -375,10 +394,12 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
       const colorVal = (getWAttr(colorEl, "val") || "").toUpperCase();
       const hasThemeColor = Boolean(colorEl && getWAttr(colorEl, "themeColor"));
       const isNonBlack =
-        hasThemeColor || Boolean(colorVal && colorVal !== "000000" && colorVal !== "AUTO" && colorVal !== "1A1A1A");
+        hasThemeColor ||
+        Boolean(colorVal && colorVal !== "000000" && colorVal !== "AUTO" && colorVal !== "1A1A1A");
+
       const indEl = pPr ? getDirectChild(pPr, "ind") : null;
       const leftCm = indEl && getWAttr(indEl, "left") ? twipsToCm(Number(getWAttr(indEl, "left"))) : 0;
-      const expectedLeftCm = role === "h1" ? 0 : role === "h2" ? 0.5 : 1.0;
+      const expectedLeftCm = getHeadingLeftCm(role, rule);
       const badIndent = Math.abs(leftCm - expectedLeftCm) > 0.15;
 
       if (!hasOutline || !hasKeepNext || Math.abs(effPt - targetPt) > 0.5 || isNonBlack || badIndent) {
@@ -461,8 +482,8 @@ export async function auditDocx(file: File, rule: FormatRule): Promise<AuditRepo
       id: "heading-hierarchy",
       category: "heading",
       severity: "warning",
-      title: "Format Heading 1 / 2 / 3 belum standar",
-      detail: `${unformattedHeadings} judul bab/subbab belum seragam (H1 ${rule.headings.h1Pt}pt, H2 ${rule.headings.h2Pt}pt, H3 ${rule.headings.h3Pt}pt, bold hitam, keepNext, & outline Daftar Isi).`,
+      title: "Format Heading 1 / 2 / 3 / 4 belum standar",
+      detail: `${unformattedHeadings} judul bab/subbab belum seragam (H1 ${rule.headings.h1Pt}pt, H2 ${rule.headings.h2Pt}pt rata kiri, H3/H4 menjorok sesuai standar, bold hitam, keepNext, & outline Daftar Isi).`,
       autoFixable: true,
     });
   }
@@ -626,10 +647,14 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
 
     const pPr = getOrCreateFirstChild(docXml, p, "pPr");
 
-    if (role === "h1" || role === "h2" || role === "h3") {
-      const level = role === "h1" ? "0" : role === "h2" ? "1" : "2";
+    if (role === "h1" || role === "h2" || role === "h3" || role === "h4") {
+      const level = role === "h1" ? "0" : role === "h2" ? "1" : role === "h3" ? "2" : "3";
       const sizePt =
-        role === "h1" ? rule.headings.h1Pt : role === "h2" ? rule.headings.h2Pt : rule.headings.h3Pt;
+        role === "h1"
+          ? rule.headings.h1Pt
+          : role === "h2"
+          ? rule.headings.h2Pt
+          : rule.headings.h3Pt;
       const jcVal = role === "h1" && rule.headings.h1Center ? "center" : "left";
 
       setWAttr(getOrCreateChild(docXml, pPr, "jc"), "val", jcVal);
@@ -643,14 +668,14 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
       setWAttr(spacing, "line", targetLine);
       setWAttr(spacing, "lineRule", "auto");
 
+      const leftCm = getHeadingLeftCm(role, rule);
       const existingInd = getDirectChild(pPr, "ind");
-      if (role === "h1") {
+      if (leftCm === 0) {
         if (existingInd) pPr.removeChild(existingInd);
       } else {
         const ind = existingInd ?? getOrCreateChild(docXml, pPr, "ind");
         removeWAttr(ind, "firstLine");
         removeWAttr(ind, "hanging");
-        const leftCm = role === "h2" ? 0.5 : 1.0;
         setWAttr(ind, "left", String(cmToTwips(leftCm)));
       }
 
@@ -722,7 +747,7 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
 
   zip.file("word/document.xml", serializer.serializeToString(docXml));
 
-  // 2. Perbarui Normal, Heading1, Heading2, Heading3 di word/styles.xml
+  // 2. Perbarui Normal, Heading1, Heading2, Heading3, Heading4 di word/styles.xml
   const stylesEntry = zip.file("word/styles.xml");
   if (stylesEntry) {
     const stylesXml = parser.parseFromString(await stylesEntry.async("text"), "application/xml");
@@ -734,8 +759,9 @@ export async function autoFixDocx(file: File, rule: FormatRule): Promise<Blob> {
     > = {
       Normal: { pt: rule.fontSizePt, bold: false, black: true },
       Heading1: { pt: rule.headings.h1Pt, bold: true, black: true, center: rule.headings.h1Center, leftCm: 0 },
-      Heading2: { pt: rule.headings.h2Pt, bold: true, black: true, center: false, leftCm: 0.5 },
-      Heading3: { pt: rule.headings.h3Pt, bold: true, black: true, center: false, leftCm: 1.0 },
+      Heading2: { pt: rule.headings.h2Pt, bold: true, black: true, center: false, leftCm: 0 },
+      Heading3: { pt: rule.headings.h3Pt, bold: true, black: true, center: false, leftCm: getHeadingLeftCm("h3", rule) },
+      Heading4: { pt: rule.headings.h3Pt, bold: true, black: true, center: false, leftCm: getHeadingLeftCm("h4", rule) },
     };
 
     for (const s of styles) {
