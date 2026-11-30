@@ -39,8 +39,21 @@ const RPR_SEQUENCE = [
   "shd",
 ];
 
+const SECTPR_SEQUENCE = [
+  "headerReference",
+  "footerReference",
+  "type",
+  "pgSz",
+  "pgMar",
+  "pgNumType",
+  "cols",
+  "titlePg",
+  "docGrid",
+];
+
 const FRONT_MATTER_RE =
   /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|LEMBAR PENGESAHAN|SURAT PERNYATAAN|BAB\s+[IVX0-9]+|DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY)\b/i;
+const COVER_ANCHOR_RE = /^(HALAMAN JUDUL|COVER|SAMPUL)\s*$/i;
 const BAB_ONLY_RE = /^BAB\s+[IVX0-9]+\s*$/i;
 const H1_TEXT_RE =
   /^(BAB\s+[IVX0-9]+|KATA PENGANTAR|ABSTRAK|ABSTRACT|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY|LAMPIRAN)\b/i;
@@ -145,6 +158,28 @@ function getParagraphText(p: Element): string {
   return parts.join("").trim();
 }
 
+// Deteksi paragraf tersembunyi (anchor TOC seperti "HALAMAN JUDUL" putih #FFFFFF / vanish)
+function isHiddenTocAnchor(p: Element, txt: string): boolean {
+  if (COVER_ANCHOR_RE.test(txt)) return true;
+  if (p.getElementsByTagNameNS(W_NS, "vanish").length > 0) return true;
+  const runs = p.getElementsByTagNameNS(W_NS, "r");
+  if (runs.length === 0) return false;
+  let hasTextRun = false;
+  let allWhite = true;
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (!(r.textContent ?? "").trim()) continue;
+    hasTextRun = true;
+    const rPr = findDirectChild(r, "rPr");
+    const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val");
+    if (!col || col.toUpperCase() !== "FFFFFF") {
+      allWhite = false;
+      break;
+    }
+  }
+  return hasTextRun && allWhite;
+}
+
 function cleanSpacesInParagraph(p: Element): void {
   const tNodes = p.getElementsByTagNameNS(W_NS, "t");
   for (let i = 0; i < tNodes.length; i++) {
@@ -177,7 +212,7 @@ function applyRunFormatting(
   p: Element,
   opts: {
     font: string;
-    sizeHalfPt: number;
+    sizeHalfPt?: number;
     color?: string;
     bold?: boolean;
     italic?: boolean;
@@ -195,13 +230,17 @@ function applyRunFormatting(
     setWAttr(rFonts, "cs", opts.font);
     setWAttr(rFonts, "eastAsia", opts.font);
 
-    const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
-    setWAttr(sz, "val", String(opts.sizeHalfPt));
-    const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
-    setWAttr(szCs, "val", String(opts.sizeHalfPt));
+    if (opts.sizeHalfPt !== undefined) {
+      const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
+      setWAttr(sz, "val", String(opts.sizeHalfPt));
+      const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
+      setWAttr(szCs, "val", String(opts.sizeHalfPt));
+    }
 
-    const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
-    setWAttr(color, "val", opts.color ?? "000000");
+    if (opts.color !== undefined) {
+      const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
+      setWAttr(color, "val", opts.color);
+    }
 
     if (opts.bold === true) {
       const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
@@ -277,6 +316,7 @@ function detectHeadingLevel(
   txt: string,
   prevWasBabOnly: boolean
 ): 0 | 1 | 2 | 3 | 4 {
+  if (COVER_ANCHOR_RE.test(txt)) return 0;
   if (pStyleVal === "Heading1" || H1_TEXT_RE.test(txt) || prevWasBabOnly) {
     return 1;
   }
@@ -284,6 +324,13 @@ function detectHeadingLevel(
   if (pStyleVal === "Heading3" || H3_TEXT_RE.test(txt)) return 3;
   if (pStyleVal === "Heading2" || H2_TEXT_RE.test(txt)) return 2;
   return 0;
+}
+
+function normalizeCoverTable(doc: Document, tbl: Element, font: string): void {
+  const ps = tbl.getElementsByTagNameNS(W_NS, "p");
+  for (let i = 0; i < ps.length; i++) {
+    applyRunFormatting(doc, ps[i], { font, color: "000000" });
+  }
 }
 
 function normalizeTable(
@@ -402,8 +449,8 @@ function normalizeTable(
           font,
           sizeHalfPt: cellFontHalfPt,
           color: "000000",
-          bold: rIdx === 0,
-          italic: false,
+          bold: rIdx === 0 ? true : undefined,
+          italic: rIdx === 0 ? false : undefined,
           caps: false,
         });
       }
@@ -615,7 +662,12 @@ export async function auditDocx(
     const sz = Number(getWAttr(findDirectChild(rPr, "sz"), "val") ?? 0);
     if (sz > 0) sizeCounts.set(sz / 2, (sizeCounts.get(sz / 2) ?? 0) + 1);
     const col = getWAttr(findDirectChild(rPr, "color"), "val");
-    if (col && col.toLowerCase() !== "000000" && col.toLowerCase() !== "auto") {
+    if (
+      col &&
+      col.toLowerCase() !== "000000" &&
+      col.toLowerCase() !== "auto" &&
+      col.toUpperCase() !== "FFFFFF"
+    ) {
       nonBlackRuns++;
     }
   }
@@ -672,7 +724,7 @@ export async function auditDocx(
     const p = paragraphs[i];
     if (isInsideTable(p)) continue;
     const txt = getParagraphText(p);
-    if (!txt) continue;
+    if (!txt || isHiddenTocAnchor(p, txt)) continue;
     nonEmptyCount++;
 
     const pPr = findDirectChild(p, "pPr");
@@ -790,7 +842,7 @@ export async function autoFixDocx(
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) throw new Error("Struktur <w:body> tidak ditemukan.");
 
-  // 1. Ukuran Kertas, Margin, dan Kolom pada setiap <w:sectPr>
+  // 1. Ukuran Kertas, Margin, dan Kolom pada setiap <w:sectPr> dengan urutan OOXML yang valid
   const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
   const paperW = rule.paper === "Letter" ? 12240 : 11906;
   const paperH = rule.paper === "Letter" ? 15840 : 16838;
@@ -798,15 +850,11 @@ export async function autoFixDocx(
 
   for (let s = 0; s < sectPrs.length; s++) {
     const sectPr = sectPrs[s];
-    const pgSz = getOrCreateFirstChild(doc, sectPr, "pgSz");
+    const pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
     setWAttr(pgSz, "w", String(paperW));
     setWAttr(pgSz, "h", String(paperH));
 
-    let pgMar = findDirectChild(sectPr, "pgMar");
-    if (!pgMar) {
-      pgMar = doc.createElementNS(W_NS, "w:pgMar");
-      sectPr.appendChild(pgMar);
-    }
+    const pgMar = getOrCreateOrderedChild(doc, sectPr, "pgMar", SECTPR_SEQUENCE);
     setWAttr(pgMar, "top", String(cmToTwip(rule.marginsCm.top)));
     setWAttr(pgMar, "bottom", String(cmToTwip(rule.marginsCm.bottom)));
     setWAttr(pgMar, "left", String(cmToTwip(rule.marginsCm.left)));
@@ -814,11 +862,7 @@ export async function autoFixDocx(
 
     const isFrontMatterSection = sectPrs.length > 1 && s === 0;
     const targetCols = isFrontMatterSection ? 1 : rule.columns;
-    let cols = findDirectChild(sectPr, "cols");
-    if (!cols) {
-      cols = doc.createElementNS(W_NS, "w:cols");
-      sectPr.appendChild(cols);
-    }
+    const cols = getOrCreateOrderedChild(doc, sectPr, "cols", SECTPR_SEQUENCE);
     setWAttr(cols, "num", String(targetCols));
     setWAttr(cols, "space", String(colGapTwip));
   }
@@ -831,12 +875,14 @@ export async function autoFixDocx(
     }
   }
 
-  // Cover berhenti tepat sebelum KATA PENGANTAR / ABSTRAK / DAFTAR ISI / BAB / Heading1 pertama
+  // Cover berhenti di heading front-matter / BAB / Heading1 TERLIHAT pertama
+  // (JANGAN berhenti di anchor tersembunyi "HALAMAN JUDUL" berwarna putih!)
   let coverEndIdx = 0;
   for (let i = 0; i < bodyChildren.length; i++) {
     const el = bodyChildren[i];
     if (el.localName !== "p") continue;
     const txt = getParagraphText(el);
+    if (!txt || isHiddenTocAnchor(el, txt)) continue;
     const pPr = findDirectChild(el, "pPr");
     const pStyle = getWAttr(
       pPr ? findDirectChild(pPr, "pStyle") : null,
@@ -861,19 +907,30 @@ export async function autoFixDocx(
   let inBibliography = false;
   let inFrontMatter = false;
   let prevWasBabOnly = false;
-  // Lacak indentasi kiri aktif sesuai heading induk (H1/H2: 0, H3: 340, H4: 680)
   let currentSectionLeftIndent = 0;
   const emptyToRemove: Element[] = [];
 
   for (let i = 0; i < bodyChildren.length; i++) {
     const el = bodyChildren[i];
 
+    // Tabel di halaman cover jangan dikasih border/shading baru
     if (el.localName === "tbl") {
-      normalizeTable(doc, el, font, isTwoColumn);
+      if (i < coverEndIdx) {
+        normalizeCoverTable(doc, el, font);
+      } else {
+        normalizeTable(doc, el, font, isTwoColumn);
+      }
       prevWasBabOnly = false;
       continue;
     }
     if (el.localName !== "p") continue;
+
+    const rawTxt = getParagraphText(el);
+
+    // Jangan sentuh anchor TOC tersembunyi (seperti "HALAMAN JUDUL" putih #FFFFFF)
+    if (rawTxt && isHiddenTocAnchor(el, rawTxt)) {
+      continue;
+    }
 
     cleanSpacesInParagraph(el);
     const txt = getParagraphText(el);
@@ -881,7 +938,7 @@ export async function autoFixDocx(
     const pStyleVal =
       getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "";
 
-    // A. Halaman Cover
+    // A. Halaman Cover: rapikan jadi center, hitam, font konsisten, tetap jaga gambar/logo
     if (i < coverEndIdx) {
       if (!txt) continue;
       setAlignment(doc, pPr, "center");
@@ -895,25 +952,25 @@ export async function autoFixDocx(
 
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: isCoverHeading ? Math.max(h1HalfPt, 28) : bodyHalfPt,
+        sizeHalfPt: isCoverHeading ? Math.max(h1HalfPt, 28) : undefined,
         color: "000000",
-        bold: isCoverHeading,
-        italic: isSubtitle,
-        caps: false,
+        bold: isCoverHeading ? true : undefined,
+        italic: isSubtitle ? true : undefined,
       });
       continue;
     }
 
-    // B. Hapus paragraf kosong liar di luar cover
+    // B. Hapus paragraf kosong liar di luar cover, KECUALI yang menyimpan break, gambar, atau section break (<w:sectPr>)
     if (!txt) {
-      const hasBreakOrDrawing =
+      const hasProtectedChild =
         el.getElementsByTagNameNS(W_NS, "br").length > 0 ||
-        el.getElementsByTagNameNS(W_NS, "drawing").length > 0;
-      if (!hasBreakOrDrawing) emptyToRemove.push(el);
+        el.getElementsByTagNameNS(W_NS, "drawing").length > 0 ||
+        el.getElementsByTagNameNS(W_NS, "sectPr").length > 0;
+      if (!hasProtectedChild) emptyToRemove.push(el);
       continue;
     }
 
-    // C. Proteksi Daftar Isi (TOC dot-leader)
+    // C. Proteksi Daftar Isi (TOC dot-leader / TOC style)
     if (TOC_DOTS_RE.test(txt) || /^toc/i.test(pStyleVal)) {
       applyRunFormatting(doc, el, {
         font,
@@ -1021,8 +1078,6 @@ export async function autoFixDocx(
         font,
         sizeHalfPt: bodyHalfPt,
         color: "000000",
-        bold: false,
-        italic: false,
         caps: false,
       });
       continue;
@@ -1053,14 +1108,12 @@ export async function autoFixDocx(
         font,
         sizeHalfPt: bodyHalfPt,
         color: "000000",
-        bold: false,
-        italic: false,
         caps: false,
       });
       continue;
     }
 
-    // H. List bawaan Word & list manual (menjorok relatif terhadap heading induknya)
+    // H. List bawaan Word & list manual (menjorok relatif terhadap heading induknya, jaga bold/italic inline)
     const isNativeList =
       findDirectChild(pPr, "numPr") !== null || /list/i.test(pStyleVal);
     const isManualList = MANUAL_LIST_RE.test(txt);
@@ -1076,14 +1129,12 @@ export async function autoFixDocx(
         font,
         sizeHalfPt: bodyHalfPt,
         color: "000000",
-        bold: false,
-        italic: false,
         caps: false,
       });
       continue;
     }
 
-    // I. Paragraf isi standar (mengikuti posisi kiri heading induknya + firstLine)
+    // I. Paragraf isi standar (mengikuti posisi kiri heading induknya + firstLine, jaga bold/italic inline)
     setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
     setIndent(doc, pPr, {
       left: currentSectionLeftIndent,
@@ -1094,8 +1145,6 @@ export async function autoFixDocx(
       font,
       sizeHalfPt: bodyHalfPt,
       color: "000000",
-      bold: false,
-      italic: false,
       caps: false,
     });
   }
