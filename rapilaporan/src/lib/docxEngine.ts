@@ -729,7 +729,7 @@ export async function auditDocx(
       severity: "warning",
       title: `${headingIssues} heading belum mengikuti hierarki standar`,
       detail:
-        "H1 harus huruf besar + bold + tengah; H2 rata kiri + bold; H3 menjorok + bold; H4 menjorok + tidak bold.",
+        "H1 huruf besar + bold + tengah; H2 rata kiri + bold; H3 menjorok + bold; H4 menjorok + tidak bold.",
       autoFixable: true,
     });
   }
@@ -861,6 +861,8 @@ export async function autoFixDocx(
   let inBibliography = false;
   let inFrontMatter = false;
   let prevWasBabOnly = false;
+  // Lacak indentasi kiri aktif sesuai heading induk (H1/H2: 0, H3: 340, H4: 680)
+  let currentSectionLeftIndent = 0;
   const emptyToRemove: Element[] = [];
 
   for (let i = 0; i < bodyChildren.length; i++) {
@@ -921,14 +923,12 @@ export async function autoFixDocx(
       continue;
     }
 
-    // D. Hierarki Heading 1–4 (DIKUNCI KONSISTEN):
-    // H1: HURUF BESAR, BOLD, TEPAT DI TENGAH
-    // H2: RATA KIRI, BOLD
-    // H3: SEDIKIT MENJOROK DARI H2 (0.6 cm), BOLD
-    // H4: SEDIKIT MENJOROK DARI H3 (1.2 cm), TIDAK BOLD
+    // D. Hierarki Heading 1–4 + update currentSectionLeftIndent untuk paragraf di bawahnya
     const headingLevel = detectHeadingLevel(pStyleVal, txt, prevWasBabOnly);
 
     if (headingLevel === 1) {
+      currentSectionLeftIndent = 0;
+
       if (/^(DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY)\b/i.test(txt)) {
         inBibliography = true;
         inFrontMatter = false;
@@ -981,6 +981,8 @@ export async function autoFixDocx(
 
       const leftIndent =
         headingLevel === 2 ? 0 : headingLevel === 3 ? 340 : 680;
+      currentSectionLeftIndent = leftIndent;
+
       const isBold = headingLevel !== 4;
       const headingSize = headingLevel === 2 ? h2HalfPt : h3HalfPt;
 
@@ -1058,14 +1060,17 @@ export async function autoFixDocx(
       continue;
     }
 
-    // H. List bawaan Word (numPr / ListBullet / ListNumber) & list manual
+    // H. List bawaan Word & list manual (menjorok relatif terhadap heading induknya)
     const isNativeList =
       findDirectChild(pPr, "numPr") !== null || /list/i.test(pStyleVal);
     const isManualList = MANUAL_LIST_RE.test(txt);
 
     if (isNativeList || isManualList) {
       setSpacing(doc, pPr, lineTwip, 0, 60);
-      setIndent(doc, pPr, { left: 720, hanging: 360 });
+      setIndent(doc, pPr, {
+        left: currentSectionLeftIndent + 720,
+        hanging: 360,
+      });
       setAlignment(doc, pPr, bodyAlign);
       applyRunFormatting(doc, el, {
         font,
@@ -1078,9 +1083,12 @@ export async function autoFixDocx(
       continue;
     }
 
-    // I. Paragraf isi standar
+    // I. Paragraf isi standar (mengikuti posisi kiri heading induknya + firstLine)
     setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
-    setIndent(doc, pPr, { left: 0, firstLine: firstLineTwip });
+    setIndent(doc, pPr, {
+      left: currentSectionLeftIndent,
+      firstLine: firstLineTwip,
+    });
     setAlignment(doc, pPr, bodyAlign);
     applyRunFormatting(doc, el, {
       font,
