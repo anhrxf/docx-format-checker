@@ -1,456 +1,939 @@
 import JSZip from "jszip";
-import type { FormatRule, AuditIssue, AuditReport } from "@/types/format";
+import type {
+  AuditIssue,
+  AuditReport,
+  FormatRule,
+} from "@/types/format";
+import {
+  PPR_SEQUENCE,
+  ROW_SEQUENCE,
+  RPR_SEQUENCE,
+  ResolvedStyleContext,
+  SECTPR_SEQUENCE,
+  STYLE_SEQUENCE,
+  TBLPR_SEQUENCE,
+  TCPR_SEQUENCE,
+  TRPR_SEQUENCE,
+  W_NS,
+  applyRunFormatting,
+  cleanSpacesInParagraph,
+  clearHeadingStyle,
+  clearRunStyleOverrides,
+  clearThemeColorAttrs,
+  clearThemeFontAttrs,
+  cmToTwip,
+  findDirectChild,
+  findDirectChildren,
+  getOrCreateFirstChild,
+  getOrCreateOrderedChild,
+  getParagraphText,
+  getParagraphVisibleRuns,
+  getRunText,
+  getWAttr,
+  hasParagraphDrawing,
+  isParagraphBold,
+  mergeParagraphInto,
+  parseStylesContext,
+  preserveAllWhitespaceInDoc,
+  removeDirectChildren,
+  removeWAttr,
+  resolveStyleProp,
+  setAlignment,
+  setIndent,
+  setSpacing,
+  setWAttr,
+  sortChildrenBySequence,
+  stripTrailingPageBreak,
+  twipToCm,
+  uppercaseParagraphText,
+} from "./ooxml";
+import {
+  ClassifiedBlock,
+  classifyDocumentBlocks,
+  isManualListText,
+} from "./docxClassifier";
 
-const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const XML_NS = "http://www.w3.org/XML/1998/namespace";
-const CM_TO_TWIP = 566.9291338583;
-
-const PPR_SEQUENCE = [
-  "pStyle",
-  "keepNext",
-  "keepLines",
-  "pageBreakBefore",
-  "widowControl",
-  "numPr",
-  "pBdr",
-  "shd",
-  "tabs",
-  "spacing",
-  "ind",
-  "jc",
-  "outlineLvl",
-  "rPr",
-  "sectPr",
-];
-
-const RPR_SEQUENCE = [
-  "rStyle",
-  "rFonts",
-  "b",
-  "bCs",
-  "i",
-  "iCs",
-  "caps",
-  "color",
-  "sz",
-  "szCs",
-  "highlight",
-  "u",
-  "shd",
-];
-
-const SECTPR_SEQUENCE = [
-  "headerReference",
-  "footerReference",
-  "type",
-  "pgSz",
-  "pgMar",
-  "pgNumType",
-  "cols",
-  "titlePg",
-  "docGrid",
-];
-
-const FRONT_MATTER_RE =
-  /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|LEMBAR PENGESAHAN|SURAT PERNYATAAN|BAB\s+[IVX0-9]+|DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY)\b/i;
-const COVER_ANCHOR_RE = /^(HALAMAN JUDUL|COVER|SAMPUL)\s*$/i;
 const BAB_ONLY_RE = /^BAB\s+[IVX0-9]+\s*$/i;
-const H1_TEXT_RE =
-  /^(BAB\s+[IVX0-9]+|KATA PENGANTAR|ABSTRAK|ABSTRACT|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY|LAMPIRAN)\b/i;
-const H4_TEXT_RE = /^\d+\.\d+\.\d+\.\d+\.?\s+\S/;
-const H3_TEXT_RE = /^\d+\.\d+\.\d+\.?\s+\S/;
-const H2_TEXT_RE = /^\d+\.\d+\.?\s+\S/;
-const CAPTION_RE = /^(Tabel|Table|Gambar|Figure|Fig\.?)\s+\d/i;
-const MANUAL_LIST_RE = /^(\d+[.)]\s*\S|[a-zA-Z][.)]\s+\S|[-–—•●○▪▫*]\s+\S)/;
-const SIGNATURE_RE =
-  /^([A-Z][a-z]+,\s+\w+\s+\d{4}|Penulis|Penyusun|Mahasiswa)\s*$/i;
-const TOC_DOTS_RE = /\.{4,}\s*\d+\s*$/;
+const BIB_HEADING_RE =
+  /^(DAFTAR PUSTAKA|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\b/i;
 
-const cmToTwip = (cm: number) => Math.round(cm * CM_TO_TWIP);
-const twipToCm = (twip: number) => Number((twip / CM_TO_TWIP).toFixed(2));
+const WP_NS =
+  "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
-function getWAttr(el: Element | null, name: string): string | null {
-  if (!el) return null;
-  return el.getAttribute(`w:${name}`) ?? el.getAttributeNS(W_NS, name);
-}
+const TABLE_HEADER_KEYWORDS_RE =
+  /^(no|kode|id|aspek|indikator|metric|model|check|topik|entitas|use\s*case|unit\s*kerja|pihak|pertimbangan|aktor|tahap|manfaat|komponen|modul|jenis|kategori|bagian|peran|masalah|penyebab|dampak|akar\s*masalah|pertanyaan|jawaban|item|parameter|variabel|metode|kegiatan|tahapan|uraian|fitur|fungsi|atribut|attribute|entity|simbol|notasi|istilah)\b/i;
 
-function setWAttr(el: Element, name: string, value: string): void {
-  el.setAttribute(`w:${name}`, value);
-}
-
-function findDirectChild(parent: Element, localName: string): Element | null {
-  for (let i = 0; i < parent.childNodes.length; i++) {
-    const node = parent.childNodes[i];
-    if (node.nodeType === 1 && (node as Element).localName === localName) {
-      return node as Element;
+function getBodyChildren(body: Element): Element[] {
+  const out: Element[] = [];
+  for (let i = 0; i < body.childNodes.length; i++) {
+    if (body.childNodes[i].nodeType === 1) {
+      out.push(body.childNodes[i] as Element);
     }
   }
-  return null;
+  return out;
 }
 
-function removeDirectChildren(parent: Element, localName: string): void {
+function getEffectivePaperDims(rule: FormatRule): { w: number; h: number } {
+  return rule.paper === "Letter"
+    ? { w: 12240, h: 15840 }
+    : { w: 11906, h: 16838 };
+}
+
+function getTableTargetWidthTwip(rule: FormatRule): number {
+  const paper = getEffectivePaperDims(rule);
+  const printable =
+    paper.w - cmToTwip(rule.marginsCm.left) - cmToTwip(rule.marginsCm.right);
+  if (rule.columns === 2) {
+    const gap = cmToTwip(rule.columnGapCm ?? 0.64);
+    return Math.max(2400, Math.floor((printable - gap) / 2));
+  }
+  return Math.max(3600, printable);
+}
+
+function fitInlineImagesToWidth(p: Element, maxWidthEmu: number): void {
+  const inlines = p.getElementsByTagNameNS(WP_NS, "inline");
+  for (let i = 0; i < inlines.length; i++) {
+    const inline = inlines[i];
+    const extent = inline.getElementsByTagNameNS(WP_NS, "extent")[0];
+    if (!extent) continue;
+    const cx = Number(extent.getAttribute("cx") ?? 0);
+    const cy = Number(extent.getAttribute("cy") ?? 0);
+    if (!cx || !cy || cx <= maxWidthEmu) continue;
+
+    const ratio = maxWidthEmu / cx;
+    const newCx = Math.round(maxWidthEmu);
+    const newCy = Math.max(1000, Math.round(cy * ratio));
+    extent.setAttribute("cx", String(newCx));
+    extent.setAttribute("cy", String(newCy));
+
+    const aExts = inline.getElementsByTagNameNS(A_NS, "ext");
+    for (let j = 0; j < aExts.length; j++) {
+      const aCx = Number(aExts[j].getAttribute("cx") ?? 0);
+      const aCy = Number(aExts[j].getAttribute("cy") ?? 0);
+      if (Math.abs(aCx - cx) <= 2000 && aCy > 0) {
+        aExts[j].setAttribute("cx", String(newCx));
+        aExts[j].setAttribute("cy", String(newCy));
+      }
+    }
+  }
+}
+
+function getRowCellTexts(tr: Element): string[] {
+  return findDirectChildren(tr, "tc").map((tc) =>
+    findDirectChildren(tc, "p")
+      .map((p) => getParagraphText(p))
+      .join(" ")
+      .trim()
+  );
+}
+
+function isKeyValueFormTable(rows: Element[]): boolean {
+  if (rows.length < 2) return false;
+  const firstCells = findDirectChildren(rows[0], "tc");
+  if (firstCells.length !== 2) return false;
+
+  const r0Texts = getRowCellTexts(rows[0]);
+  const c0 = r0Texts[0] ?? "";
+  if (c0 === "") return true;
+  if (TABLE_HEADER_KEYWORDS_RE.test(c0)) return false;
+
+  let c0Sum = 0;
+  let c1Sum = 0;
+  const sampleCount = Math.min(rows.length, 6);
+  for (let i = 0; i < sampleCount; i++) {
+    const cells = getRowCellTexts(rows[i]);
+    if (cells.length !== 2) return false;
+    if (i > 0 && /^\d+\.?$/.test(cells[0])) return false;
+    if (cells[0].length > 48) return false;
+    c0Sum += cells[0].length;
+    c1Sum += cells[1].length;
+  }
+
+  const avgC0 = c0Sum / sampleCount;
+  const avgC1 = c1Sum / sampleCount;
+  return avgC0 <= 38 && avgC1 >= 22 && avgC1 > avgC0;
+}
+
+function isTableHeaderRow(rows: Element[]): boolean {
+  if (rows.length < 2) return false;
+  if (isKeyValueFormTable(rows)) return false;
+
+  const firstRow = rows[0];
+  const trPr = findDirectChild(firstRow, "trPr");
+  if (trPr && findDirectChild(trPr, "tblHeader")) return true;
+
+  const cellTexts = getRowCellTexts(firstRow);
+  if (cellTexts.length === 0) return false;
+  const avgLen =
+    cellTexts.reduce((acc, s) => acc + s.length, 0) / cellTexts.length;
+  return avgLen <= 40 || TABLE_HEADER_KEYWORDS_RE.test(cellTexts[0] ?? "");
+}
+
+function getGridColWidths(tbl: Element): number[] {
+  const tblGrid = findDirectChild(tbl, "tblGrid");
+  if (!tblGrid) return [];
+  return findDirectChildren(tblGrid, "gridCol").map((gc) =>
+    Number(getWAttr(gc, "w") ?? 0)
+  );
+}
+
+const CELL_BULLET_START_RE = /^([•●○▪▫]\s*\S|[-–—*]\s+\S)/;
+
+function estimateTextWidthDxa(
+  text: string,
+  fontPt: number,
+  isBold = false
+): number {
+  const emDxa = fontPt * 20;
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t") units += 0.28;
+    else if (ch >= "A" && ch <= "Z") {
+      units += ch === "M" || ch === "W" ? 0.88 : ch === "I" ? 0.36 : 0.67;
+    } else if (ch >= "0" && ch <= "9") {
+      units += 0.51;
+    } else if (ch === "_") {
+      units += 0.52;
+    } else if ("il.,:;!'|".includes(ch)) {
+      units += 0.28;
+    } else if (ch === "m" || ch === "w") {
+      units += 0.76;
+    } else {
+      units += 0.48;
+    }
+  }
+  return Math.round(units * emDxa * (isBold ? 1.05 : 1));
+}
+
+function getMaxSegmentWidthDxa(
+  text: string,
+  fontPt: number,
+  isBold = false
+): number {
+  const segs = text.split(/[\s/-]+/).filter(Boolean);
+  let maxW = 0;
+  for (const s of segs) {
+    const w = estimateTextWidthDxa(s, fontPt, isBold);
+    if (w > maxW) maxW = w;
+  }
+  return maxW;
+}
+
+function syncTblGridAndRowWidths(
+  doc: Document,
+  tbl: Element,
+  rows: Element[],
+  colWidths: number[]
+): void {
+  if (colWidths.length === 0 || rows.length === 0) return;
+  let tblGrid = findDirectChild(tbl, "tblGrid");
+  if (!tblGrid) {
+    tblGrid = doc.createElementNS(W_NS, "w:tblGrid");
+    tbl.insertBefore(tblGrid, rows[0]);
+  }
+  removeDirectChildren(tblGrid, "gridCol");
+  for (const w of colWidths) {
+    const gc = doc.createElementNS(W_NS, "w:gridCol");
+    setWAttr(gc, "w", String(w));
+    tblGrid.appendChild(gc);
+  }
+}
+
+function clearNonNormalTableCellStyle(pPr: Element): void {
+  clearHeadingStyle(pPr);
+  const pStyle = findDirectChild(pPr, "pStyle");
+  if (pStyle) {
+    const val = (getWAttr(pStyle, "val") ?? "").toLowerCase();
+    if (val && val !== "normal") {
+      pPr.removeChild(pStyle);
+    }
+  }
+}
+
+function healTableCellParagraphs(
+  doc: Document,
+  tc: Element,
+  isHeader: boolean
+): void {
+  const rawPs = findDirectChildren(tc, "p");
+  if (rawPs.length > 1) {
+    for (const cp of rawPs) {
+      if (!getParagraphText(cp) && !hasParagraphDrawing(cp)) {
+        tc.removeChild(cp);
+      }
+    }
+  }
+
+  const ps = findDirectChildren(tc, "p");
+  if (ps.length <= 1) return;
+
   const toRemove: Element[] = [];
-  for (let i = 0; i < parent.childNodes.length; i++) {
-    const node = parent.childNodes[i];
-    if (node.nodeType === 1 && (node as Element).localName === localName) {
-      toRemove.push(node as Element);
+  let active = ps[0];
+
+  for (let i = 1; i < ps.length; i++) {
+    const cur = ps[i];
+    const activePr = findDirectChild(active, "pPr");
+    const curPr = findDirectChild(cur, "pPr");
+    const hasList =
+      (activePr && findDirectChild(activePr, "numPr") !== null) ||
+      (curPr && findDirectChild(curPr, "numPr") !== null);
+    if (hasList || hasParagraphDrawing(active) || hasParagraphDrawing(cur)) {
+      active = cur;
+      continue;
     }
-  }
-  for (const el of toRemove) parent.removeChild(el);
-}
 
-function getOrCreateFirstChild(
-  doc: Document,
-  parent: Element,
-  localName: string
-): Element {
-  const existing = findDirectChild(parent, localName);
-  if (existing) return existing;
-  const el = doc.createElementNS(W_NS, `w:${localName}`);
-  parent.insertBefore(el, parent.firstChild);
-  return el;
-}
+    const txtA = getParagraphText(active);
+    const txtB = getParagraphText(cur);
+    if (!txtA || !txtB) {
+      active = cur;
+      continue;
+    }
 
-function getOrCreateOrderedChild(
-  doc: Document,
-  parent: Element,
-  localName: string,
-  sequence: string[]
-): Element {
-  const existing = findDirectChild(parent, localName);
-  if (existing) return existing;
+    const startsNewItem =
+      /^(UC-\d+\b|\d{1,2}[.)]\s+|[a-zA-Z][.)]\s+|[•●○▪▫\-*]\s*|[A-Za-z][A-Za-z0-9 /()-]{1,35}:)/.test(
+        txtB
+      );
+    const shouldMerge =
+      isHeader ||
+      (!startsNewItem &&
+        !/[.!?;:]$/.test(txtA) &&
+        (!/\)$/.test(txtA) || /^[a-z(,–-]/.test(txtB) || txtB.length <= 24));
 
-  const el = doc.createElementNS(W_NS, `w:${localName}`);
-  const targetRank = sequence.indexOf(localName);
-  const rank = targetRank === -1 ? sequence.length : targetRank;
-
-  let insertBeforeNode: ChildNode | null = null;
-  for (let i = 0; i < parent.childNodes.length; i++) {
-    const child = parent.childNodes[i];
-    if (child.nodeType !== 1) continue;
-    const childRank = sequence.indexOf((child as Element).localName);
-    const effectiveRank = childRank === -1 ? sequence.length : childRank;
-    if (effectiveRank > rank) {
-      insertBeforeNode = child;
-      break;
+    if (shouldMerge) {
+      mergeParagraphInto(active, cur, doc);
+      toRemove.push(cur);
+    } else {
+      active = cur;
     }
   }
 
-  parent.insertBefore(el, insertBeforeNode);
-  return el;
-}
-
-function isInsideTable(el: Element): boolean {
-  let curr: Node | null = el.parentNode;
-  while (curr && curr.nodeType === 1) {
-    if ((curr as Element).localName === "tc") return true;
-    curr = curr.parentNode;
-  }
-  return false;
-}
-
-function getParagraphText(p: Element): string {
-  const parts: string[] = [];
-  const tNodes = p.getElementsByTagNameNS(W_NS, "t");
-  for (let i = 0; i < tNodes.length; i++) {
-    parts.push(tNodes[i].textContent ?? "");
-  }
-  return parts.join("").trim();
-}
-
-// Deteksi paragraf tersembunyi (anchor TOC seperti "HALAMAN JUDUL" putih #FFFFFF / vanish)
-function isHiddenTocAnchor(p: Element, txt: string): boolean {
-  if (COVER_ANCHOR_RE.test(txt)) return true;
-  if (p.getElementsByTagNameNS(W_NS, "vanish").length > 0) return true;
-  const runs = p.getElementsByTagNameNS(W_NS, "r");
-  if (runs.length === 0) return false;
-  let hasTextRun = false;
-  let allWhite = true;
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i];
-    if (!(r.textContent ?? "").trim()) continue;
-    hasTextRun = true;
-    const rPr = findDirectChild(r, "rPr");
-    const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val");
-    if (!col || col.toUpperCase() !== "FFFFFF") {
-      allWhite = false;
-      break;
-    }
-  }
-  return hasTextRun && allWhite;
-}
-
-function cleanSpacesInParagraph(p: Element): void {
-  const tNodes = p.getElementsByTagNameNS(W_NS, "t");
-  for (let i = 0; i < tNodes.length; i++) {
-    const t = tNodes[i];
-    const raw = t.textContent ?? "";
-    if (!raw) continue;
-    let cleaned = raw.replace(/[ \t]{2,}/g, " ");
-    if (i === 0) {
-      cleaned = cleaned.replace(/^(\d+\.)([A-Za-z])/, "$1 $2");
-    }
-    if (cleaned !== raw) {
-      t.textContent = cleaned;
-      t.setAttributeNS(XML_NS, "xml:space", "preserve");
-    }
+  for (const r of toRemove) {
+    if (r.parentNode === tc) tc.removeChild(r);
   }
 }
 
-function uppercaseParagraphText(p: Element): void {
-  const tNodes = p.getElementsByTagNameNS(W_NS, "t");
-  for (let i = 0; i < tNodes.length; i++) {
-    const t = tNodes[i];
-    if (t.textContent) {
-      t.textContent = t.textContent.toUpperCase();
+function scaleWeightsToTotal(
+  weights: number[],
+  targetTotal: number,
+  mins?: number[]
+): number[] {
+  const safeCount = Math.max(1, weights.length);
+  const floor =
+    mins ?? weights.map(() => Math.min(540, Math.floor(targetTotal / safeCount)));
+  const minSum = floor.reduce((a, b) => a + b, 0);
+  if (minSum >= targetTotal) {
+    const fSum = floor.reduce((a, b) => a + b, 0) || 1;
+    const out = floor.map((v) =>
+      Math.max(360, Math.round((v / fSum) * targetTotal))
+    );
+    out[out.length - 1] += targetTotal - out.reduce((a, b) => a + b, 0);
+    return out;
+  }
+
+  const locked = new Array<boolean>(safeCount).fill(false);
+  const out = new Array<number>(safeCount).fill(0);
+  let remaining = targetTotal;
+
+  while (true) {
+    let openWeightSum = 0;
+    for (let i = 0; i < safeCount; i++) {
+      if (!locked[i]) openWeightSum += Math.max(1, weights[i]);
+    }
+    if (openWeightSum <= 0) break;
+
+    let worstIdx = -1;
+    let worstRatio = 1;
+    for (let i = 0; i < safeCount; i++) {
+      if (locked[i]) continue;
+      const prop = (Math.max(1, weights[i]) / openWeightSum) * remaining;
+      if (prop < floor[i]) {
+        const ratio = prop / Math.max(1, floor[i]);
+        if (ratio < worstRatio) {
+          worstRatio = ratio;
+          worstIdx = i;
+        }
+      }
+    }
+
+    if (worstIdx !== -1) {
+      out[worstIdx] = floor[worstIdx];
+      remaining -= floor[worstIdx];
+      locked[worstIdx] = true;
+      continue;
+    }
+
+    let lastOpen = -1;
+    for (let i = 0; i < safeCount; i++) {
+      if (!locked[i]) {
+        out[i] = Math.round(
+          (Math.max(1, weights[i]) / openWeightSum) * remaining
+        );
+        lastOpen = i;
+      }
+    }
+    const diff = targetTotal - out.reduce((a, b) => a + b, 0);
+    if (lastOpen >= 0) out[lastOpen] += diff;
+    else out[out.length - 1] += diff;
+    break;
+  }
+
+  return out;
+}
+
+function computeOptimalColWidthsDxa(
+  tbl: Element,
+  rows: Element[],
+  colCount: number,
+  targetColW: number,
+  isKeyValue: boolean,
+  hasHeader: boolean,
+  tableFontPt: number,
+  hPadTotal: number
+): number[] {
+  const safeCount = Math.max(1, colCount);
+
+  // Kumpulkan panjang teks & token tak terputus per kolom dari isi tabel (sesudah penggabungan baris terpotong)
+  const hdrLens = new Array<number>(safeCount).fill(0);
+  const maxLens = new Array<number>(safeCount).fill(0);
+  const sumLens = new Array<number>(safeCount).fill(0);
+  const rowCounts = new Array<number>(safeCount).fill(0);
+  const maxSegDxa = new Array<number>(safeCount).fill(0);
+  const maxHdrSegDxa = new Array<number>(safeCount).fill(0);
+
+  rows.forEach((tr, rIdx) => {
+    const cells = findDirectChildren(tr, "tc");
+    if (cells.length !== safeCount) return;
+    const isHdr = rIdx === 0 && hasHeader;
+    cells.forEach((tc, cIdx) => {
+      const ps = findDirectChildren(tc, "p");
+      let len = 0;
+      for (const p of ps) {
+        const txt = getParagraphText(p);
+        len += txt.length;
+        const segW = getMaxSegmentWidthDxa(txt, tableFontPt, isHdr);
+        if (segW > maxSegDxa[cIdx]) maxSegDxa[cIdx] = segW;
+        if (isHdr && segW > maxHdrSegDxa[cIdx]) maxHdrSegDxa[cIdx] = segW;
+      }
+      if (isHdr) {
+        hdrLens[cIdx] = len;
+      } else {
+        maxLens[cIdx] = Math.max(maxLens[cIdx], len);
+        sumLens[cIdx] += len;
+        rowCounts[cIdx]++;
+      }
+    });
+  });
+
+  const avgLens = sumLens.map((s, idx) =>
+    rowCounts[idx] > 0 ? s / rowCounts[idx] : hdrLens[idx]
+  );
+
+  // Cek lebar grid existing (atau sel baris pertama)
+  let rawWidths = getGridColWidths(tbl);
+  if (rawWidths.length !== safeCount || rawWidths.some((w) => w <= 0)) {
+    const firstCells = findDirectChildren(rows[0], "tc");
+    if (firstCells.length === safeCount) {
+      rawWidths = firstCells.map((tc) => {
+        const tcPr = findDirectChild(tc, "tcPr");
+        const tcW = tcPr ? findDirectChild(tcPr, "tcW") : null;
+        return tcW && getWAttr(tcW, "type") === "dxa"
+          ? Number(getWAttr(tcW, "w") ?? 0)
+          : 0;
+      });
     }
   }
-}
 
-function applyRunFormatting(
-  doc: Document,
-  p: Element,
-  opts: {
-    font: string;
-    sizeHalfPt?: number;
-    color?: string;
-    bold?: boolean;
-    italic?: boolean;
-    caps?: boolean;
+  const hasValidExisting =
+    rawWidths.length === safeCount && rawWidths.every((v) => v > 0);
+
+  if (isKeyValue && safeCount === 2) {
+    const existingRatio = hasValidExisting
+      ? rawWidths[0] / (rawWidths[0] + rawWidths[1])
+      : 0.28;
+    const clampedRatio = Math.min(0.34, Math.max(0.24, existingRatio));
+    const c0 = Math.round(targetColW * clampedRatio);
+    return [c0, targetColW - c0];
   }
-): void {
-  const runs = p.getElementsByTagNameNS(W_NS, "r");
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i];
-    const rPr = getOrCreateFirstChild(doc, r, "rPr");
 
-    const rFonts = getOrCreateOrderedChild(doc, rPr, "rFonts", RPR_SEQUENCE);
-    setWAttr(rFonts, "ascii", opts.font);
-    setWAttr(rFonts, "hAnsi", opts.font);
-    setWAttr(rFonts, "cs", opts.font);
-    setWAttr(rFonts, "eastAsia", opts.font);
-
-    if (opts.sizeHalfPt !== undefined) {
-      const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
-      setWAttr(sz, "val", String(opts.sizeHalfPt));
-      const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
-      setWAttr(szCs, "val", String(opts.sizeHalfPt));
-    }
-
-    if (opts.color !== undefined) {
-      const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
-      setWAttr(color, "val", opts.color);
-    }
-
-    if (opts.bold === true) {
-      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-      b.removeAttribute("w:val");
-      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-      bCs.removeAttribute("w:val");
-    } else if (opts.bold === false) {
-      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-      setWAttr(b, "val", "0");
-      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-      setWAttr(bCs, "val", "0");
-    }
-
-    if (opts.italic === true) {
-      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-      it.removeAttribute("w:val");
-      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-      itCs.removeAttribute("w:val");
-    } else if (opts.italic === false) {
-      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-      setWAttr(it, "val", "0");
-      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-      setWAttr(itCs, "val", "0");
-    }
-
-    if (opts.caps === true) {
-      const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
-      caps.removeAttribute("w:val");
-    } else if (opts.caps === false) {
-      removeDirectChildren(rPr, "caps");
-    }
-
-    removeDirectChildren(rPr, "highlight");
-    removeDirectChildren(rPr, "shd");
+  const tokCap = Math.floor(targetColW * (safeCount >= 5 ? 0.225 : 0.34));
+  const tokenMins = new Array<number>(safeCount);
+  for (let c = 0; c < safeCount; c++) {
+    const shortDataBoost =
+      maxLens[c] <= 12
+        ? Math.max(maxSegDxa[c], estimateTextWidthDxa("0".repeat(maxLens[c]), tableFontPt))
+        : 0;
+    const reqInner = Math.max(
+      maxHdrSegDxa[c],
+      Math.min(tokCap - hPadTotal - 40, Math.max(maxSegDxa[c], shortDataBoost))
+    );
+    tokenMins[c] = Math.max(
+      Math.min(520, Math.floor(targetColW / safeCount)),
+      Math.min(tokCap, Math.round(reqInner + hPadTotal + 40))
+    );
   }
-}
 
-function setSpacing(
-  doc: Document,
-  pPr: Element,
-  lineTwip: number,
-  beforeTwip: number,
-  afterTwip: number
-): void {
-  const sp = getOrCreateOrderedChild(doc, pPr, "spacing", PPR_SEQUENCE);
-  setWAttr(sp, "line", String(lineTwip));
-  setWAttr(sp, "lineRule", "auto");
-  setWAttr(sp, "before", String(beforeTwip));
-  setWAttr(sp, "after", String(afterTwip));
-}
+  const isEqualSplitGrid =
+    hasValidExisting &&
+    safeCount >= 3 &&
+    Math.max(...rawWidths) - Math.min(...rawWidths) <=
+      Math.max(80, 0.04 * rawWidths.reduce((a, b) => a + b, 0));
 
-function setIndent(
-  doc: Document,
-  pPr: Element,
-  attrs: { left?: number; firstLine?: number; hanging?: number }
-): void {
-  removeDirectChildren(pPr, "ind");
-  const ind = getOrCreateOrderedChild(doc, pPr, "ind", PPR_SEQUENCE);
-  if (attrs.left !== undefined) setWAttr(ind, "left", String(attrs.left));
-  if (attrs.firstLine !== undefined)
-    setWAttr(ind, "firstLine", String(attrs.firstLine));
-  if (attrs.hanging !== undefined)
-    setWAttr(ind, "hanging", String(attrs.hanging));
-}
+  const maxData = Math.max(...maxLens, 1);
+  const minData = Math.min(...maxLens);
+  const needsContentRebalance =
+    (!hasValidExisting || isEqualSplitGrid) &&
+    (maxData / Math.max(1, minData) >= 2.2 ||
+      (Math.min(...hdrLens) <= 8 && maxData >= 45));
 
-function setAlignment(doc: Document, pPr: Element, val: string): void {
-  const jc = getOrCreateOrderedChild(doc, pPr, "jc", PPR_SEQUENCE);
-  setWAttr(jc, "val", val);
-}
-
-function detectHeadingLevel(
-  pStyleVal: string,
-  txt: string,
-  prevWasBabOnly: boolean
-): 0 | 1 | 2 | 3 | 4 {
-  if (COVER_ANCHOR_RE.test(txt)) return 0;
-  if (pStyleVal === "Heading1" || H1_TEXT_RE.test(txt) || prevWasBabOnly) {
-    return 1;
+  if (needsContentRebalance || !hasValidExisting) {
+    const weights = new Array<number>(safeCount);
+    for (let c = 0; c < safeCount; c++) {
+      weights[c] =
+        hdrLens[c] * 0.95 +
+        Math.min(72, avgLens[c]) * 1.15 +
+        Math.sqrt(maxLens[c]) * 2.2 +
+        tokenMins[c] / 160;
+    }
+    return scaleWeightsToTotal(weights, targetColW, tokenMins);
   }
-  if (pStyleVal === "Heading4" || H4_TEXT_RE.test(txt)) return 4;
-  if (pStyleVal === "Heading3" || H3_TEXT_RE.test(txt)) return 3;
-  if (pStyleVal === "Heading2" || H2_TEXT_RE.test(txt)) return 2;
-  return 0;
+
+  return scaleWeightsToTotal(rawWidths, targetColW, tokenMins);
 }
 
-function normalizeCoverTable(doc: Document, tbl: Element, font: string): void {
-  const ps = tbl.getElementsByTagNameNS(W_NS, "p");
-  for (let i = 0; i < ps.length; i++) {
-    applyRunFormatting(doc, ps[i], { font, color: "000000" });
+function normalizeCoverTable(doc: Document, tbl: Element, rule: FormatRule): void {
+  const font = rule.fontFamily;
+  const bodyHalfPt = Math.round(rule.fontSizePt * 2);
+  const hPad = 60;
+  const hPadTotal = hPad * 2;
+  const printable = getTableTargetWidthTwip(rule);
+
+  const rows = findDirectChildren(tbl, "tr");
+  if (rows.length === 0) return;
+
+  const colCount = rows.reduce((max, tr) => {
+    const rowCols = findDirectChildren(tr, "tc").reduce((acc, tc) => {
+      const tcPr = findDirectChild(tc, "tcPr");
+      const gs = Number(
+        getWAttr(tcPr ? findDirectChild(tcPr, "gridSpan") : null, "val") ?? 1
+      );
+      return acc + gs;
+    }, 0);
+    return Math.max(max, rowCols);
+  }, 0);
+
+  const existingGcols = getGridColWidths(tbl);
+  const maxLineW = new Array<number>(colCount).fill(0);
+  const maxTokW = new Array<number>(colCount).fill(0);
+
+  for (const tr of rows) {
+    const cells = findDirectChildren(tr, "tc");
+    if (cells.length !== colCount) continue;
+    cells.forEach((tc, cIdx) => {
+      for (const p of findDirectChildren(tc, "p")) {
+        const txt = getParagraphText(p);
+        const lineW = estimateTextWidthDxa(txt, rule.fontSizePt, false);
+        const tokW = getMaxSegmentWidthDxa(txt, rule.fontSizePt, false);
+        if (lineW > maxLineW[cIdx]) maxLineW[cIdx] = lineW;
+        if (tokW > maxTokW[cIdx]) maxTokW[cIdx] = tokW;
+      }
+    });
+  }
+
+  const desiredCols = new Array<number>(colCount);
+  const minCoverCols = new Array<number>(colCount);
+  for (let c = 0; c < colCount; c++) {
+    const baseExisting =
+      existingGcols.length === colCount && existingGcols[c] > 0
+        ? existingGcols[c]
+        : 0;
+    const minNeed = Math.max(480, maxTokW[c] + hPadTotal + 120);
+    const comfortableNeed = Math.min(
+      Math.floor(printable * 0.56),
+      Math.max(minNeed, maxLineW[c] + hPadTotal + 160)
+    );
+    minCoverCols[c] = Math.min(Math.floor(printable / Math.max(1, colCount)), minNeed);
+    desiredCols[c] = Math.max(baseExisting, comfortableNeed);
+  }
+
+  const desiredSum = desiredCols.reduce((a, b) => a + b, 0);
+  const coverWidths =
+    desiredSum > printable
+      ? scaleWeightsToTotal(desiredCols, printable, minCoverCols)
+      : desiredCols;
+  const finalTblW = coverWidths.reduce((a, b) => a + b, 0);
+
+  const tblPr = getOrCreateOrderedChild(doc, tbl, "tblPr", TBLPR_SEQUENCE);
+  removeDirectChildren(tblPr, "tblStyle");
+  removeDirectChildren(tblPr, "tblInd");
+  removeDirectChildren(tblPr, "tblLook");
+
+  const tblW = getOrCreateOrderedChild(doc, tblPr, "tblW", TBLPR_SEQUENCE);
+  setWAttr(tblW, "w", String(finalTblW));
+  setWAttr(tblW, "type", "dxa");
+
+  const jcTbl = getOrCreateOrderedChild(doc, tblPr, "jc", TBLPR_SEQUENCE);
+  setWAttr(jcTbl, "val", "center");
+
+  // Tabel cover (daftar anggota kelompok / meta sampul) bebas border agar tampil bersih
+  removeDirectChildren(tblPr, "tblBorders");
+  const borders = getOrCreateOrderedChild(doc, tblPr, "tblBorders", TBLPR_SEQUENCE);
+  for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
+    const b = doc.createElementNS(W_NS, `w:${side}`);
+    setWAttr(b, "val", "none");
+    setWAttr(b, "sz", "0");
+    setWAttr(b, "space", "0");
+    setWAttr(b, "color", "auto");
+    borders.appendChild(b);
+  }
+
+  removeDirectChildren(tblPr, "tblLayout");
+  const layout = getOrCreateOrderedChild(doc, tblPr, "tblLayout", TBLPR_SEQUENCE);
+  setWAttr(layout, "type", "fixed");
+
+  removeDirectChildren(tblPr, "tblCellMar");
+  const tblCellMar = getOrCreateOrderedChild(doc, tblPr, "tblCellMar", TBLPR_SEQUENCE);
+  for (const [side, val] of [
+    ["top", "40"],
+    ["left", String(hPad)],
+    ["bottom", "40"],
+    ["right", String(hPad)],
+  ]) {
+    const m = doc.createElementNS(W_NS, `w:${side}`);
+    setWAttr(m, "w", val);
+    setWAttr(m, "type", "dxa");
+    tblCellMar.appendChild(m);
+  }
+  sortChildrenBySequence(tblPr, TBLPR_SEQUENCE);
+
+  syncTblGridAndRowWidths(doc, tbl, rows, coverWidths);
+
+  for (const tr of rows) {
+    removeDirectChildren(tr, "tblPrEx");
+    const trPr = findDirectChild(tr, "trPr");
+    if (trPr) {
+      removeDirectChildren(trPr, "tblHeader");
+      removeDirectChildren(trPr, "trHeight");
+      getOrCreateOrderedChild(doc, trPr, "cantSplit", TRPR_SEQUENCE);
+      sortChildrenBySequence(trPr, TRPR_SEQUENCE);
+    }
+    const cells = findDirectChildren(tr, "tc");
+    let colCursor = 0;
+    for (const tc of cells) {
+      const tcPr = getOrCreateFirstChild(doc, tc, "tcPr");
+      const gridSpan = Math.max(
+        1,
+        Number(getWAttr(findDirectChild(tcPr, "gridSpan"), "val") ?? 1)
+      );
+      let spanWidth = 0;
+      for (let g = 0; g < gridSpan; g++) {
+        spanWidth += coverWidths[colCursor + g] ?? Math.floor(finalTblW / Math.max(1, colCount));
+      }
+      colCursor += gridSpan;
+      const tcW = getOrCreateOrderedChild(doc, tcPr, "tcW", TCPR_SEQUENCE);
+      setWAttr(tcW, "w", String(spanWidth));
+      setWAttr(tcW, "type", "dxa");
+
+      removeDirectChildren(tcPr, "tcBorders");
+      removeDirectChildren(tcPr, "tcMar");
+      removeDirectChildren(tcPr, "shd");
+      const shd = getOrCreateOrderedChild(doc, tcPr, "shd", TCPR_SEQUENCE);
+      setWAttr(shd, "val", "clear");
+      setWAttr(shd, "color", "auto");
+      setWAttr(shd, "fill", "auto");
+      const vAlign = getOrCreateOrderedChild(doc, tcPr, "vAlign", TCPR_SEQUENCE);
+      setWAttr(vAlign, "val", "top");
+      sortChildrenBySequence(tcPr, TCPR_SEQUENCE);
+
+      for (const cp of findDirectChildren(tc, "p")) {
+        cleanSpacesInParagraph(cp);
+        const pPr = getOrCreateFirstChild(doc, cp, "pPr");
+        clearNonNormalTableCellStyle(pPr);
+        setIndent(doc, pPr, { left: 0, firstLine: 0 });
+        removeDirectChildren(pPr, "tabs");
+        setSpacing(doc, pPr, 240, 20, 20);
+        const txt = getParagraphText(cp);
+        const isCenteredCoverCell = /^\d{1,2}\.?$/.test(txt) || txt === ":";
+        setAlignment(doc, pPr, isCenteredCoverCell ? "center" : "left");
+        applyRunFormatting(doc, cp, {
+          font,
+          sizeHalfPt: bodyHalfPt,
+          color: "000000",
+          bold: false,
+          italic: false,
+          caps: false,
+        });
+      }
+    }
   }
 }
 
 function normalizeTable(
   doc: Document,
   tbl: Element,
-  font: string,
-  isTwoColumn: boolean
+  rule: FormatRule,
+  sectionPrintableTwip?: number
 ): void {
-  const tblPr = getOrCreateFirstChild(doc, tbl, "tblPr");
+  const font = rule.fontFamily;
+  const isTwoColumn = rule.columns === 2;
+  const targetColW = sectionPrintableTwip ?? getTableTargetWidthTwip(rule);
 
-  const tblW = getOrCreateFirstChild(doc, tblPr, "tblW");
-  setWAttr(tblW, "w", "5000");
-  setWAttr(tblW, "type", "pct");
+  let rows = findDirectChildren(tbl, "tr");
+  if (rows.length === 0) return;
 
-  removeDirectChildren(tblPr, "tblLayout");
-  const layout = doc.createElementNS(W_NS, "w:tblLayout");
-  setWAttr(layout, "type", "autofit");
-  tblPr.appendChild(layout);
+  const isKeyValue = isKeyValueFormTable(rows);
+  const hasHeader = !isKeyValue && isTableHeaderRow(rows);
+
+  // Hapus baris header duplikat di tengah tabel (sisa pecah halaman konversi PDF)
+  if (hasHeader && rows.length >= 3) {
+    const r0Norm = getRowCellTexts(rows[0]).map((s) =>
+      s.replace(/\s+/g, " ").trim().toLowerCase()
+    );
+    if (r0Norm.length >= 2 && r0Norm.filter(Boolean).length >= 2) {
+      for (let r = rows.length - 1; r >= 1; r--) {
+        const rcNorm = getRowCellTexts(rows[r]).map((s) =>
+          s.replace(/\s+/g, " ").trim().toLowerCase()
+        );
+        if (
+          rcNorm.length === r0Norm.length &&
+          rcNorm.every((t, idx) => t === r0Norm[idx])
+        ) {
+          tbl.removeChild(rows[r]);
+        }
+      }
+      rows = findDirectChildren(tbl, "tr");
+    }
+  }
+
+  // Gabungkan paragraf yang terpotong ganti baris di dalam sel sebelum menghitung lebar optimal kolom
+  rows.forEach((tr, rIdx) => {
+    const isHeader = hasHeader && rIdx === 0;
+    for (const tc of findDirectChildren(tr, "tc")) {
+      healTableCellParagraphs(doc, tc, isHeader);
+    }
+  });
+
+  const maxGridCols = rows.reduce((max, tr) => {
+    const rowCols = findDirectChildren(tr, "tc").reduce((acc, tc) => {
+      const tcPr = findDirectChild(tc, "tcPr");
+      const gs = Number(getWAttr(tcPr ? findDirectChild(tcPr, "gridSpan") : null, "val") ?? 1);
+      return acc + gs;
+    }, 0);
+    return Math.max(max, rowCols);
+  }, 0);
+
+  const baseTablePt =
+    rule.table?.fontSizePt ?? (isTwoColumn ? 8 : Math.max(9, Math.min(10, rule.fontSizePt - 1)));
+  const tableFontPt =
+    !isTwoColumn && maxGridCols >= 5 ? Math.min(baseTablePt, 9) : baseTablePt;
+  const hPad = maxGridCols >= 8 ? 60 : maxGridCols >= 5 ? 85 : 110;
+  const dxaWidths = computeOptimalColWidthsDxa(
+    tbl,
+    rows,
+    maxGridCols,
+    targetColW,
+    isKeyValue,
+    hasHeader,
+    tableFontPt,
+    hPad * 2
+  );
+
+  // Tentukan kolom mana yang berisi seluruhnya data pendek / kode (<= 6 char atau NIM) untuk diratakan tengah
+  const colAllShortCentered = new Array<boolean>(maxGridCols).fill(!isKeyValue && maxGridCols >= 3);
+  if (!isKeyValue && maxGridCols >= 3) {
+    rows.forEach((tr, rIdx) => {
+      if (hasHeader && rIdx === 0) return;
+      const cells = findDirectChildren(tr, "tc");
+      if (cells.length !== maxGridCols) {
+        colAllShortCentered.fill(false);
+        return;
+      }
+      cells.forEach((tc, cIdx) => {
+        if (!colAllShortCentered[cIdx]) return;
+        const ps = findDirectChildren(tc, "p");
+        const txt = ps.map((p) => getParagraphText(p)).join(" ").trim();
+        const isShortCentered =
+          ps.length <= 1 &&
+          ((txt.length <= 6 && /^(\d+\.?|[A-Z]{1,3}-?\d{1,3}|[xX✓✔✗×\-—*]+|Dalam|Luar|Ya|Tidak|OK|PASS|FAIL|)$/i.test(txt)) ||
+            /^\d{6,14}$/.test(txt));
+        if (!isShortCentered) {
+          colAllShortCentered[cIdx] = false;
+        }
+      });
+    });
+  }
+
+  // Konfigurasi <w:tblPr> yang seragam, terpusat, tanpa tblInd nyasar
+  const tblPr = getOrCreateOrderedChild(doc, tbl, "tblPr", TBLPR_SEQUENCE);
+  removeDirectChildren(tblPr, "tblInd");
+
+  const tblW = getOrCreateOrderedChild(doc, tblPr, "tblW", TBLPR_SEQUENCE);
+  setWAttr(tblW, "w", String(targetColW));
+  setWAttr(tblW, "type", "dxa");
+
+  const jcTbl = getOrCreateOrderedChild(doc, tblPr, "jc", TBLPR_SEQUENCE);
+  setWAttr(jcTbl, "val", "center");
 
   removeDirectChildren(tblPr, "tblBorders");
-  const borders = doc.createElementNS(W_NS, "w:tblBorders");
-  for (const side of [
-    "top",
-    "left",
-    "bottom",
-    "right",
-    "insideH",
-    "insideV",
-  ]) {
+  const borders = getOrCreateOrderedChild(doc, tblPr, "tblBorders", TBLPR_SEQUENCE);
+  for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
     const b = doc.createElementNS(W_NS, `w:${side}`);
     setWAttr(b, "val", "single");
     setWAttr(b, "sz", "4");
     setWAttr(b, "space", "0");
-    setWAttr(b, "color", "888888");
+    setWAttr(b, "color", "999999");
     borders.appendChild(b);
   }
-  tblPr.appendChild(borders);
 
-  const cellFontHalfPt = isTwoColumn ? 16 : 20;
-  const rows: Element[] = [];
-  for (let i = 0; i < tbl.childNodes.length; i++) {
-    const n = tbl.childNodes[i];
-    if (n.nodeType === 1 && (n as Element).localName === "tr") {
-      rows.push(n as Element);
-    }
+  removeDirectChildren(tblPr, "tblLayout");
+  const layout = getOrCreateOrderedChild(doc, tblPr, "tblLayout", TBLPR_SEQUENCE);
+  setWAttr(layout, "type", "fixed");
+
+  removeDirectChildren(tblPr, "tblCellMar");
+  const tblCellMar = getOrCreateOrderedChild(doc, tblPr, "tblCellMar", TBLPR_SEQUENCE);
+  for (const [side, val] of [
+    ["top", "80"],
+    ["left", String(hPad)],
+    ["bottom", "80"],
+    ["right", String(hPad)],
+  ]) {
+    const m = doc.createElementNS(W_NS, `w:${side}`);
+    setWAttr(m, "w", val);
+    setWAttr(m, "type", "dxa");
+    tblCellMar.appendChild(m);
   }
+  sortChildrenBySequence(tblPr, TBLPR_SEQUENCE);
+
+  // Perbarui <w:tblGrid> sesuai lebar dxaWidths final
+  syncTblGridAndRowWidths(doc, tbl, rows, dxaWidths);
+
+  const cellFontHalfPt = Math.round(tableFontPt * 2);
+  const headerFill = rule.table?.headerFill ?? "EAEAEA";
+
+  const isCompactTable =
+    maxGridCols >= 8 ||
+    rows.every((tr) =>
+      findDirectChildren(tr, "tc").every(
+        (tc) => getParagraphText(findDirectChild(tc, "p") ?? tc).length <= 28
+      )
+    );
 
   rows.forEach((tr, rIdx) => {
-    const trPr = getOrCreateFirstChild(doc, tr, "trPr");
-    if (!findDirectChild(trPr, "cantSplit")) {
-      trPr.appendChild(doc.createElementNS(W_NS, "w:cantSplit"));
-    }
-    if (rIdx === 0 && !findDirectChild(trPr, "tblHeader")) {
-      trPr.appendChild(doc.createElementNS(W_NS, "w:tblHeader"));
-    }
+    removeDirectChildren(tr, "tblPrEx");
+    const isHeader = hasHeader && rIdx === 0;
+    const cells = findDirectChildren(tr, "tc");
 
-    for (let c = 0; c < tr.childNodes.length; c++) {
-      const node = tr.childNodes[c];
-      if (node.nodeType !== 1 || (node as Element).localName !== "tc") continue;
-      const tc = node as Element;
+    const rowTotalChars = cells.reduce(
+      (sum, tc) =>
+        sum +
+        findDirectChildren(tc, "p")
+          .map((p) => getParagraphText(p).length)
+          .reduce((a, b) => a + b, 0),
+      0
+    );
+
+    const trPr = getOrCreateOrderedChild(doc, tr, "trPr", ROW_SEQUENCE);
+    removeDirectChildren(trPr, "trHeight");
+    if (rowTotalChars <= 650) {
+      getOrCreateOrderedChild(doc, trPr, "cantSplit", TRPR_SEQUENCE);
+    } else {
+      removeDirectChildren(trPr, "cantSplit");
+    }
+    if (isHeader) {
+      getOrCreateOrderedChild(doc, trPr, "tblHeader", TRPR_SEQUENCE);
+    } else {
+      removeDirectChildren(trPr, "tblHeader");
+    }
+    sortChildrenBySequence(trPr, TRPR_SEQUENCE);
+
+    let colCursor = 0;
+
+    for (let cIdx = 0; cIdx < cells.length; cIdx++) {
+      const tc = cells[cIdx];
       const tcPr = getOrCreateFirstChild(doc, tc, "tcPr");
+      const gridSpan = Math.max(
+        1,
+        Number(getWAttr(findDirectChild(tcPr, "gridSpan"), "val") ?? 1)
+      );
 
-      const tcW = findDirectChild(tcPr, "tcW");
-      if (tcW) {
-        setWAttr(tcW, "w", "0");
-        setWAttr(tcW, "type", "auto");
+      let spanWidth = 0;
+      for (let g = 0; g < gridSpan; g++) {
+        spanWidth += dxaWidths[colCursor + g] ?? Math.floor(targetColW / Math.max(1, maxGridCols));
       }
+      const tcW = getOrCreateOrderedChild(doc, tcPr, "tcW", TCPR_SEQUENCE);
+      setWAttr(tcW, "w", String(spanWidth));
+      setWAttr(tcW, "type", "dxa");
 
+      const effectiveColIdx = colCursor;
+      colCursor += gridSpan;
+
+      const isKeyLabelCell = isKeyValue && cIdx === 0;
+      removeDirectChildren(tcPr, "tcBorders");
       removeDirectChildren(tcPr, "shd");
-      const shd = doc.createElementNS(W_NS, "w:shd");
+      const shd = getOrCreateOrderedChild(doc, tcPr, "shd", TCPR_SEQUENCE);
       setWAttr(shd, "val", "clear");
       setWAttr(shd, "color", "auto");
-      setWAttr(shd, "fill", rIdx === 0 ? "EAEAEA" : "auto");
-      tcPr.appendChild(shd);
+      setWAttr(
+        shd,
+        "fill",
+        isHeader ? headerFill : isKeyLabelCell ? "F3F4F6" : "auto"
+      );
 
       removeDirectChildren(tcPr, "tcMar");
-      const tcMar = doc.createElementNS(W_NS, "w:tcMar");
-      for (const [side, val] of [
-        ["top", "80"],
-        ["bottom", "80"],
-        ["left", "120"],
-        ["right", "120"],
-      ]) {
-        const m = doc.createElementNS(W_NS, `w:${side}`);
-        setWAttr(m, "w", val);
-        setWAttr(m, "type", "dxa");
-        tcMar.appendChild(m);
-      }
-      tcPr.appendChild(tcMar);
 
-      const cellPs: Element[] = [];
-      for (let pIdx = 0; pIdx < tc.childNodes.length; pIdx++) {
-        const pn = tc.childNodes[pIdx];
-        if (pn.nodeType === 1 && (pn as Element).localName === "p") {
-          cellPs.push(pn as Element);
-        }
-      }
-      if (cellPs.length > 1) {
-        for (const cp of cellPs) {
-          if (!getParagraphText(cp)) tc.removeChild(cp);
-        }
-      }
+      const vAlign = getOrCreateOrderedChild(doc, tcPr, "vAlign", TCPR_SEQUENCE);
+      setWAttr(vAlign, "val", isHeader || isCompactTable ? "center" : "top");
+      sortChildrenBySequence(tcPr, TCPR_SEQUENCE);
 
-      for (let pIdx = 0; pIdx < tc.childNodes.length; pIdx++) {
-        const pn = tc.childNodes[pIdx];
-        if (pn.nodeType !== 1 || (pn as Element).localName !== "p") continue;
-        const cp = pn as Element;
+      const cellPs = findDirectChildren(tc, "p");
+      for (const cp of cellPs) {
         cleanSpacesInParagraph(cp);
         const txt = getParagraphText(cp);
+        if (!txt && hasParagraphDrawing(cp)) {
+          const pPr = getOrCreateFirstChild(doc, cp, "pPr");
+          setAlignment(doc, pPr, "center");
+          setIndent(doc, pPr, { left: 0, firstLine: 0 });
+          continue;
+        }
         const pPr = getOrCreateFirstChild(doc, cp, "pPr");
+        const hasNumPr = findDirectChild(pPr, "numPr") !== null;
+        if (!hasNumPr) {
+          clearNonNormalTableCellStyle(pPr);
+        } else {
+          clearHeadingStyle(pPr);
+        }
+        removeDirectChildren(pPr, "tabs");
+        const isCellList =
+          !isHeader &&
+          (hasNumPr ||
+            CELL_BULLET_START_RE.test(txt) ||
+            (cellPs.length >= 2 && isManualListText(txt)));
         setSpacing(doc, pPr, 240, 20, 20);
-        removeDirectChildren(pPr, "ind");
-        const isShortNum = txt.length <= 4 && /^\d+$/.test(txt);
-        setAlignment(doc, pPr, rIdx === 0 || isShortNum ? "center" : "left");
+        if (isCellList) {
+          setIndent(doc, pPr, { left: 260, hanging: 240 });
+        } else {
+          setIndent(doc, pPr, { left: 0, firstLine: 0 });
+        }
+
+        const isShortCodeOrMark =
+          !isKeyValue &&
+          ((gridSpan === 1 && colAllShortCentered[effectiveColIdx]) ||
+            (txt.length <= 4 && /^\d+\.?$/.test(txt)));
+        const targetCellJc = isHeader || isShortCodeOrMark ? "center" : "left";
+        setAlignment(doc, pPr, targetCellJc);
+
         applyRunFormatting(doc, cp, {
           font,
           sizeHalfPt: cellFontHalfPt,
           color: "000000",
-          bold: rIdx === 0 ? true : undefined,
-          italic: rIdx === 0 ? false : undefined,
+          bold:
+            isHeader || isKeyLabelCell
+              ? true
+              : isKeyValue && rIdx === 0 && cIdx === 1
+              ? false
+              : undefined,
+          italic: isHeader ? false : undefined,
           caps: false,
         });
       }
@@ -465,28 +948,108 @@ function syncStylesXml(stylesDoc: Document, rule: FormatRule): void {
   const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
   const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
   const lineTwip = Math.round(rule.lineSpacing * 240);
+  const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
+  const h1Color = rule.headings.h1Color ?? "000000";
+
+  // 1. Bersihkan docDefaults dari font/warna tema bawaan Word
+  const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
+  if (docDefaults) {
+    const rPrDef = findDirectChild(docDefaults, "rPrDefault");
+    const defRPr = rPrDef ? findDirectChild(rPrDef, "rPr") : null;
+    if (defRPr) {
+      const rFonts = getOrCreateOrderedChild(
+        stylesDoc,
+        defRPr,
+        "rFonts",
+        RPR_SEQUENCE
+      );
+      clearThemeFontAttrs(rFonts);
+      setWAttr(rFonts, "ascii", font);
+      setWAttr(rFonts, "hAnsi", font);
+      setWAttr(rFonts, "cs", font);
+      setWAttr(rFonts, "eastAsia", font);
+
+      const sz = getOrCreateOrderedChild(stylesDoc, defRPr, "sz", RPR_SEQUENCE);
+      setWAttr(sz, "val", String(bodyHalfPt));
+      const szCs = getOrCreateOrderedChild(stylesDoc, defRPr, "szCs", RPR_SEQUENCE);
+      setWAttr(szCs, "val", String(bodyHalfPt));
+    }
+  }
+
+  // 2. Pastikan style Normal, Heading1..Heading4, dan Caption ada dan tersinkron sesuai urutan CT_Style
+  const stylesRoot = stylesDoc.getElementsByTagNameNS(W_NS, "styles")[0];
+  const existingIds = new Set<string>();
+  const existingStyles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+  for (let i = 0; i < existingStyles.length; i++) {
+    const sid = getWAttr(existingStyles[i], "styleId");
+    if (sid) existingIds.add(sid);
+  }
+  if (stylesRoot) {
+    for (const reqId of ["Normal", "Heading1", "Heading2", "Heading3", "Heading4", "Caption"]) {
+      if (!existingIds.has(reqId)) {
+        const st = stylesDoc.createElementNS(W_NS, "w:style");
+        setWAttr(st, "type", "paragraph");
+        setWAttr(st, "styleId", reqId);
+        const nm = stylesDoc.createElementNS(W_NS, "w:name");
+        setWAttr(
+          nm,
+          "val",
+          reqId === "Normal"
+            ? "Normal"
+            : reqId === "Caption"
+            ? "caption"
+            : `heading ${reqId.slice(-1)}`
+        );
+        st.appendChild(nm);
+        if (reqId !== "Normal") {
+          const bo = stylesDoc.createElementNS(W_NS, "w:basedOn");
+          setWAttr(bo, "val", "Normal");
+          st.appendChild(bo);
+          const nx = stylesDoc.createElementNS(W_NS, "w:next");
+          setWAttr(nx, "val", "Normal");
+          st.appendChild(nx);
+        }
+        stylesRoot.appendChild(st);
+      }
+    }
+  }
 
   const styles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
   for (let i = 0; i < styles.length; i++) {
     const st = styles[i];
     const styleId = getWAttr(st, "styleId");
+    const styleType = getWAttr(st, "type");
+    if (styleType === "table") {
+      const tblPPr = findDirectChild(st, "pPr");
+      if (tblPPr) {
+        setIndent(stylesDoc, tblPPr, { left: 0, firstLine: 0 });
+        sortChildrenBySequence(tblPPr, PPR_SEQUENCE);
+        sortChildrenBySequence(st, STYLE_SEQUENCE);
+      }
+      continue;
+    }
     if (
       styleId !== "Normal" &&
       styleId !== "Heading1" &&
       styleId !== "Heading2" &&
       styleId !== "Heading3" &&
-      styleId !== "Heading4"
+      styleId !== "Heading4" &&
+      styleId !== "Caption"
     ) {
       continue;
     }
 
-    const rPr = getOrCreateFirstChild(stylesDoc, st, "rPr");
+    // Pastikan pPr SELALU berada sebelum rPr di dalam <w:style> sesuai CT_Style!
+    const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+    const rPr = getOrCreateOrderedChild(stylesDoc, st, "rPr", STYLE_SEQUENCE);
+
     const rFonts = getOrCreateOrderedChild(
       stylesDoc,
       rPr,
       "rFonts",
       RPR_SEQUENCE
     );
+    clearThemeFontAttrs(rFonts);
     setWAttr(rFonts, "ascii", font);
     setWAttr(rFonts, "hAnsi", font);
     setWAttr(rFonts, "cs", font);
@@ -498,7 +1061,8 @@ function syncStylesXml(stylesDoc: Document, rule: FormatRule): void {
       "color",
       RPR_SEQUENCE
     );
-    setWAttr(color, "val", "000000");
+    clearThemeColorAttrs(color);
+    setWAttr(color, "val", styleId === "Heading1" ? h1Color : "000000");
 
     const szVal =
       styleId === "Heading1"
@@ -507,6 +1071,8 @@ function syncStylesXml(stylesDoc: Document, rule: FormatRule): void {
         ? h2HalfPt
         : styleId === "Heading3" || styleId === "Heading4"
         ? h3HalfPt
+        : styleId === "Caption"
+        ? Math.round((rule.caption?.fontSizePt ?? Math.max(8, rule.fontSizePt - 1)) * 2)
         : bodyHalfPt;
 
     const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
@@ -514,52 +1080,142 @@ function syncStylesXml(stylesDoc: Document, rule: FormatRule): void {
     const szCs = getOrCreateOrderedChild(stylesDoc, rPr, "szCs", RPR_SEQUENCE);
     setWAttr(szCs, "val", String(szVal));
 
-    const pPr = getOrCreateFirstChild(stylesDoc, st, "pPr");
-    if (styleId === "Heading1") {
-      const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
-      b.removeAttribute("w:val");
-      const caps = getOrCreateOrderedChild(stylesDoc, rPr, "caps", RPR_SEQUENCE);
-      caps.removeAttribute("w:val");
-      setAlignment(stylesDoc, pPr, "center");
+    if (styleId === "Normal") {
+      setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
-      setSpacing(stylesDoc, pPr, lineTwip, 0, 240);
+      setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
+    } else if (styleId === "Heading1") {
+      const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
+      if (rule.headings.h1Bold === false) {
+        setWAttr(b, "val", "0");
+      } else {
+        removeWAttr(b, "val");
+      }
+      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      if (rule.headings.h1Uppercase) {
+        const caps = getOrCreateOrderedChild(stylesDoc, rPr, "caps", RPR_SEQUENCE);
+        removeWAttr(caps, "val");
+      } else {
+        removeDirectChildren(rPr, "caps");
+      }
+      setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+      setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+      setSpacing(stylesDoc, pPr, lineTwip, 0, rule.spaceAfterPt === 0 ? 0 : 240);
+      const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "0");
     } else if (styleId === "Heading2") {
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
-      b.removeAttribute("w:val");
+      removeWAttr(b, "val");
+      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      removeDirectChildren(rPr, "caps");
       setAlignment(stylesDoc, pPr, "left");
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+      const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "1");
     } else if (styleId === "Heading3") {
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
-      b.removeAttribute("w:val");
+      removeWAttr(b, "val");
+      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      removeDirectChildren(rPr, "caps");
       setAlignment(stylesDoc, pPr, "left");
-      setIndent(stylesDoc, pPr, { left: 340, firstLine: 0 });
+      setIndent(stylesDoc, pPr, {
+        left: rule.headings.indentSubheadings ? 340 : 0,
+        firstLine: 0,
+      });
+      const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "2");
     } else if (styleId === "Heading4") {
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
-      setWAttr(b, "val", "0");
+      if (rule.headings.indentSubheadings) {
+        setWAttr(b, "val", "0");
+      } else {
+        removeWAttr(b, "val");
+      }
+      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      removeDirectChildren(rPr, "caps");
       setAlignment(stylesDoc, pPr, "left");
-      setIndent(stylesDoc, pPr, { left: 680, firstLine: 0 });
+      setIndent(stylesDoc, pPr, {
+        left: rule.headings.indentSubheadings ? 680 : 0,
+        firstLine: 0,
+      });
+      const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "3");
+    } else if (styleId === "Caption") {
+      const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
+      removeWAttr(b, "val");
+      setAlignment(stylesDoc, pPr, "center");
+      setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
     }
+    sortChildrenBySequence(pPr, PPR_SEQUENCE);
+    sortChildrenBySequence(rPr, RPR_SEQUENCE);
+    sortChildrenBySequence(st, STYLE_SEQUENCE);
   }
+}
+
+function getEffectiveRunProps(
+  r: Element,
+  pStyleVal: string,
+  styleCtx: ResolvedStyleContext
+): { font: string; sizePt: number; color: string; hasThemeMismatch: boolean } {
+  const rPr = findDirectChild(r, "rPr");
+  const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+  const asciiTheme = getWAttr(rf, "asciiTheme");
+  const explicitFont = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi");
+  const styleFont = resolveStyleProp(styleCtx, pStyleVal, "font");
+  const font = explicitFont ?? styleFont ?? styleCtx.defaultFont;
+
+  const szAttr = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val");
+  const explicitSize = szAttr && Number(szAttr) > 0 ? Number(szAttr) / 2 : undefined;
+  const styleSize = resolveStyleProp(styleCtx, pStyleVal, "sizePt");
+  const sizePt = explicitSize ?? styleSize ?? styleCtx.defaultSizePt;
+
+  const colEl = rPr ? findDirectChild(rPr, "color") : null;
+  const explicitColor = getWAttr(colEl, "val");
+  const themeColor = getWAttr(colEl, "themeColor");
+  const styleColor = resolveStyleProp(styleCtx, pStyleVal, "color");
+  const color = explicitColor ?? styleColor ?? "000000";
+
+  return {
+    font,
+    sizePt,
+    color,
+    hasThemeMismatch: Boolean(asciiTheme || themeColor),
+  };
 }
 
 export async function auditDocx(
   file: File,
   rule: FormatRule
 ): Promise<AuditReport> {
-  const zip = await JSZip.loadAsync(file);
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
   if (!docFile) {
     throw new Error("File .docx tidak valid (word/document.xml tidak ditemukan).");
   }
 
   const parser = new DOMParser();
-  const doc = parser.parseFromString(
-    await docFile.async("text"),
-    "application/xml"
-  );
+  const doc = parser.parseFromString(await docFile.async("text"), "application/xml");
+  if (doc.getElementsByTagName("parsererror").length > 0) {
+    throw new Error("Struktur XML pada word/document.xml rusak atau tidak valid.");
+  }
+
+  const stylesFile = zip.file("word/styles.xml");
+  const stylesDoc = stylesFile
+    ? parser.parseFromString(await stylesFile.async("text"), "application/xml")
+    : null;
+  const styleCtx = parseStylesContext(stylesDoc);
+
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) {
+    throw new Error("Struktur <w:body> tidak ditemukan pada word/document.xml.");
+  }
 
   const issues: AuditIssue[] = [];
-  const totalChecks = 8;
+  const totalChecks = 9;
   let passedChecks = 0;
 
   const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
@@ -568,10 +1224,13 @@ export async function auditDocx(
 
   // 1. Ukuran Kertas
   const pgSz = lastSect ? findDirectChild(lastSect, "pgSz") : null;
-  const actualW = Number(getWAttr(pgSz, "w") ?? 0);
-  const actualH = Number(getWAttr(pgSz, "h") ?? 0);
-  const expectedW = rule.paper === "Letter" ? 12240 : 11906;
-  const expectedH = rule.paper === "Letter" ? 15840 : 16838;
+  const rawW = Number(getWAttr(pgSz, "w") ?? 0);
+  const rawH = Number(getWAttr(pgSz, "h") ?? 0);
+  const isLandscape = getWAttr(pgSz, "orient") === "landscape";
+  const actualW = isLandscape && rawW > rawH ? rawH : rawW;
+  const actualH = isLandscape && rawW > rawH ? rawW : rawH;
+
+  const expectedPaper = getEffectivePaperDims(rule);
   const detectedPaper =
     actualW > 0
       ? Math.abs(actualW - 11906) <= 120 && Math.abs(actualH - 16838) <= 120
@@ -582,8 +1241,8 @@ export async function auditDocx(
       : "Tidak terbaca";
 
   if (
-    Math.abs(actualW - expectedW) <= 120 &&
-    Math.abs(actualH - expectedH) <= 120
+    Math.abs(actualW - expectedPaper.w) <= 120 &&
+    Math.abs(actualH - expectedPaper.h) <= 120
   ) {
     passedChecks++;
   } else {
@@ -619,21 +1278,21 @@ export async function auditDocx(
     passedChecks++;
   } else {
     const actualStr = detectedMarginsCm
-      ? `Atas ${detectedMarginsCm.top}, Bawah ${detectedMarginsCm.bottom}, Kiri ${detectedMarginsCm.left}, Kanan ${detectedMarginsCm.right} cm`
+      ? `Atas ${detectedMarginsCm.top}, Kiri ${detectedMarginsCm.left}, Kanan ${detectedMarginsCm.right}, Bawah ${detectedMarginsCm.bottom} cm`
       : "Tidak terbaca";
     issues.push({
       id: "margins",
       category: "margin",
       severity: "error",
       title: "Margin halaman belum sesuai standar",
-      detail: `Saat ini: ${actualStr}. Standar: ${rule.marginsCm.top}/${rule.marginsCm.bottom}/${rule.marginsCm.left}/${rule.marginsCm.right} cm.`,
+      detail: `Saat ini: ${actualStr}. Standar (A-Ki-Ka-B): ${rule.marginsCm.top}-${rule.marginsCm.left}-${rule.marginsCm.right}-${rule.marginsCm.bottom} cm.`,
       autoFixable: true,
     });
   }
 
   // 3. Jumlah Kolom
   const colsEl = lastSect ? findDirectChild(lastSect, "cols") : null;
-  const detectedColumns = Number(getWAttr(colsEl, "num") ?? 1);
+  const detectedColumns = Math.max(1, Number(getWAttr(colsEl, "num") ?? 1));
   if (detectedColumns === rule.columns) {
     passedChecks++;
   } else {
@@ -647,28 +1306,61 @@ export async function auditDocx(
     });
   }
 
-  // 4 & 5. Font Family, Font Size, & Warna Teks
-  const fontCounts = new Map<string, number>();
-  const sizeCounts = new Map<number, number>();
-  let nonBlackRuns = 0;
-  const runs = doc.getElementsByTagNameNS(W_NS, "r");
+  // Klasifikasi seluruh blok dokumen menggunakan classifier yang sama dengan autoFixDocx
+  const bodyChildren = getBodyChildren(body);
+  const blocks = classifyDocumentBlocks(bodyChildren, rule, styleCtx);
 
-  for (let i = 0; i < runs.length; i++) {
-    const rPr = findDirectChild(runs[i], "rPr");
-    if (!rPr) continue;
-    const rf = findDirectChild(rPr, "rFonts");
-    const fname = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi");
-    if (fname) fontCounts.set(fname, (fontCounts.get(fname) ?? 0) + 1);
-    const sz = Number(getWAttr(findDirectChild(rPr, "sz"), "val") ?? 0);
-    if (sz > 0) sizeCounts.set(sz / 2, (sizeCounts.get(sz / 2) ?? 0) + 1);
-    const col = getWAttr(findDirectChild(rPr, "color"), "val");
+  // 4 & 5. Font Family, Ukuran Font Isi, & Warna Teks
+  const fontCounts = new Map<string, number>();
+  const bodySizeCounts = new Map<number, number>();
+  let nonBlackRuns = 0;
+  let themeOverrideRuns = 0;
+
+  const allowedH1Color = (rule.headings.h1Color ?? "000000").toUpperCase();
+
+  for (const blk of blocks) {
     if (
-      col &&
-      col.toLowerCase() !== "000000" &&
-      col.toLowerCase() !== "auto" &&
-      col.toUpperCase() !== "FFFFFF"
+      blk.role === "hidden-anchor" ||
+      blk.role === "empty" ||
+      blk.role === "protected-empty" ||
+      blk.role === "pdf-page-artifact"
     ) {
-      nonBlackRuns++;
+      continue;
+    }
+
+    const inspectParagraphRuns = (p: Element, isH1: boolean, isBodyLike: boolean) => {
+      const pPr = findDirectChild(p, "pPr");
+      const pStyle = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? blk.pStyleVal;
+      for (const r of getParagraphVisibleRuns(p)) {
+        if (!getRunText(r).trim()) continue;
+        const eff = getEffectiveRunProps(r, pStyle, styleCtx);
+        fontCounts.set(eff.font, (fontCounts.get(eff.font) ?? 0) + 1);
+        if (isBodyLike) {
+          bodySizeCounts.set(eff.sizePt, (bodySizeCounts.get(eff.sizePt) ?? 0) + 1);
+        }
+        if (eff.hasThemeMismatch && eff.font.toLowerCase() !== rule.fontFamily.toLowerCase()) {
+          themeOverrideRuns++;
+        }
+        const upCol = eff.color.toUpperCase();
+        const isBlackOrAuto = upCol === "000000" || upCol === "AUTO";
+        const isExpectedH1Col = isH1 && upCol === allowedH1Color;
+        if (!isBlackOrAuto && !isExpectedH1Col && upCol !== "FFFFFF") {
+          nonBlackRuns++;
+        }
+      }
+    };
+
+    if (blk.role === "table" || blk.role === "cover-table") {
+      const ps = blk.el.getElementsByTagNameNS(W_NS, "p");
+      for (let pi = 0; pi < ps.length; pi++) {
+        inspectParagraphRuns(ps[pi], false, false);
+      }
+    } else if (blk.el.localName === "p") {
+      inspectParagraphRuns(
+        blk.el,
+        blk.role === "h1" || blk.role === "toc-heading" || blk.role === "paper-header",
+        blk.role === "body" || blk.role === "list"
+      );
     }
   }
 
@@ -678,9 +1370,9 @@ export async function auditDocx(
 
   const fontOk =
     detectedFonts.length > 0 &&
-    detectedFonts.every(
-      (f) => f.toLowerCase() === rule.fontFamily.toLowerCase()
-    );
+    detectedFonts.every((f) => f.toLowerCase() === rule.fontFamily.toLowerCase()) &&
+    themeOverrideRuns === 0;
+
   if (fontOk) {
     passedChecks++;
   } else {
@@ -689,76 +1381,217 @@ export async function auditDocx(
       category: "font",
       severity: "error",
       title: `Jenis font belum seragam (${rule.fontFamily})`,
-      detail: `Ditemukan font: ${detectedFonts.slice(0, 4).join(", ") || "Default"}.`,
+      detail: `Ditemukan font: ${detectedFonts.slice(0, 4).join(", ") || "Default"}${
+        themeOverrideRuns > 0 ? ` (${themeOverrideRuns} run memakai font tema Word)` : ""
+      }.`,
       autoFixable: true,
     });
   }
 
-  const dominantSize =
-    [...sizeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
-  if (dominantSize === rule.fontSizePt && nonBlackRuns === 0) {
+  const dominantBodySize =
+    [...bodySizeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
+    styleCtx.defaultSizePt;
+
+  if (Math.abs(dominantBodySize - rule.fontSizePt) <= 0.5 && nonBlackRuns === 0) {
     passedChecks++;
   } else {
     issues.push({
       id: "font-size-color",
       category: "font",
-      severity: dominantSize !== rule.fontSizePt ? "error" : "warning",
+      severity: Math.abs(dominantBodySize - rule.fontSizePt) > 0.5 ? "error" : "warning",
       title: "Ukuran font isi atau warna teks belum konsisten",
-      detail: `Dominan ${dominantSize || "?"}pt (target ${rule.fontSizePt}pt)${
-        nonBlackRuns > 0 ? `, terdapat ${nonBlackRuns} teks berwarna/abu-abu.` : "."
+      detail: `Dominan ${dominantBodySize || "?"}pt (target ${rule.fontSizePt}pt)${
+        nonBlackRuns > 0 ? `, terdapat ${nonBlackRuns} bagian teks berwarna/non-standar.` : "."
       }`,
       autoFixable: true,
     });
   }
 
-  // 6, 7, 8. Spasi Baris, Heading Hierarchy, & Alignment/Struktur
-  const paragraphs = doc.getElementsByTagNameNS(W_NS, "p");
+  // 6, 7, 8, 9. Spasi Baris, Heading Hierarchy, Alignment, & Style Consistency (docx-style-auditor)
   const spCounts = new Map<number, number>();
-  const headingCounts = { h1: 0, h2: 0, h3: 0 };
+  const headingCounts = { h1: 0, h2: 0, h3: 0, h4: 0 };
   let headingIssues = 0;
+  const headingExamples: string[] = [];
   let badAlignCount = 0;
-  let prevWasBabOnly = false;
+  const alignExamples: string[] = [];
+
+  // Style-consistency tracking (vendor-neutral seperti docx_style_auditor.py)
+  let lastHeadingLevel: number | null = null;
+  let headingJumps = 0;
+  const jumpExamples: string[] = [];
+  let directOverrideHeadings = 0;
+  const overrideExamples: string[] = [];
+  let emptyStreak = 0;
+  let excessEmptyParagraphs = 0;
   let nonEmptyCount = 0;
 
-  for (let i = 0; i < paragraphs.length; i++) {
-    const p = paragraphs[i];
-    if (isInsideTable(p)) continue;
-    const txt = getParagraphText(p);
-    if (!txt || isHiddenTocAnchor(p, txt)) continue;
-    nonEmptyCount++;
-
-    const pPr = findDirectChild(p, "pPr");
-    const pStyleVal =
-      getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
-    const jcVal =
-      getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val") ?? "";
-    const sp = pPr ? findDirectChild(pPr, "spacing") : null;
-    const lineVal = Number(getWAttr(sp, "line") ?? 0);
-    if (lineVal > 0) {
-      const mult = Number((lineVal / 240).toFixed(2));
-      spCounts.set(mult, (spCounts.get(mult) ?? 0) + 1);
+  for (const blk of blocks) {
+    if (blk.role === "empty") {
+      emptyStreak++;
+      if (emptyStreak >= 2) {
+        excessEmptyParagraphs++;
+      }
+      continue;
+    }
+    if (blk.role !== "protected-empty") {
+      emptyStreak = 0;
     }
 
-    const hLvl = detectHeadingLevel(pStyleVal, txt, prevWasBabOnly);
-    prevWasBabOnly = hLvl === 1 && BAB_ONLY_RE.test(txt);
+    if (
+      blk.role === "hidden-anchor" ||
+      blk.role === "protected-empty" ||
+      blk.role === "pdf-page-artifact" ||
+      blk.role === "table" ||
+      blk.role === "cover-table" ||
+      blk.role === "media"
+    ) {
+      continue;
+    }
 
-    if (hLvl === 1) {
-      headingCounts.h1++;
-      if (jcVal !== "center" || txt !== txt.toUpperCase()) headingIssues++;
-    } else if (hLvl === 2) {
-      headingCounts.h2++;
-      if (jcVal && jcVal !== "left") headingIssues++;
-    } else if (hLvl === 3 || hLvl === 4) {
-      headingCounts.h3++;
-      if (jcVal && jcVal !== "left") headingIssues++;
-    } else if (txt.length >= 70) {
+    nonEmptyCount++;
+
+    const pPr = findDirectChild(blk.el, "pPr");
+    const jcRaw = getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val");
+    const jcEff = jcRaw || resolveStyleProp(styleCtx, blk.pStyleVal, "jc") || "left";
+    const sp = pPr ? findDirectChild(pPr, "spacing") : null;
+    const lineVal = Number(getWAttr(sp, "line") ?? 0);
+    const effSpacing =
+      lineVal > 0
+        ? Number((lineVal / 240).toFixed(2))
+        : resolveStyleProp(styleCtx, blk.pStyleVal, "lineSpacing") ??
+          styleCtx.defaultLineSpacing;
+
+    if (blk.role === "body" || blk.role === "list") {
+      spCounts.set(effSpacing, (spCounts.get(effSpacing) ?? 0) + 1);
+    }
+
+    if (
+      blk.role === "h1" ||
+      blk.role === "h2" ||
+      blk.role === "h3" ||
+      blk.role === "h4" ||
+      blk.role === "toc-heading" ||
+      blk.role === "abstract-heading"
+    ) {
+      const hNum =
+        blk.role === "h2"
+          ? 2
+          : blk.role === "h3"
+          ? 3
+          : blk.role === "h4"
+          ? 4
+          : 1;
+
+      if (blk.role === "h1" || blk.role === "toc-heading") headingCounts.h1++;
+      else if (blk.role === "h2") headingCounts.h2++;
+      else if (blk.role === "h3") headingCounts.h3++;
+      else if (blk.role === "h4") headingCounts.h4++;
+
+      // Cek lompatan level heading (docx-style-auditor: H1 -> H3)
+      if (lastHeadingLevel !== null && hNum - lastHeadingLevel >= 2) {
+        headingJumps++;
+        if (jumpExamples.length < 3) {
+          jumpExamples.push(`H${lastHeadingLevel} → H${hNum}: "${blk.text.slice(0, 45)}"`);
+        }
+      }
+      lastHeadingLevel = hNum;
+
+      // Cek kesesuaian format heading terhadap rule
+      const runs = getParagraphVisibleRuns(blk.el).filter(
+        (r) => getRunText(r).trim().length > 0
+      );
+      const firstRunEff = runs[0]
+        ? getEffectiveRunProps(runs[0], blk.pStyleVal, styleCtx)
+        : null;
+      const inheritedBold = resolveStyleProp(styleCtx, blk.pStyleVal, "bold") ?? false;
+      const isBold = isParagraphBold(blk.el, inheritedBold);
+
+      let hasHeadingProblem = false;
+      if (blk.role === "h1" || blk.role === "toc-heading") {
+        const expectedJc = rule.headings.h1Center ? "center" : "left";
+        const expectedBold = rule.headings.h1Bold !== false;
+        const badCase =
+          rule.headings.h1Uppercase === true && blk.text !== blk.text.toUpperCase();
+        const badAlign = jcEff !== expectedJc;
+        const badSize =
+          firstRunEff !== null && Math.abs(firstRunEff.sizePt - rule.headings.h1Pt) > 0.5;
+        const badBold = isBold !== expectedBold;
+        if (badCase || badAlign || badSize || badBold) {
+          hasHeadingProblem = true;
+        }
+      } else if (blk.role === "h2" || blk.role === "h3" || blk.role === "h4") {
+        const targetPt = blk.role === "h2" ? rule.headings.h2Pt : rule.headings.h3Pt;
+        const expectedBold =
+          blk.role === "h4" && rule.headings.indentSubheadings ? false : true;
+        const badAlign = jcEff !== "left";
+        const badSize =
+          firstRunEff !== null && Math.abs(firstRunEff.sizePt - targetPt) > 0.5;
+        const badBold = isBold !== expectedBold;
+        const indEl = pPr ? findDirectChild(pPr, "ind") : null;
+        const actualLeftTwip = Number(getWAttr(indEl, "left") ?? 0);
+        const expectedLeftTwip =
+          blk.role === "h3" && rule.headings.indentSubheadings
+            ? 340
+            : blk.role === "h4" && rule.headings.indentSubheadings
+            ? 680
+            : 0;
+        const badIndent = Math.abs(actualLeftTwip - expectedLeftTwip) > 85;
+        if (badAlign || badSize || badBold || badIndent) {
+          hasHeadingProblem = true;
+        }
+      }
+
+      if (hasHeadingProblem) {
+        headingIssues++;
+        if (headingExamples.length < 3) {
+          headingExamples.push(blk.text.slice(0, 50));
+        }
+      }
+
+      // Cek direct formatting override pada heading yang konflik dengan style/rule (docx-style-auditor)
+      if (/^heading/i.test(blk.pStyleVal)) {
+        const styleTargetPt =
+          hNum === 1
+            ? rule.headings.h1Pt
+            : hNum === 2
+            ? rule.headings.h2Pt
+            : rule.headings.h3Pt;
+        const hasConflictingDirectSz = runs.some((r) => {
+          const rPr = findDirectChild(r, "rPr");
+          const szVal = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val");
+          return szVal && Math.abs(Number(szVal) / 2 - styleTargetPt) > 0.5;
+        });
+        if (hasConflictingDirectSz) {
+          directOverrideHeadings++;
+          if (overrideExamples.length < 3) {
+            overrideExamples.push(blk.text.slice(0, 45));
+          }
+        }
+      }
+      continue;
+    }
+
+    // Alignment check hanya untuk paragraf isi ("body") naratif panjang
+    if (
+      blk.role === "body" &&
+      blk.text.length >= 70 &&
+      !blk.hasSoftBreak &&
+      !blk.text.endsWith(":")
+    ) {
       const expectedAlign = rule.justifyBody ? "both" : "left";
-      if (jcVal !== expectedAlign) badAlignCount++;
+      if (jcEff !== expectedAlign) {
+        badAlignCount++;
+        if (alignExamples.length < 3) {
+          alignExamples.push(blk.text.slice(0, 45));
+        }
+      }
     }
   }
 
+  // Hasil Cek 6: Spasi Baris
   const dominantSpacing =
-    [...spCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
+    [...spCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
+    styleCtx.defaultLineSpacing;
   if (Math.abs(dominantSpacing - rule.lineSpacing) <= 0.1) {
     passedChecks++;
   } else {
@@ -772,20 +1605,29 @@ export async function auditDocx(
     });
   }
 
+  // Hasil Cek 7: Hierarki & Format Heading
   if (headingIssues === 0) {
     passedChecks++;
   } else {
+    const h1Label = rule.headings.h1Center ? "tengah" : "rata kiri";
+    const h1Case = rule.headings.h1Uppercase ? "HURUF BESAR + " : "";
+    const h1Weight = rule.headings.h1Bold === false ? "regular" : "bold";
     issues.push({
       id: "headings",
       category: "heading",
       severity: "warning",
-      title: `${headingIssues} heading belum mengikuti hierarki standar`,
-      detail:
-        "H1 huruf besar + bold + tengah; H2 rata kiri + bold; H3 menjorok + bold; H4 menjorok + tidak bold.",
+      title: `${headingIssues} heading belum sesuai aturan preset`,
+      detail: `Standar preset: H1 ${h1Case}${h1Weight} + ${h1Label} (${rule.headings.h1Pt}pt); H2 rata kiri (${rule.headings.h2Pt}pt)${
+        rule.headings.indentSubheadings
+          ? "; H3/H4 menjorok berjenjang."
+          : "; H3/H4 rata kiri."
+      }`,
       autoFixable: true,
+      examples: headingExamples,
     });
   }
 
+  // Hasil Cek 8: Alignment Paragraf Isi
   if (badAlignCount === 0) {
     passedChecks++;
   } else {
@@ -796,9 +1638,55 @@ export async function auditDocx(
       title: `${badAlignCount} paragraf isi belum rata ${
         rule.justifyBody ? "kiri-kanan (Justify)" : "kiri"
       }`,
-      detail: "Auto-Fix akan menyeragamkan perataan paragraf, list, tabel, dan Daftar Pustaka.",
+      detail:
+        "Auto-Fix menyeragamkan perataan paragraf isi tanpa merusak cover, abstrak, caption, maupun daftar isi.",
       autoFixable: true,
+      examples: alignExamples,
     });
+  }
+
+  // Hasil Cek 9: Style Consistency (docx-style-auditor)
+  const consistencyProblemCount =
+    headingJumps + directOverrideHeadings + excessEmptyParagraphs;
+
+  if (consistencyProblemCount === 0) {
+    passedChecks++;
+  } else {
+    if (excessEmptyParagraphs > 0) {
+      issues.push({
+        id: "excess-empty-paragraphs",
+        category: "consistency",
+        severity: "warning",
+        title: `${excessEmptyParagraphs} paragraf kosong berulang terdeteksi`,
+        detail:
+          "Terdapat baris Enter kosong berulang sebagai pemisah manual. Auto-Fix membersihkannya dengan aman.",
+        autoFixable: true,
+      });
+    }
+    if (directOverrideHeadings > 0) {
+      issues.push({
+        id: "direct-heading-override",
+        category: "consistency",
+        severity: "warning",
+        title: `${directOverrideHeadings} heading memiliki override ukuran font manual`,
+        detail:
+          "Ukuran font langsung pada teks heading bertentangan dengan standar style preset.",
+        autoFixable: true,
+        examples: overrideExamples,
+      });
+    }
+    if (headingJumps > 0) {
+      issues.push({
+        id: "heading-level-jump",
+        category: "consistency",
+        severity: "warning",
+        title: `${headingJumps} lompatan level heading (mis. H1 langsung H3)`,
+        detail:
+          "Periksa urutan nomor sub-bab agar hierarki heading berurutan (H1 → H2 → H3).",
+        autoFixable: false,
+        examples: jumpExamples,
+      });
+    }
   }
 
   const score = Math.round((passedChecks / totalChecks) * 100);
@@ -817,15 +1705,253 @@ export async function auditDocx(
       detectedMarginsCm,
       detectedFonts: detectedFonts.slice(0, 6),
       headingCounts,
+      styleConsistency: {
+        headingJumps,
+        directOverrideHeadings,
+        excessEmptyParagraphs,
+      },
     },
   };
+}
+
+function normalizeHeaderFooterXml(xmlDoc: Document, font: string): void {
+  const ps = xmlDoc.getElementsByTagNameNS(W_NS, "p");
+  for (let i = 0; i < ps.length; i++) {
+    applyRunFormatting(xmlDoc, ps[i], { font });
+  }
+  preserveAllWhitespaceInDoc(xmlDoc);
+}
+
+function splitTrailingSubheadingFromBody(
+  doc: Document,
+  body: Element,
+  el: Element
+): boolean {
+  const runs = getParagraphVisibleRuns(el);
+  if (runs.length < 3) return false;
+
+  // Abaikan run trailing kosong di ujung
+  let end = runs.length - 1;
+  while (end >= 0 && !getRunText(runs[end]).trim()) {
+    end--;
+  }
+  if (end <= 1) return false;
+
+  const isRunBold = (r: Element): boolean => {
+    const rPr = findDirectChild(r, "rPr");
+    const bEl = rPr ? findDirectChild(rPr, "b") : null;
+    if (!bEl) return false;
+    const v = getWAttr(bEl, "val");
+    return v !== "0" && v !== "false";
+  };
+
+  let start = end;
+  while (start >= 0 && isRunBold(runs[start])) {
+    start--;
+  }
+  const boldStart = start + 1;
+  if (boldStart > end || boldStart <= 0) return false;
+
+  const tailText = runs
+    .slice(boldStart, end + 1)
+    .map((r) => getRunText(r))
+    .join("")
+    .trim();
+  const prevText = runs
+    .slice(0, boldStart)
+    .map((r) => getRunText(r))
+    .join("")
+    .trim();
+
+  if (
+    !/^\d+\.\d+\.?\s+[A-Z]\S*/.test(tailText) ||
+    tailText.length > 85 ||
+    !/[.!?]$/.test(prevText)
+  ) {
+    return false;
+  }
+
+  const newP = doc.createElementNS(W_NS, "w:p");
+  for (let i = boldStart; i < runs.length; i++) {
+    newP.appendChild(runs[i]);
+  }
+  const siblings = Array.from(body.childNodes);
+  const idx = siblings.indexOf(el);
+  const refNode = idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+  body.insertBefore(newP, refNode);
+  return true;
+}
+
+function healPdfLayoutArtifacts(
+  doc: Document,
+  body: Element,
+  rule: FormatRule,
+  styleCtx: ResolvedStyleContext
+): void {
+  const initialBlocks = classifyDocumentBlocks(getBodyChildren(body), rule, styleCtx);
+
+  // 1. Pisahkan sub-bab bold yang menempel di ujung paragraf isi (mis. "...satu semester. 4.4 Manfaat Strategis Sistem")
+  for (const blk of initialBlocks) {
+    if (blk.role === "body" && blk.el.localName === "p") {
+      splitTrailingSubheadingFromBody(doc, body, blk.el);
+    }
+  }
+
+  // 2. Hapus artefak nomor halaman PDF yang tertanam di body (1, 23, 24, 2735, 2836, dst.)
+  let blocks = classifyDocumentBlocks(getBodyChildren(body), rule, styleCtx);
+  for (const blk of blocks) {
+    if (blk.role === "pdf-page-artifact" && blk.el.parentNode === body) {
+      body.removeChild(blk.el);
+    }
+  }
+
+  // 3. Gabungkan caption multi-baris ("Gambar 5... CV" + "Garuda Sriwijaya Cutting") dan kalimat body terpotong PDF wrap
+  blocks = classifyDocumentBlocks(getBodyChildren(body), rule, styleCtx);
+  const toRemove: Element[] = [];
+  let activeMergeTarget: ClassifiedBlock | null = null;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i];
+    if (cur.role === "caption-cont" && activeMergeTarget?.role === "caption") {
+      mergeParagraphInto(activeMergeTarget.el, cur.el, doc);
+      toRemove.push(cur.el);
+      continue;
+    }
+
+    if (
+      activeMergeTarget &&
+      (activeMergeTarget.role === "list" || activeMergeTarget.role === "body") &&
+      cur.role === "body"
+    ) {
+      const targetP = activeMergeTarget.el;
+      const targetPr = findDirectChild(targetP, "pPr");
+      const targetHasSect = Boolean(targetPr && findDirectChild(targetPr, "sectPr"));
+      const curPr = findDirectChild(cur.el, "pPr");
+      const curHasSect = Boolean(curPr && findDirectChild(curPr, "sectPr"));
+
+      if (!targetHasSect && !hasParagraphDrawing(targetP) && !hasParagraphDrawing(cur.el)) {
+        const txtA = getParagraphText(targetP);
+        const txtB = cur.text;
+        const isSplitTableRef =
+          txtA.length >= 40 &&
+          /\b(Tabel|Table|Gambar|Figure|Bab|Pasal|Ayat|Lampiran)\s*$/i.test(txtA) &&
+          /^\d{1,3}\.?$/.test(txtB);
+        const endsIncompletePhrase =
+          txtA.length >= 40 &&
+          !/[.:!?;)]$/.test(txtA) &&
+          !/:\s*[^:]{1,45}$/.test(txtA) &&
+          /\b(pada|di|ke|dari|dan|atau|menjadi|oleh|untuk|yang|adalah|sebagai|dalam|dengan|serta|berupa|bahwa|karena|DFD|ERD|Pemecahan)\s*$/i.test(
+            txtA
+          );
+
+        if (isSplitTableRef || endsIncompletePhrase) {
+          mergeParagraphInto(targetP, cur.el, doc);
+          toRemove.push(cur.el);
+          if (curHasSect && targetPr) {
+            const sect = findDirectChild(curPr!, "sectPr");
+            if (sect) targetPr.appendChild(sect);
+          }
+          continue;
+        }
+      }
+    }
+
+    activeMergeTarget = cur;
+  }
+
+  for (const r of toRemove) {
+    if (r.parentNode === body) body.removeChild(r);
+  }
+
+  // 4. Gabungkan tabel yang terbelah tepat oleh jeda halaman PDF (Lampiran A ber-header berulang, atau System Request lanjutan)
+  const children = getBodyChildren(body);
+  const removedTables = new Set<Element>();
+  const removedBetween = new Set<Element>();
+
+  for (let i = 0; i < children.length; i++) {
+    const elA = children[i];
+    if (elA.localName !== "tbl" || removedTables.has(elA)) continue;
+
+    // Cari tabel berikutnya dengan mengabaikan paragraf kosong
+    let j = i + 1;
+    const between: Element[] = [];
+    while (
+      j < children.length &&
+      children[j].localName === "p" &&
+      !getParagraphText(children[j]) &&
+      !hasParagraphDrawing(children[j]) &&
+      !findDirectChild(findDirectChild(children[j], "pPr") ?? children[j], "sectPr")
+    ) {
+      between.push(children[j]);
+      j++;
+    }
+    if (j >= children.length || children[j].localName !== "tbl") continue;
+    const elB = children[j];
+
+    const gA = getGridColWidths(elA);
+    const gB = getGridColWidths(elB);
+    const sameGrid =
+      gA.length >= 2 &&
+      gA.length === gB.length &&
+      gA.every((w, k) => Math.abs(w - gB[k]) <= 120);
+    if (!sameGrid) continue;
+
+    const rowsA = findDirectChildren(elA, "tr");
+    const rowsB = findDirectChildren(elB, "tr");
+    if (rowsA.length === 0 || rowsB.length === 0) continue;
+
+    const hdrA = getRowCellTexts(rowsA[0]);
+    const hdrB = getRowCellTexts(rowsB[0]);
+    const sameRepeatedHeader =
+      hdrA.length === hdrB.length &&
+      hdrA.every((t, k) => t.toLowerCase() === hdrB[k].toLowerCase()) &&
+      rowsB.length >= 2;
+    const isBlankLeftContinuation =
+      gA.length === 2 && hdrB.length === 2 && hdrB[0] === "" && hdrB[1].length > 0;
+
+    if (sameRepeatedHeader) {
+      for (let r = 1; r < rowsB.length; r++) {
+        elA.appendChild(rowsB[r]);
+      }
+      removedTables.add(elB);
+      between.forEach((b) => removedBetween.add(b));
+    } else if (isBlankLeftContinuation) {
+      const lastRowCells = findDirectChildren(rowsA[rowsA.length - 1], "tc");
+      const contRowCells = findDirectChildren(rowsB[0], "tc");
+      if (lastRowCells.length === 2 && contRowCells.length === 2) {
+        for (const cp of findDirectChildren(contRowCells[1], "p")) {
+          // Bersihkan bold nyasar jika tabel pecahan pernah dicat header oleh versi lama
+          for (const run of getParagraphVisibleRuns(cp)) {
+            const rPr = findDirectChild(run, "rPr");
+            if (rPr) {
+              removeDirectChildren(rPr, "b");
+              removeDirectChildren(rPr, "bCs");
+            }
+          }
+          lastRowCells[1].appendChild(cp);
+        }
+      }
+      for (let r = 1; r < rowsB.length; r++) {
+        elA.appendChild(rowsB[r]);
+      }
+      removedTables.add(elB);
+      between.forEach((b) => removedBetween.add(b));
+    }
+  }
+
+  for (const el of removedBetween) {
+    if (el.parentNode === body) body.removeChild(el);
+  }
+  for (const tbl of removedTables) {
+    if (tbl.parentNode === body) body.removeChild(tbl);
+  }
 }
 
 export async function autoFixDocx(
   file: File,
   rule: FormatRule
 ): Promise<Blob> {
-  const zip = await JSZip.loadAsync(file);
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
   if (!docFile) {
     throw new Error("File .docx tidak valid (word/document.xml tidak ditemukan).");
@@ -833,145 +1959,220 @@ export async function autoFixDocx(
 
   const parser = new DOMParser();
   const serializer = new XMLSerializer();
-  const doc = parser.parseFromString(
-    await docFile.async("text"),
-    "application/xml"
-  );
+  const doc = parser.parseFromString(await docFile.async("text"), "application/xml");
+  if (doc.getElementsByTagName("parsererror").length > 0) {
+    throw new Error("Struktur XML pada word/document.xml rusak atau tidak valid.");
+  }
+
+  const stylesFile = zip.file("word/styles.xml");
+  const stylesDoc = stylesFile
+    ? parser.parseFromString(await stylesFile.async("text"), "application/xml")
+    : null;
+  const styleCtx = parseStylesContext(stylesDoc);
 
   const isTwoColumn = rule.columns === 2;
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) throw new Error("Struktur <w:body> tidak ditemukan.");
 
-  // 1. Ukuran Kertas, Margin, dan Kolom pada setiap <w:sectPr> dengan urutan OOXML yang valid
+  // 1. Ukuran Kertas, Margin, dan Kolom pada setiap <w:sectPr> dengan urutan OOXML XSD yang valid
   const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
-  const paperW = rule.paper === "Letter" ? 12240 : 11906;
-  const paperH = rule.paper === "Letter" ? 15840 : 16838;
-  const colGapTwip = cmToTwip(rule.columnGapCm ?? (isTwoColumn ? 0.64 : 1.27));
+  const targetPaper = getEffectivePaperDims(rule);
+  const colGapTwip = cmToTwip(rule.columnGapCm ?? (isTwoColumn ? 0.64 : 0.64));
+  const sectionMaxWidthEmu: number[] = [];
+  const sectionPrintableTwip: number[] = [];
 
   for (let s = 0; s < sectPrs.length; s++) {
     const sectPr = sectPrs[s];
     const pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
-    setWAttr(pgSz, "w", String(paperW));
-    setWAttr(pgSz, "h", String(paperH));
+    const isLandscape = getWAttr(pgSz, "orient") === "landscape";
+    const sectW = isLandscape ? targetPaper.h : targetPaper.w;
+    const sectH = isLandscape ? targetPaper.w : targetPaper.h;
+    setWAttr(pgSz, "w", String(sectW));
+    setWAttr(pgSz, "h", String(sectH));
 
     const pgMar = getOrCreateOrderedChild(doc, sectPr, "pgMar", SECTPR_SEQUENCE);
+    const leftTwip = cmToTwip(rule.marginsCm.left);
+    const rightTwip = cmToTwip(rule.marginsCm.right);
     setWAttr(pgMar, "top", String(cmToTwip(rule.marginsCm.top)));
     setWAttr(pgMar, "bottom", String(cmToTwip(rule.marginsCm.bottom)));
-    setWAttr(pgMar, "left", String(cmToTwip(rule.marginsCm.left)));
-    setWAttr(pgMar, "right", String(cmToTwip(rule.marginsCm.right)));
+    setWAttr(pgMar, "left", String(leftTwip));
+    setWAttr(pgMar, "right", String(rightTwip));
 
     const isFrontMatterSection = sectPrs.length > 1 && s === 0;
     const targetCols = isFrontMatterSection ? 1 : rule.columns;
     const cols = getOrCreateOrderedChild(doc, sectPr, "cols", SECTPR_SEQUENCE);
     setWAttr(cols, "num", String(targetCols));
     setWAttr(cols, "space", String(colGapTwip));
+    sortChildrenBySequence(sectPr, SECTPR_SEQUENCE);
+
+    const colPrintableTwip =
+      targetCols === 2
+        ? Math.max(2400, Math.floor((sectW - leftTwip - rightTwip - colGapTwip) / 2))
+        : Math.max(3600, sectW - leftTwip - rightTwip);
+    sectionPrintableTwip.push(colPrintableTwip);
+    sectionMaxWidthEmu.push(colPrintableTwip * 635);
   }
 
-  // 2. Kumpulkan child langsung dari <w:body>
-  const bodyChildren: Element[] = [];
-  for (let i = 0; i < body.childNodes.length; i++) {
-    if (body.childNodes[i].nodeType === 1) {
-      bodyChildren.push(body.childNodes[i] as Element);
-    }
-  }
+  const fallbackWidthEmu = getTableTargetWidthTwip(rule) * 635;
 
-  // Cover berhenti di heading front-matter / BAB / Heading1 TERLIHAT pertama
-  // (JANGAN berhenti di anchor tersembunyi "HALAMAN JUDUL" berwarna putih!)
-  let coverEndIdx = 0;
-  for (let i = 0; i < bodyChildren.length; i++) {
-    const el = bodyChildren[i];
-    if (el.localName !== "p") continue;
-    const txt = getParagraphText(el);
-    if (!txt || isHiddenTocAnchor(el, txt)) continue;
-    const pPr = findDirectChild(el, "pPr");
-    const pStyle = getWAttr(
-      pPr ? findDirectChild(pPr, "pStyle") : null,
-      "val"
-    );
-    if (FRONT_MATTER_RE.test(txt) || pStyle === "Heading1") {
-      coverEndIdx = i;
-      break;
-    }
-  }
+  // 2. Pulihkan struktur yang terbelah akibat konversi PDF / proses lama lalu klasifikasikan ulang
+  healPdfLayoutArtifacts(doc, body, rule, styleCtx);
+  const blocks: ClassifiedBlock[] = classifyDocumentBlocks(
+    getBodyChildren(body),
+    rule,
+    styleCtx
+  );
 
   const font = rule.fontFamily;
   const bodyHalfPt = Math.round(rule.fontSizePt * 2);
   const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
   const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
   const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
+  const captionHalfPt = Math.round(
+    (rule.caption?.fontSizePt ?? Math.max(8, rule.fontSizePt - 1)) * 2
+  );
   const lineTwip = Math.round(rule.lineSpacing * 240);
   const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
   const firstLineTwip = cmToTwip(rule.firstLineIndentCm);
   const bodyAlign = rule.justifyBody ? "both" : "left";
+  const h1Align = rule.headings.h1Center ? "center" : "left";
+  const h1Bold = rule.headings.h1Bold !== false;
+  const h1Color = rule.headings.h1Color ?? "000000";
 
-  let inBibliography = false;
-  let inFrontMatter = false;
   let prevWasBabOnly = false;
   let currentSectionLeftIndent = 0;
   const emptyToRemove: Element[] = [];
+  const removedSet = new Set<Element>();
 
-  for (let i = 0; i < bodyChildren.length; i++) {
-    const el = bodyChildren[i];
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const blk = blocks[bIdx];
+    const el = blk.el;
 
-    // Tabel di halaman cover jangan dikasih border/shading baru
-    if (el.localName === "tbl") {
-      if (i < coverEndIdx) {
-        normalizeCoverTable(doc, el, font);
-      } else {
-        normalizeTable(doc, el, font, isTwoColumn);
-      }
+    if (blk.role === "cover-table") {
+      normalizeCoverTable(doc, el, rule);
       prevWasBabOnly = false;
       continue;
     }
+
+    if (blk.role === "table") {
+      normalizeTable(doc, el, rule, sectionPrintableTwip[blk.sectionIndex]);
+      prevWasBabOnly = false;
+      continue;
+    }
+
     if (el.localName !== "p") continue;
+    if (blk.role === "hidden-anchor" || blk.role === "protected-empty") {
+      prevWasBabOnly = false;
+      continue;
+    }
 
-    const rawTxt = getParagraphText(el);
+    if (blk.role === "empty" || blk.role === "pdf-page-artifact") {
+      emptyToRemove.push(el);
+      removedSet.add(el);
+      continue;
+    }
 
-    // Jangan sentuh anchor TOC tersembunyi (seperti "HALAMAN JUDUL" putih #FFFFFF)
-    if (rawTxt && isHiddenTocAnchor(el, rawTxt)) {
+    const pPr = getOrCreateFirstChild(doc, el, "pPr");
+    const maxImgEmu = sectionMaxWidthEmu[blk.sectionIndex] ?? fallbackWidthEmu;
+    if (hasParagraphDrawing(el)) {
+      fitInlineImagesToWidth(el, maxImgEmu);
+    }
+
+    if (blk.role === "media") {
+      clearHeadingStyle(pPr);
+      setAlignment(doc, pPr, "center");
+      setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      setSpacing(doc, pPr, 240, 80, 80);
+      prevWasBabOnly = false;
       continue;
     }
 
     cleanSpacesInParagraph(el);
     const txt = getParagraphText(el);
-    const pPr = getOrCreateFirstChild(doc, el, "pPr");
-    const pStyleVal =
-      getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "";
 
-    // A. Halaman Cover: rapikan jadi center, hitam, font konsisten, tetap jaga gambar/logo
-    if (i < coverEndIdx) {
-      if (!txt) continue;
+    // A. Halaman Cover
+    if (blk.role === "cover") {
+      clearHeadingStyle(pPr);
+      removeDirectChildren(pPr, "pageBreakBefore");
+
+      if (!txt) {
+        if (hasParagraphDrawing(el)) {
+          setAlignment(doc, pPr, "center");
+          setIndent(doc, pPr, { left: 0, firstLine: 0 });
+        }
+        continue;
+      }
+
       setAlignment(doc, pPr, "center");
-      removeDirectChildren(pPr, "ind");
-      setSpacing(doc, pPr, 300, 0, 120);
+      setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      setSpacing(doc, pPr, lineTwip, 40, 100);
 
       const hasColon = txt.includes(":");
-      const isSubtitle = /^disusun untuk/i.test(txt);
+      const isSubtitle = /^(disusun untuk|diajukan sebagai|diajukan untuk)/i.test(txt);
       const isCoverHeading =
         !hasColon && txt === txt.toUpperCase() && /[A-Z]{3,}/.test(txt);
+      const isYearLine = /^(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/.test(txt);
 
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: isCoverHeading ? Math.max(h1HalfPt, 28) : undefined,
+        sizeHalfPt: isCoverHeading ? Math.max(h1HalfPt, 26) : bodyHalfPt,
         color: "000000",
-        bold: isCoverHeading ? true : undefined,
-        italic: isSubtitle ? true : undefined,
+        bold: isCoverHeading || isYearLine ? true : false,
+        italic: isSubtitle ? true : false,
+        caps: false,
       });
       continue;
     }
 
-    // B. Hapus paragraf kosong liar di luar cover, KECUALI yang menyimpan break, gambar, atau section break (<w:sectPr>)
-    if (!txt) {
-      const hasProtectedChild =
-        el.getElementsByTagNameNS(W_NS, "br").length > 0 ||
-        el.getElementsByTagNameNS(W_NS, "drawing").length > 0 ||
-        el.getElementsByTagNameNS(W_NS, "sectPr").length > 0;
-      if (!hasProtectedChild) emptyToRemove.push(el);
+    // B. Header Artikel / Paper / MLA (tanpa cover terpisah)
+    if (blk.role === "paper-header") {
+      clearHeadingStyle(pPr);
+      const jcCurrent =
+        getWAttr(findDirectChild(pPr, "jc"), "val") ??
+        resolveStyleProp(styleCtx, blk.pStyleVal, "jc") ??
+        "left";
+      // Untuk MLA, 4 baris awal rata kiri, baris judul (biasanya baris ke-5 / lebih panjang / sudah center) rata tengah
+      const targetJc =
+        rule.id === "mla-standar"
+          ? jcCurrent === "center" || blk.index >= 4
+            ? "center"
+            : "left"
+          : jcCurrent;
+      setAlignment(doc, pPr, targetJc);
+      setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      applyRunFormatting(doc, el, {
+        font,
+        color:
+          rule.headings.h1Color && blk.index === 0
+            ? rule.headings.h1Color
+            : "000000",
+      });
       continue;
     }
 
-    // C. Proteksi Daftar Isi (TOC dot-leader / TOC style)
-    if (TOC_DOTS_RE.test(txt) || /^toc/i.test(pStyleVal)) {
+    // C. Judul ulang APA halaman 2
+    if (blk.role === "title-repeat") {
+      clearHeadingStyle(pPr);
+      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      if (blk.hasPageBreak) {
+        getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
+      }
+      setAlignment(doc, pPr, "center");
+      setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
+      applyRunFormatting(doc, el, {
+        font,
+        sizeHalfPt: bodyHalfPt,
+        color: "000000",
+        bold: true,
+        italic: false,
+        caps: false,
+      });
+      continue;
+    }
+
+    // D. Daftar Isi (TOC)
+    if (blk.role === "toc") {
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: bodyHalfPt,
@@ -980,49 +2181,118 @@ export async function autoFixDocx(
       continue;
     }
 
-    // D. Hierarki Heading 1–4 + update currentSectionLeftIndent untuk paragraf di bawahnya
-    const headingLevel = detectHeadingLevel(pStyleVal, txt, prevWasBabOnly);
+    // E. Abstrak pada artikel ilmiah
+    if (blk.role === "abstract-heading") {
+      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      removeDirectChildren(pPr, "pageBreakBefore");
+      const absJc =
+        rule.id === "jurnal-sinta" || rule.headings.h1Center ? "center" : "left";
+      setAlignment(doc, pPr, absJc);
+      applyRunFormatting(doc, el, {
+        font,
+        color: "000000",
+        bold: true,
+      });
+      continue;
+    }
 
-    if (headingLevel === 1) {
+    if (blk.role === "abstract-body") {
+      const isKeywordLine = /^(KEYWORDS|INDEX TERMS|KATA KUNCI)\b/i.test(txt);
+      setAlignment(
+        doc,
+        pPr,
+        rule.justifyBody && !isKeywordLine ? "both" : "left"
+      );
+      applyRunFormatting(doc, el, {
+        font,
+        color: "000000",
+      });
+      continue;
+    }
+
+    // F. Heading 1 & TOC Heading
+    if (blk.role === "h1" || blk.role === "toc-heading") {
       currentSectionLeftIndent = 0;
-
-      if (/^(DAFTAR PUSTAKA|REFERENCES|BIBLIOGRAPHY)\b/i.test(txt)) {
-        inBibliography = true;
-        inFrontMatter = false;
-      } else if (/^(KATA PENGANTAR|ABSTRAK|ABSTRACT)\b/i.test(txt)) {
-        inFrontMatter = true;
-        inBibliography = false;
-      } else {
-        inBibliography = false;
-        inFrontMatter = false;
-      }
 
       const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
       setWAttr(ps, "val", "Heading1");
       getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
 
-      if (!isTwoColumn && !prevWasBabOnly && i > 0) {
-        getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
+      const isBibHeading = BIB_HEADING_RE.test(txt);
+      const wantsPageBreak = isBibHeading
+        ? Boolean(rule.bibliography?.pageBreakBefore)
+        : blk.role === "toc-heading"
+        ? false
+        : Boolean(rule.headings.h1PageBreak);
+
+      const usePageBreak =
+        wantsPageBreak &&
+        !prevWasBabOnly &&
+        !blk.precededBySectionBreak &&
+        blk.index > 0;
+
+      if (usePageBreak) {
+        // Cegah halaman kosong ganda jika blok sebelumnya sudah mengakhiri dengan manual page break
+        for (let k = bIdx - 1; k >= 0; k--) {
+          const prevBlk = blocks[k];
+          if (removedSet.has(prevBlk.el)) continue;
+          if (prevBlk.role === "protected-empty") {
+            const prevPr = findDirectChild(prevBlk.el, "pPr");
+            const prevHasSect = Boolean(prevPr && findDirectChild(prevPr, "sectPr"));
+            if (!prevHasSect && prevBlk.hasPageBreak && !hasParagraphDrawing(prevBlk.el)) {
+              emptyToRemove.push(prevBlk.el);
+              removedSet.add(prevBlk.el);
+              continue;
+            }
+          }
+          if (prevBlk.el.localName === "p" && prevBlk.hasPageBreak) {
+            stripTrailingPageBreak(prevBlk.el);
+          }
+          break;
+        }
+        const pbb = getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
+        removeWAttr(pbb, "val");
       } else {
         removeDirectChildren(pPr, "pageBreakBefore");
       }
 
-      setSpacing(doc, pPr, lineTwip, 0, BAB_ONLY_RE.test(txt) ? 60 : 240);
+      const beforeTwip =
+        wantsPageBreak || blk.index === 0 || blk.precededBySectionBreak
+          ? 0
+          : rule.spaceAfterPt === 0
+          ? 0
+          : 180;
+      const afterTwip = BAB_ONLY_RE.test(txt)
+        ? 60
+        : rule.spaceAfterPt === 0
+        ? 0
+        : rule.columns === 2
+        ? 60
+        : 160;
+
+      setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
-      setAlignment(doc, pPr, "center");
+      setAlignment(doc, pPr, h1Align);
 
       const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", "0");
 
-      uppercaseParagraphText(el);
-      applyRunFormatting(doc, el, {
-        font,
-        sizeHalfPt: h1HalfPt,
-        color: "000000",
-        bold: true,
-        italic: false,
-        caps: true,
-      });
+      if (rule.headings.h1Uppercase) {
+        uppercaseParagraphText(el);
+      }
+
+      if (stylesDoc) {
+        clearRunStyleOverrides(el);
+      } else {
+        applyRunFormatting(doc, el, {
+          font,
+          sizeHalfPt: h1HalfPt,
+          color: h1Color,
+          bold: h1Bold,
+          italic: false,
+          caps: Boolean(rule.headings.h1Uppercase),
+        });
+      }
 
       prevWasBabOnly = BAB_ONLY_RE.test(txt);
       continue;
@@ -1030,67 +2300,96 @@ export async function autoFixDocx(
 
     prevWasBabOnly = false;
 
-    if (headingLevel === 2 || headingLevel === 3 || headingLevel === 4) {
+    // G. Heading 2, 3, 4
+    if (blk.role === "h2" || blk.role === "h3" || blk.role === "h4") {
+      const hNum = blk.role === "h2" ? 2 : blk.role === "h3" ? 3 : 4;
       const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
-      setWAttr(ps, "val", `Heading${headingLevel}`);
+      setWAttr(ps, "val", `Heading${hNum}`);
       getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
       removeDirectChildren(pPr, "pageBreakBefore");
 
       const leftIndent =
-        headingLevel === 2 ? 0 : headingLevel === 3 ? 340 : 680;
-      currentSectionLeftIndent = leftIndent;
+        hNum === 2
+          ? 0
+          : hNum === 3
+          ? rule.headings.indentSubheadings
+            ? 340
+            : 0
+          : rule.headings.indentSubheadings
+          ? 680
+          : 0;
 
-      const isBold = headingLevel !== 4;
-      const headingSize = headingLevel === 2 ? h2HalfPt : h3HalfPt;
+      currentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
+        ? leftIndent
+        : 0;
 
-      setSpacing(
-        doc,
-        pPr,
-        lineTwip,
-        headingLevel === 2 ? 200 : 140,
-        headingLevel === 2 ? 100 : 80
-      );
+      const isBold = hNum === 4 && rule.headings.indentSubheadings ? false : true;
+      const headingSize = hNum === 2 ? h2HalfPt : h3HalfPt;
+
+      const beforeTwip =
+        rule.spaceAfterPt === 0 ? 0 : hNum === 2 ? 200 : hNum === 3 ? 160 : 120;
+      const afterTwip = rule.spaceAfterPt === 0 ? 0 : 80;
+
+      setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       setIndent(doc, pPr, { left: leftIndent, firstLine: 0 });
       setAlignment(doc, pPr, "left");
 
       const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
-      setWAttr(ol, "val", String(headingLevel - 1));
+      setWAttr(ol, "val", String(hNum - 1));
 
-      applyRunFormatting(doc, el, {
-        font,
-        sizeHalfPt: headingSize,
-        color: "000000",
-        bold: isBold,
-        italic: false,
-        caps: false,
-      });
+      if (stylesDoc) {
+        clearRunStyleOverrides(el);
+      } else {
+        applyRunFormatting(doc, el, {
+          font,
+          sizeHalfPt: headingSize,
+          color: "000000",
+          bold: isBold,
+          italic: false,
+          caps: false,
+        });
+      }
       continue;
     }
 
-    // E. Daftar Pustaka / References (hanging indent 1.27 cm)
-    if (inBibliography) {
+    // Semua blok di bawah ini bukan heading -> pastikan tidak tertinggal pStyle Heading* kotor
+    clearHeadingStyle(pPr);
+
+    // H. Daftar Pustaka / References / Works Cited / Bibliography
+    if (blk.role === "bibliography") {
       removeDirectChildren(pPr, "pageBreakBefore");
-      const bibLine = rule.lineSpacing >= 2 ? 480 : 276;
-      setSpacing(doc, pPr, bibLine, 0, 120);
-      setIndent(doc, pPr, { left: 720, hanging: 720 });
+      const bibLineTwip = Math.round(
+        (rule.bibliography?.lineSpacing ?? (rule.lineSpacing >= 2 ? 2.0 : 1.15)) * 240
+      );
+      const bibAfterTwip = Math.round((rule.bibliography?.spaceAfterPt ?? 6) * 20);
+      const bibHalfPt = Math.round(
+        (rule.bibliography?.fontSizePt ?? rule.fontSizePt) * 2
+      );
+      const bibIndent = isTwoColumn ? 283 : 720;
+
+      setSpacing(doc, pPr, bibLineTwip, 0, bibAfterTwip);
+      setIndent(doc, pPr, { left: bibIndent, hanging: bibIndent });
       setAlignment(doc, pPr, bodyAlign);
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: bodyHalfPt,
+        sizeHalfPt: bibHalfPt,
         color: "000000",
         caps: false,
       });
       continue;
     }
 
-    // F. Caption Tabel / Gambar
-    if (CAPTION_RE.test(txt)) {
-      setSpacing(doc, pPr, 276, 120, 80);
+    // I. Caption Tabel / Gambar
+    if (blk.role === "caption" || blk.role === "caption-cont") {
+      if (/^(Tabel|Table)\b/i.test(txt)) {
+        getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      }
+      setSpacing(doc, pPr, 276, 80, 80);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
       setAlignment(doc, pPr, "center");
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: Math.max(16, bodyHalfPt - 2),
+        sizeHalfPt: captionHalfPt,
         color: "000000",
         bold: true,
         italic: false,
@@ -1099,9 +2398,9 @@ export async function autoFixDocx(
       continue;
     }
 
-    // G. Blok tanda tangan di Kata Pengantar
-    if (inFrontMatter && SIGNATURE_RE.test(txt)) {
-      setSpacing(doc, pPr, lineTwip, txt.includes(",") ? 240 : 480, 0);
+    // J. Blok Tanda Tangan di Kata Pengantar
+    if (blk.role === "signature") {
+      setSpacing(doc, pPr, lineTwip, 240, txt.includes(",") ? 480 : 0);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
       setAlignment(doc, pPr, "right");
       applyRunFormatting(doc, el, {
@@ -1113,18 +2412,28 @@ export async function autoFixDocx(
       continue;
     }
 
-    // H. List bawaan Word & list manual (menjorok relatif terhadap heading induknya, jaga bold/italic inline)
-    const isNativeList =
-      findDirectChild(pPr, "numPr") !== null || /list/i.test(pStyleVal);
-    const isManualList = MANUAL_LIST_RE.test(txt);
-
-    if (isNativeList || isManualList) {
-      setSpacing(doc, pPr, lineTwip, 0, 60);
-      setIndent(doc, pPr, {
-        left: currentSectionLeftIndent + 720,
-        hanging: 360,
-      });
-      setAlignment(doc, pPr, bodyAlign);
+    // K. List bawaan Word, list manual, & item definisi ber-lead-in bold
+    if (blk.role === "list") {
+      const hasNumPr = findDirectChild(pPr, "numPr") !== null;
+      const existingInd = findDirectChild(pPr, "ind");
+      if (!hasNumPr && /^[•●○▪▫]/.test(txt)) {
+        // Bersihkan run tab kotor di awal paragraf bullet hasil konversi PDF sebelum tanda "•"
+        for (const r of getParagraphVisibleRuns(el)) {
+          if (getRunText(r).trim().length > 0) break;
+          if (findDirectChild(r, "tab")) {
+            r.parentNode?.removeChild(r);
+          }
+        }
+        removeDirectChildren(pPr, "tabs");
+      }
+      setSpacing(doc, pPr, lineTwip, 0, Math.min(60, spaceAfterTwip));
+      if (!hasNumPr || !existingInd) {
+        setIndent(doc, pPr, {
+          left: currentSectionLeftIndent + 340,
+          hanging: 340,
+        });
+      }
+      setAlignment(doc, pPr, blk.hasSoftBreak ? "left" : bodyAlign);
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: bodyHalfPt,
@@ -1134,13 +2443,21 @@ export async function autoFixDocx(
       continue;
     }
 
-    // I. Paragraf isi standar (mengikuti posisi kiri heading induknya + firstLine, jaga bold/italic inline)
+    // L. Paragraf Isi Standar
+    const isShortOrMeta =
+      blk.hasSoftBreak || txt.length < 45 || txt.endsWith(":");
     setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
     setIndent(doc, pPr, {
       left: currentSectionLeftIndent,
-      firstLine: firstLineTwip,
+      firstLine: isShortOrMeta ? 0 : firstLineTwip,
     });
-    setAlignment(doc, pPr, bodyAlign);
+    setAlignment(
+      doc,
+      pPr,
+      blk.hasSoftBreak || (txt.length < 45 && txt.includes(":"))
+        ? "left"
+        : bodyAlign
+    );
     applyRunFormatting(doc, el, {
       font,
       sizeHalfPt: bodyHalfPt,
@@ -1155,22 +2472,48 @@ export async function autoFixDocx(
     }
   }
 
-  zip.file("word/document.xml", serializer.serializeToString(doc));
+  // Pastikan setiap <w:t> dengan spasi tepi memiliki xml:space="preserve"
+  preserveAllWhitespaceInDoc(doc);
+  zip.file("word/document.xml", serializer.serializeToString(doc), {
+    createFolders: false,
+  });
 
-  const stylesFile = zip.file("word/styles.xml");
-  if (stylesFile) {
-    const stylesDoc = parser.parseFromString(
-      await stylesFile.async("text"),
-      "application/xml"
-    );
+  if (stylesDoc) {
     syncStylesXml(stylesDoc, rule);
-    zip.file("word/styles.xml", serializer.serializeToString(stylesDoc));
+    preserveAllWhitespaceInDoc(stylesDoc);
+    zip.file("word/styles.xml", serializer.serializeToString(stylesDoc), {
+      createFolders: false,
+    });
+  }
+
+  // Rapikan font pada header & footer agar tidak tertinggal font tema lama
+  for (const name of Object.keys(zip.files)) {
+    if (/^word\/(header|footer)\d*\.xml$/i.test(name)) {
+      const part = zip.file(name);
+      if (!part) continue;
+      const hfDoc = parser.parseFromString(await part.async("text"), "application/xml");
+      if (hfDoc.getElementsByTagName("parsererror").length === 0) {
+        normalizeHeaderFooterXml(hfDoc, font);
+        zip.file(name, serializer.serializeToString(hfDoc), {
+          createFolders: false,
+        });
+      }
+    }
+  }
+
+  // Hapus entri folder kosong di arsip ZIP (rekomendasi skill docx agar aman untuk co-editing Word/cloud)
+  for (const name of Object.keys(zip.files)) {
+    if (zip.files[name].dir || name.endsWith("/")) {
+      delete zip.files[name];
+    }
   }
 
   return await zip.generateAsync({
     type: "blob",
     mimeType:
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
   });
 }
 

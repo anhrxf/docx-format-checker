@@ -1,0 +1,934 @@
+export const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+export const XML_NS = "http://www.w3.org/XML/1998/namespace";
+export const CM_TO_TWIP = 566.9291338583;
+
+export const cmToTwip = (cm: number): number => Math.round(cm * CM_TO_TWIP);
+export const twipToCm = (twip: number): number =>
+  Number((twip / CM_TO_TWIP).toFixed(2));
+
+// Urutan resmi ISO/IEC 29500-4 (wml.xsd) agar XML hasil auto-fix selalu valid XSD
+export const PPR_SEQUENCE = [
+  "pStyle",
+  "keepNext",
+  "keepLines",
+  "pageBreakBefore",
+  "framePr",
+  "widowControl",
+  "numPr",
+  "suppressLineNumbers",
+  "pBdr",
+  "shd",
+  "tabs",
+  "suppressAutoHyphens",
+  "kinsoku",
+  "wordWrap",
+  "overflowPunct",
+  "topLinePunct",
+  "autoSpaceDE",
+  "autoSpaceDN",
+  "bidi",
+  "adjustRightInd",
+  "snapToGrid",
+  "spacing",
+  "ind",
+  "contextualSpacing",
+  "mirrorIndents",
+  "suppressOverlap",
+  "jc",
+  "textDirection",
+  "textAlignment",
+  "textboxTightWrap",
+  "outlineLvl",
+  "divId",
+  "cnfStyle",
+  "rPr",
+  "sectPr",
+  "pPrChange",
+];
+
+export const RPR_SEQUENCE = [
+  "rStyle",
+  "rFonts",
+  "b",
+  "bCs",
+  "i",
+  "iCs",
+  "caps",
+  "smallCaps",
+  "strike",
+  "dstrike",
+  "outline",
+  "shadow",
+  "emboss",
+  "imprint",
+  "noProof",
+  "snapToGrid",
+  "vanish",
+  "webHidden",
+  "color",
+  "spacing",
+  "w",
+  "kern",
+  "position",
+  "sz",
+  "szCs",
+  "highlight",
+  "u",
+  "effect",
+  "bdr",
+  "shd",
+  "fitText",
+  "vertAlign",
+  "rtl",
+  "cs",
+  "em",
+  "lang",
+  "eastAsianLayout",
+  "specVanish",
+  "oMath",
+  "rPrChange",
+];
+
+export const SECTPR_SEQUENCE = [
+  "headerReference",
+  "footerReference",
+  "footnotePr",
+  "endnotePr",
+  "type",
+  "pgSz",
+  "pgMar",
+  "paperSrc",
+  "pgBorders",
+  "lnNumType",
+  "pgNumType",
+  "cols",
+  "formProt",
+  "vAlign",
+  "noEndnote",
+  "titlePg",
+  "textDirection",
+  "bidi",
+  "rtlGutter",
+  "docGrid",
+  "printerSettings",
+  "sectPrChange",
+];
+
+export const TBLPR_SEQUENCE = [
+  "tblStyle",
+  "tblpPr",
+  "tblOverlap",
+  "bidiVisual",
+  "tblStyleRowBandSize",
+  "tblStyleColBandSize",
+  "tblW",
+  "jc",
+  "tblCellSpacing",
+  "tblInd",
+  "tblBorders",
+  "shd",
+  "tblLayout",
+  "tblCellMar",
+  "tblLook",
+  "tblCaption",
+  "tblDescription",
+  "tblPrChange",
+];
+
+export const TRPR_SEQUENCE = [
+  "cnfStyle",
+  "divId",
+  "gridBefore",
+  "gridAfter",
+  "wBefore",
+  "wAfter",
+  "cantSplit",
+  "trHeight",
+  "tblHeader",
+  "tblCellSpacing",
+  "jc",
+  "hidden",
+  "ins",
+  "del",
+  "trPrChange",
+];
+
+export const TCPR_SEQUENCE = [
+  "cnfStyle",
+  "tcW",
+  "gridSpan",
+  "hMerge",
+  "vMerge",
+  "tcBorders",
+  "shd",
+  "noWrap",
+  "tcMar",
+  "textDirection",
+  "tcFitText",
+  "vAlign",
+  "hideMark",
+  "headers",
+  "tcPrChange",
+];
+
+export const STYLE_SEQUENCE = [
+  "name",
+  "aliases",
+  "basedOn",
+  "next",
+  "link",
+  "autoRedefine",
+  "hidden",
+  "uiPriority",
+  "semiHidden",
+  "unhideWhenUsed",
+  "qFormat",
+  "locked",
+  "personal",
+  "personalCompose",
+  "personalReply",
+  "rsid",
+  "pPr",
+  "rPr",
+  "tblPr",
+  "trPr",
+  "tcPr",
+  "tblStylePr",
+];
+
+export const ROW_SEQUENCE = ["tblPrEx", "trPr", "tc"];
+export const CELL_SEQUENCE = ["tcPr", "p", "tbl"];
+
+export function sortChildrenBySequence(parent: Element, sequence: string[]): void {
+  const rankOf = (node: ChildNode): number => {
+    if (node.nodeType !== 1) return sequence.length + 1;
+    const idx = sequence.indexOf((node as Element).localName);
+    return idx === -1 ? sequence.length : idx;
+  };
+  const nodes = Array.from(parent.childNodes);
+  let alreadySorted = true;
+  let lastRank = -1;
+  for (const n of nodes) {
+    if (n.nodeType !== 1) continue;
+    const r = rankOf(n);
+    if (r < lastRank) {
+      alreadySorted = false;
+      break;
+    }
+    lastRank = r;
+  }
+  if (alreadySorted) return;
+  const elements = nodes.filter((n) => n.nodeType === 1);
+  elements.sort((a, b) => rankOf(a) - rankOf(b));
+  for (const el of elements) {
+    parent.removeChild(el);
+  }
+  for (const el of elements) {
+    parent.appendChild(el);
+  }
+}
+
+export function clearRunStyleOverrides(p: Element): void {
+  const propsToClear = [
+    "rFonts",
+    "b",
+    "bCs",
+    "i",
+    "iCs",
+    "caps",
+    "color",
+    "sz",
+    "szCs",
+    "highlight",
+    "shd",
+  ];
+  for (const r of getParagraphVisibleRuns(p)) {
+    const rPr = findDirectChild(r, "rPr");
+    if (!rPr) continue;
+    for (const prop of propsToClear) {
+      removeDirectChildren(rPr, prop);
+    }
+    const hasRemainingElement = Array.from(rPr.childNodes).some(
+      (n) => n.nodeType === 1
+    );
+    if (!hasRemainingElement) {
+      r.removeChild(rPr);
+    }
+  }
+}
+
+export function getWAttr(el: Element | null, name: string): string | null {
+  if (!el) return null;
+  const nsVal = el.getAttributeNS(W_NS, name);
+  if (nsVal !== null) return nsVal;
+  return el.getAttribute(`w:${name}`);
+}
+
+export function setWAttr(el: Element, name: string, value: string): void {
+  if (el.hasAttribute(`w:${name}`)) {
+    el.removeAttribute(`w:${name}`);
+  }
+  el.setAttributeNS(W_NS, `w:${name}`, value);
+}
+
+export function removeWAttr(el: Element, name: string): void {
+  el.removeAttributeNS(W_NS, name);
+  el.removeAttribute(`w:${name}`);
+}
+
+export function findDirectChild(parent: Element, localName: string): Element | null {
+  for (let i = 0; i < parent.childNodes.length; i++) {
+    const node = parent.childNodes[i];
+    if (node.nodeType === 1 && (node as Element).localName === localName) {
+      return node as Element;
+    }
+  }
+  return null;
+}
+
+export function findDirectChildren(parent: Element, localName: string): Element[] {
+  const out: Element[] = [];
+  for (let i = 0; i < parent.childNodes.length; i++) {
+    const node = parent.childNodes[i];
+    if (node.nodeType === 1 && (node as Element).localName === localName) {
+      out.push(node as Element);
+    }
+  }
+  return out;
+}
+
+export function removeDirectChildren(parent: Element, localName: string): void {
+  for (const el of findDirectChildren(parent, localName)) {
+    parent.removeChild(el);
+  }
+}
+
+export function getOrCreateFirstChild(
+  doc: Document,
+  parent: Element,
+  localName: string
+): Element {
+  const existing = findDirectChild(parent, localName);
+  if (existing) return existing;
+  const el = doc.createElementNS(W_NS, `w:${localName}`);
+  parent.insertBefore(el, parent.firstChild);
+  return el;
+}
+
+export function getOrCreateOrderedChild(
+  doc: Document,
+  parent: Element,
+  localName: string,
+  sequence: string[]
+): Element {
+  const matches = findDirectChildren(parent, localName);
+  const el = matches[0] ?? doc.createElementNS(W_NS, `w:${localName}`);
+  // Bersihkan duplikat tag jika dokumen input sudah memiliki tag ganda (mis. dua <w:tblW>)
+  for (let i = 1; i < matches.length; i++) {
+    parent.removeChild(matches[i]);
+  }
+
+  const targetRank = sequence.indexOf(localName);
+  const rank = targetRank === -1 ? sequence.length : targetRank;
+
+  // Jika sudah ada dan posisinya sudah benar relatif terhadap saudara lain, biarkan;
+  // jika belum ada atau salah urutan, posisikan ulang sesuai skema XSD.
+  let needsMove = matches.length === 0;
+  if (!needsMove) {
+    let seenSelf = false;
+    for (let i = 0; i < parent.childNodes.length; i++) {
+      const child = parent.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      if (child === el) {
+        seenSelf = true;
+        continue;
+      }
+      const childRank = sequence.indexOf((child as Element).localName);
+      const eff = childRank === -1 ? sequence.length : childRank;
+      if ((!seenSelf && eff > rank) || (seenSelf && eff < rank)) {
+        needsMove = true;
+        break;
+      }
+    }
+  }
+
+  if (needsMove) {
+    if (el.parentNode === parent) parent.removeChild(el);
+    let insertBeforeNode: ChildNode | null = null;
+    for (let i = 0; i < parent.childNodes.length; i++) {
+      const child = parent.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      const childRank = sequence.indexOf((child as Element).localName);
+      const effectiveRank = childRank === -1 ? sequence.length : childRank;
+      if (effectiveRank > rank) {
+        insertBeforeNode = child;
+        break;
+      }
+    }
+    parent.insertBefore(el, insertBeforeNode);
+  }
+
+  return el;
+}
+
+export function ensureXmlSpacePreserve(tEl: Element): void {
+  const text = tEl.textContent ?? "";
+  if (text && (/^[ \t\n\r]/.test(text) || /[ \t\n\r]$/.test(text))) {
+    tEl.setAttributeNS(XML_NS, "xml:space", "preserve");
+  }
+}
+
+export function preserveAllWhitespaceInDoc(doc: Document): void {
+  const tNodes = doc.getElementsByTagNameNS(W_NS, "t");
+  for (let i = 0; i < tNodes.length; i++) {
+    ensureXmlSpacePreserve(tNodes[i]);
+  }
+}
+
+const SKIPPED_CONTAINERS = new Set([
+  "drawing",
+  "pict",
+  "txbxContent",
+  "del",
+  "AlternateContent",
+]);
+
+/**
+ * Mengumpulkan <w:r> yang langsung menjadi bagian teks paragraf
+ * (mengabaikan teks di dalam <w:drawing>, textbox, shape, dan <w:del>).
+ */
+export function getParagraphVisibleRuns(p: Element): Element[] {
+  const out: Element[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    const ln = el.localName;
+    if (SKIPPED_CONTAINERS.has(ln)) return;
+    if (ln === "r" && el.namespaceURI === W_NS) {
+      out.push(el);
+      return;
+    }
+    for (let i = 0; i < el.childNodes.length; i++) {
+      walk(el.childNodes[i]);
+    }
+  };
+  for (let i = 0; i < p.childNodes.length; i++) {
+    walk(p.childNodes[i]);
+  }
+  return out;
+}
+
+export function getRunText(r: Element, opts?: { preserveTab?: boolean; preserveBr?: boolean }): string {
+  let out = "";
+  for (let i = 0; i < r.childNodes.length; i++) {
+    const child = r.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    if (el.namespaceURI !== W_NS) continue;
+    if (el.localName === "t") {
+      out += el.textContent ?? "";
+    } else if (el.localName === "tab") {
+      out += opts?.preserveTab ? "\t" : " ";
+    } else if (el.localName === "br" || el.localName === "cr") {
+      out += opts?.preserveBr ? "\n" : " ";
+    } else if (el.localName === "noBreakHyphen") {
+      out += "-";
+    }
+  }
+  return out;
+}
+
+/**
+ * Mengambil teks utuh paragraf (menggabungkan run yang terpecah oleh Word)
+ * dengan tab/line-break dikonversi ke spasi secara default agar kata tidak menempel.
+ */
+export function getParagraphText(
+  p: Element,
+  opts?: { preserveTab?: boolean; preserveBr?: boolean }
+): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    const ln = el.localName;
+    if (SKIPPED_CONTAINERS.has(ln)) return;
+    if (el.namespaceURI === W_NS) {
+      if (ln === "r") {
+        // Jangan baca instrText di dalam field code
+        if (findDirectChild(el, "instrText") || findDirectChild(el, "delInstrText")) {
+          return;
+        }
+        parts.push(getRunText(el, opts));
+        return;
+      }
+      if (ln === "fldSimple") {
+        for (let i = 0; i < el.childNodes.length; i++) walk(el.childNodes[i]);
+        return;
+      }
+    }
+    for (let i = 0; i < el.childNodes.length; i++) {
+      walk(el.childNodes[i]);
+    }
+  };
+  for (let i = 0; i < p.childNodes.length; i++) {
+    walk(p.childNodes[i]);
+  }
+  return parts.join("").replace(/[ ]{2,}/g, " ").trim();
+}
+
+export function hasParagraphTab(p: Element): boolean {
+  const runs = getParagraphVisibleRuns(p);
+  return runs.some((r) => findDirectChild(r, "tab") !== null);
+}
+
+export function hasParagraphDrawing(p: Element): boolean {
+  return (
+    p.getElementsByTagNameNS(W_NS, "drawing").length > 0 ||
+    p.getElementsByTagNameNS(W_NS, "pict").length > 0
+  );
+}
+
+export function hasParagraphSoftBreak(p: Element): boolean {
+  const runs = getParagraphVisibleRuns(p);
+  for (const r of runs) {
+    for (const br of findDirectChildren(r, "br")) {
+      const tp = getWAttr(br, "type");
+      if (!tp || tp === "textWrapping") return true;
+    }
+  }
+  return false;
+}
+
+export function hasExplicitPageBreak(p: Element): boolean {
+  const runs = getParagraphVisibleRuns(p);
+  for (const r of runs) {
+    for (const br of findDirectChildren(r, "br")) {
+      if (getWAttr(br, "type") === "page") return true;
+    }
+  }
+  const pPr = findDirectChild(p, "pPr");
+  const pbb = pPr ? findDirectChild(pPr, "pageBreakBefore") : null;
+  return Boolean(pbb && getWAttr(pbb, "val") !== "0");
+}
+
+export function isParagraphBold(p: Element, inheritedBold = false): boolean {
+  const runs = getParagraphVisibleRuns(p).filter(
+    (r) => getRunText(r).trim().length > 0
+  );
+  if (runs.length === 0) return inheritedBold;
+  let boldCount = 0;
+  for (const r of runs) {
+    const rPr = findDirectChild(r, "rPr");
+    const b = rPr ? findDirectChild(rPr, "b") : null;
+    if (b) {
+      const val = getWAttr(b, "val");
+      if (val !== "0" && val !== "false") boldCount++;
+    } else if (inheritedBold) {
+      boldCount++;
+    }
+  }
+  return boldCount > 0 && boldCount >= Math.ceil(runs.length / 2);
+}
+
+export function isHiddenTocAnchor(p: Element, txt: string): boolean {
+  if (/^(HALAMAN JUDUL|COVER|SAMPUL)\s*$/i.test(txt)) return true;
+  const runs = getParagraphVisibleRuns(p).filter(
+    (r) => getRunText(r).trim().length > 0
+  );
+  if (runs.length === 0) return false;
+  let allHidden = true;
+  for (const r of runs) {
+    const rPr = findDirectChild(r, "rPr");
+    const vanish = rPr ? findDirectChild(rPr, "vanish") : null;
+    if (vanish && getWAttr(vanish, "val") !== "0") continue;
+    const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val");
+    if (!col || col.toUpperCase() !== "FFFFFF") {
+      allHidden = false;
+      break;
+    }
+  }
+  return allHidden;
+}
+
+export function cleanSpacesInParagraph(p: Element): void {
+  const runs = getParagraphVisibleRuns(p);
+  let prevEndedWithSpace = false;
+  let seenNonWhitespace = false;
+  let seenBulletWithoutSpace = false;
+  let passedFirstChar = false;
+  let lastTextNode: Element | null = null;
+
+  for (const r of runs) {
+    if (findDirectChild(r, "tab") || findDirectChild(r, "br")) {
+      prevEndedWithSpace = false;
+    }
+    const tNodes = findDirectChildren(r, "t");
+    for (const t of tNodes) {
+      const raw = t.textContent ?? "";
+      if (!raw) continue;
+      let cleaned = raw.replace(/ {2,}/g, " ");
+
+      if (!seenNonWhitespace) {
+        cleaned = cleaned.replace(/^ +/, "");
+        if (!cleaned) {
+          t.textContent = "";
+          t.removeAttributeNS(XML_NS, "space");
+          continue;
+        }
+        seenNonWhitespace = true;
+      }
+
+      if (!passedFirstChar) {
+        if (/^[•●○▪▫][^\s•●○▪▫]/.test(cleaned)) {
+          cleaned = cleaned.replace(/^([•●○▪▫])([^\s•●○▪▫])/, "$1 $2");
+          passedFirstChar = true;
+        } else if (/^[•●○▪▫]$/.test(cleaned)) {
+          seenBulletWithoutSpace = true;
+          passedFirstChar = true;
+        } else {
+          passedFirstChar = true;
+        }
+      } else if (seenBulletWithoutSpace) {
+        if (!/^\s/.test(cleaned)) {
+          cleaned = " " + cleaned;
+        }
+        seenBulletWithoutSpace = false;
+      }
+
+      if (prevEndedWithSpace && cleaned.startsWith(" ")) {
+        cleaned = cleaned.replace(/^ +/, "");
+      }
+      if (cleaned !== raw) {
+        t.textContent = cleaned;
+      }
+      if (cleaned) {
+        ensureXmlSpacePreserve(t);
+        prevEndedWithSpace = cleaned.endsWith(" ");
+        lastTextNode = t;
+      } else {
+        t.removeAttributeNS(XML_NS, "space");
+      }
+    }
+  }
+
+  if (lastTextNode) {
+    const val = (lastTextNode.textContent ?? "").replace(/ +$/, "");
+    if (val !== (lastTextNode.textContent ?? "")) {
+      lastTextNode.textContent = val;
+      if (val) {
+        ensureXmlSpacePreserve(lastTextNode);
+      } else {
+        lastTextNode.removeAttributeNS(XML_NS, "space");
+      }
+    }
+  }
+}
+
+export function clearHeadingStyle(pPr: Element): void {
+  const pStyle = findDirectChild(pPr, "pStyle");
+  const val = getWAttr(pStyle, "val") ?? "";
+  if (/^(heading|judul)/i.test(val)) {
+    pPr.removeChild(pStyle!);
+  }
+  removeDirectChildren(pPr, "outlineLvl");
+}
+
+export function stripTrailingPageBreak(p: Element): void {
+  const runs = getParagraphVisibleRuns(p);
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i];
+    if (getRunText(r).trim().length > 0) break;
+    const brs = findDirectChildren(r, "br");
+    let removedPage = false;
+    for (const br of brs) {
+      if (getWAttr(br, "type") === "page") {
+        r.removeChild(br);
+        removedPage = true;
+      }
+    }
+    if (removedPage) {
+      const hasOther = Array.from(r.childNodes).some(
+        (n) => n.nodeType === 1 && (n as Element).localName !== "rPr"
+      );
+      if (!hasOther && r.parentNode) {
+        r.parentNode.removeChild(r);
+      }
+    }
+  }
+}
+
+export function mergeParagraphInto(
+  targetP: Element,
+  sourceP: Element,
+  doc: Document
+): void {
+  const tRuns = getParagraphVisibleRuns(targetP);
+  const sRuns = getParagraphVisibleRuns(sourceP);
+  const lastText = tRuns.map((r) => getRunText(r)).join("");
+  const firstText = sRuns.map((r) => getRunText(r)).join("");
+  if (
+    lastText &&
+    firstText &&
+    !/\s$/.test(lastText) &&
+    !/^\s/.test(firstText) &&
+    !/[-_]$/.test(lastText)
+  ) {
+    const spRun = doc.createElementNS(W_NS, "w:r");
+    const spT = doc.createElementNS(W_NS, "w:t");
+    spT.setAttributeNS(XML_NS, "xml:space", "preserve");
+    spT.textContent = " ";
+    spRun.appendChild(spT);
+    targetP.appendChild(spRun);
+  }
+
+  const toMove: Node[] = [];
+  for (let i = 0; i < sourceP.childNodes.length; i++) {
+    const n = sourceP.childNodes[i];
+    if (n.nodeType === 1 && (n as Element).localName === "pPr") continue;
+    toMove.push(n);
+  }
+  for (const n of toMove) {
+    targetP.appendChild(n);
+  }
+}
+
+export function uppercaseParagraphText(p: Element): void {
+  for (const r of getParagraphVisibleRuns(p)) {
+    for (const t of findDirectChildren(r, "t")) {
+      if (t.textContent) {
+        t.textContent = t.textContent.toUpperCase();
+        ensureXmlSpacePreserve(t);
+      }
+    }
+  }
+}
+
+export function clearThemeFontAttrs(rFonts: Element): void {
+  removeWAttr(rFonts, "asciiTheme");
+  removeWAttr(rFonts, "hAnsiTheme");
+  removeWAttr(rFonts, "cstheme");
+  removeWAttr(rFonts, "csTheme");
+  removeWAttr(rFonts, "eastAsiaTheme");
+}
+
+export function clearThemeColorAttrs(colorEl: Element): void {
+  removeWAttr(colorEl, "themeColor");
+  removeWAttr(colorEl, "themeTint");
+  removeWAttr(colorEl, "themeShade");
+}
+
+export function applyRunFormatting(
+  doc: Document,
+  p: Element,
+  opts: {
+    font: string;
+    sizeHalfPt?: number;
+    color?: string;
+    bold?: boolean;
+    italic?: boolean;
+    caps?: boolean;
+  }
+): void {
+  const runs = getParagraphVisibleRuns(p);
+  for (const r of runs) {
+    const rPr = getOrCreateFirstChild(doc, r, "rPr");
+
+    const rFonts = getOrCreateOrderedChild(doc, rPr, "rFonts", RPR_SEQUENCE);
+    clearThemeFontAttrs(rFonts);
+    setWAttr(rFonts, "ascii", opts.font);
+    setWAttr(rFonts, "hAnsi", opts.font);
+    setWAttr(rFonts, "cs", opts.font);
+    setWAttr(rFonts, "eastAsia", opts.font);
+
+    if (opts.sizeHalfPt !== undefined) {
+      const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
+      setWAttr(sz, "val", String(opts.sizeHalfPt));
+      const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
+      setWAttr(szCs, "val", String(opts.sizeHalfPt));
+    }
+
+    if (opts.color !== undefined) {
+      const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
+      clearThemeColorAttrs(color);
+      setWAttr(color, "val", opts.color);
+    }
+
+    if (opts.bold === true) {
+      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+      removeWAttr(b, "val");
+      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+      removeWAttr(bCs, "val");
+    } else if (opts.bold === false) {
+      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+      setWAttr(b, "val", "0");
+      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+      setWAttr(bCs, "val", "0");
+    }
+
+    if (opts.italic === true) {
+      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+      removeWAttr(it, "val");
+      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+      removeWAttr(itCs, "val");
+    } else if (opts.italic === false) {
+      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+      setWAttr(itCs, "val", "0");
+    }
+
+    if (opts.caps === true) {
+      const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
+      removeWAttr(caps, "val");
+    } else if (opts.caps === false) {
+      removeDirectChildren(rPr, "caps");
+    }
+
+    removeDirectChildren(rPr, "highlight");
+    removeDirectChildren(rPr, "shd");
+  }
+}
+
+export function setSpacing(
+  doc: Document,
+  pPr: Element,
+  lineTwip: number,
+  beforeTwip: number,
+  afterTwip: number
+): void {
+  const sp = getOrCreateOrderedChild(doc, pPr, "spacing", PPR_SEQUENCE);
+  setWAttr(sp, "line", String(lineTwip));
+  setWAttr(sp, "lineRule", "auto");
+  setWAttr(sp, "before", String(beforeTwip));
+  setWAttr(sp, "after", String(afterTwip));
+}
+
+export function setIndent(
+  doc: Document,
+  pPr: Element,
+  attrs: { left?: number; firstLine?: number; hanging?: number }
+): void {
+  removeDirectChildren(pPr, "ind");
+  const ind = getOrCreateOrderedChild(doc, pPr, "ind", PPR_SEQUENCE);
+  if (attrs.left !== undefined) setWAttr(ind, "left", String(attrs.left));
+  if (attrs.firstLine !== undefined)
+    setWAttr(ind, "firstLine", String(attrs.firstLine));
+  if (attrs.hanging !== undefined)
+    setWAttr(ind, "hanging", String(attrs.hanging));
+}
+
+export function setAlignment(doc: Document, pPr: Element, val: string): void {
+  const jc = getOrCreateOrderedChild(doc, pPr, "jc", PPR_SEQUENCE);
+  setWAttr(jc, "val", val);
+}
+
+export interface StyleEntry {
+  styleId: string;
+  basedOn?: string;
+  font?: string;
+  sizePt?: number;
+  color?: string;
+  bold?: boolean;
+  jc?: string;
+  lineSpacing?: number;
+  outlineLvl?: string;
+}
+
+export interface ResolvedStyleContext {
+  defaultFont: string;
+  defaultSizePt: number;
+  defaultLineSpacing: number;
+  styles: Map<string, StyleEntry>;
+}
+
+export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleContext {
+  let defaultFont = "Calibri";
+  let defaultSizePt = 11;
+  let defaultLineSpacing = 1.15;
+  const styles = new Map<string, StyleEntry>();
+
+  if (!stylesDoc) {
+    return { defaultFont, defaultSizePt, defaultLineSpacing, styles };
+  }
+
+  const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
+  if (docDefaults) {
+    const rPrDef = findDirectChild(docDefaults, "rPrDefault");
+    const rPr = rPrDef ? findDirectChild(rPrDef, "rPr") : null;
+    if (rPr) {
+      const rf = findDirectChild(rPr, "rFonts");
+      const f = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi");
+      if (f) defaultFont = f;
+      const sz = getWAttr(findDirectChild(rPr, "sz"), "val");
+      if (sz && Number(sz) > 0) defaultSizePt = Number(sz) / 2;
+    }
+    const pPrDef = findDirectChild(docDefaults, "pPrDefault");
+    const pPr = pPrDef ? findDirectChild(pPrDef, "pPr") : null;
+    if (pPr) {
+      const sp = findDirectChild(pPr, "spacing");
+      const line = Number(getWAttr(sp, "line") ?? 0);
+      if (line > 0) defaultLineSpacing = Number((line / 240).toFixed(2));
+    }
+  }
+
+  const styleEls = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+  for (let i = 0; i < styleEls.length; i++) {
+    const st = styleEls[i];
+    const sid = getWAttr(st, "styleId");
+    if (!sid) continue;
+    const basedOn = getWAttr(findDirectChild(st, "basedOn"), "val") ?? undefined;
+    const pPr = findDirectChild(st, "pPr");
+    const rPr = findDirectChild(st, "rPr");
+
+    const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+    const font = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi") ?? undefined;
+    const sz = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val");
+    const sizePt = sz && Number(sz) > 0 ? Number(sz) / 2 : undefined;
+    const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val") ?? undefined;
+    const bEl = rPr ? findDirectChild(rPr, "b") : null;
+    const bold = bEl ? getWAttr(bEl, "val") !== "0" : undefined;
+
+    const jc = getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val") ?? undefined;
+    const sp = pPr ? findDirectChild(pPr, "spacing") : null;
+    const lineVal = Number(getWAttr(sp, "line") ?? 0);
+    const lineSpacing = lineVal > 0 ? Number((lineVal / 240).toFixed(2)) : undefined;
+    const outlineLvl =
+      getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val") ?? undefined;
+
+    styles.set(sid, {
+      styleId: sid,
+      basedOn,
+      font,
+      sizePt,
+      color: col,
+      bold,
+      jc,
+      lineSpacing,
+      outlineLvl,
+    });
+  }
+
+  const normal = styles.get("Normal");
+  if (normal?.font) defaultFont = normal.font;
+  if (normal?.sizePt) defaultSizePt = normal.sizePt;
+  if (normal?.lineSpacing) defaultLineSpacing = normal.lineSpacing;
+
+  return { defaultFont, defaultSizePt, defaultLineSpacing, styles };
+}
+
+export function resolveStyleProp<K extends keyof StyleEntry>(
+  ctx: ResolvedStyleContext,
+  styleId: string | undefined,
+  prop: K
+): StyleEntry[K] | undefined {
+  let curr = styleId;
+  const visited = new Set<string>();
+  while (curr && !visited.has(curr)) {
+    visited.add(curr);
+    const entry = ctx.styles.get(curr);
+    if (!entry) break;
+    if (entry[prop] !== undefined) return entry[prop];
+    curr = entry.basedOn;
+  }
+  return undefined;
+}

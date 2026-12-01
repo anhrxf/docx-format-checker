@@ -95,7 +95,7 @@ export default function HomePage() {
               Cek & Rapikan Format Dokumen Akademik
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              Deteksi otomatis margin, kertas A4, font, dan spasi laporan atau skripsi .docx kamu.`
+              Deteksi otomatis margin, kertas A4, font, dan spasi laporan atau skripsi .docx kamu.
             </p>
           </div>
           <div className="inline-flex items-center gap-1.5 self-start rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 sm:self-auto">

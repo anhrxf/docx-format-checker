@@ -8,7 +8,9 @@ export type IssueCategory =
   | "spacing"
   | "heading"
   | "alignment"
-  | "structure";
+  | "structure"
+  | "consistency";
+
 export type IssueSeverity = "error" | "warning";
 
 export interface FormatRule {
@@ -18,7 +20,7 @@ export interface FormatRule {
   description: string;
   paper: PaperSize;
   columns: 1 | 2;
-  columnGapCm?: number; // jarak antar kolom (IEEE ~0.64 cm, ACM ~0.83 cm)
+  columnGapCm?: number; // jarak antar kolom (IEEE ~0.64 cm, ACM ~0.83 cm, Sinta ~0.80 cm)
   marginsCm: {
     top: number;
     bottom: number;
@@ -28,14 +30,34 @@ export interface FormatRule {
   fontFamily: string;
   fontSizePt: number;
   lineSpacing: number;
-  spaceAfterPt: number; // 0 untuk APA/MLA/Chicago/Elsevier, 6 untuk Skripsi/Laporan
+  spaceAfterPt: number; // 0 untuk APA/MLA/Chicago, 3-6 untuk Skripsi/Jurnal
   justifyBody: boolean;
   firstLineIndentCm: number;
+  hasCoverPage?: boolean; // true jika punya halaman sampul terpisah (Skripsi, PKM, APA, Chicago)
   headings: {
     h1Pt: number;
     h2Pt: number;
     h3Pt: number;
     h1Center: boolean;
+    h1Uppercase?: boolean;
+    h1Bold?: boolean;
+    h1PageBreak?: boolean;
+    h1Color?: string;
+    indentSubheadings?: boolean; // H3 menjorok 0.6 cm, H4 menjorok 1.2 cm (non-bold)
+    indentBodyUnderSubheadings?: boolean; // isi ikut menjorok di bawah H3/H4 (gaya Skripsi/TA)
+  };
+  bibliography?: {
+    lineSpacing?: number;
+    spaceAfterPt?: number;
+    fontSizePt?: number;
+    pageBreakBefore?: boolean;
+  };
+  table?: {
+    fontSizePt?: number;
+    headerFill?: string;
+  };
+  caption?: {
+    fontSizePt?: number;
   };
   toleranceCm?: number;
 }
@@ -47,6 +69,7 @@ export interface AuditIssue {
   title: string;
   detail: string;
   autoFixable: boolean;
+  examples?: string[];
 }
 
 export interface AuditReport {
@@ -67,6 +90,11 @@ export interface AuditReport {
       right: number;
     } | null;
     detectedFonts: string[];
-    headingCounts: { h1: number; h2: number; h3: number };
+    headingCounts: { h1: number; h2: number; h3: number; h4: number };
+    styleConsistency?: {
+      headingJumps: number;
+      directOverrideHeadings: number;
+      excessEmptyParagraphs: number;
+    };
   };
 }

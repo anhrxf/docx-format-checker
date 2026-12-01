@@ -86,7 +86,6 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
   };
 
   const handleMarginInput = (side: keyof FormatRule["marginsCm"], raw: string) => {
-    // Izinkan angka, titik, koma, atau kosong saat mengetik di HP
     const cleaned = raw.replace(/[^0-9.,]/g, "");
     setMarginDraft((prev) => ({ ...prev, [side]: cleaned }));
 
@@ -115,6 +114,15 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
         fontSizePt: val,
       });
     }
+  };
+
+  const updateHeadings = (patch: Partial<FormatRule["headings"]>) => {
+    onChange({
+      ...rule,
+      id: "custom",
+      name: "Aturan Custom",
+      headings: { ...rule.headings, ...patch },
+    });
   };
 
   const handleSaveCustom = () => {
@@ -338,6 +346,7 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 <option value={0}>0 pt (APA/MLA)</option>
+                <option value={3}>3 pt (Jurnal)</option>
                 <option value={4}>4 pt</option>
                 <option value={6}>6 pt (Standar)</option>
               </select>
@@ -391,12 +400,106 @@ export function RuleSelector({ rule, onChange }: RuleSelectorProps) {
                 <option value={2.0}>2.0</option>
               </select>
             </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600">Perataan Isi</span>
+              <select
+                value={rule.justifyBody ? "both" : "left"}
+                onChange={(e) =>
+                  onChange({
+                    ...rule,
+                    id: "custom",
+                    name: "Aturan Custom",
+                    justifyBody: e.target.value === "both",
+                  })
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="both">Justify (Ki-Ka)</option>
+                <option value="left">Rata Kiri</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600">Indentasi Awal</span>
+              <select
+                value={rule.firstLineIndentCm}
+                onChange={(e) =>
+                  onChange({
+                    ...rule,
+                    id: "custom",
+                    name: "Aturan Custom",
+                    firstLineIndentCm: parseFloat(e.target.value),
+                  })
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value={0}>0 cm (Lurus)</option>
+                <option value={0.35}>0.35 cm (IEEE/ACM)</option>
+                <option value={0.5}>0.5 cm (Sinta)</option>
+                <option value={1.0}>1.0 cm (Skripsi)</option>
+                <option value={1.27}>1.27 cm (0.5 in)</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600">Posisi H1</span>
+              <select
+                value={rule.headings.h1Center ? "center" : "left"}
+                onChange={(e) => updateHeadings({ h1Center: e.target.value === "center" })}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="center">Tengah</option>
+                <option value="left">Rata Kiri</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-2 pt-0.5 text-xs text-slate-700">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.headings.h1Uppercase)}
+                onChange={(e) => updateHeadings({ h1Uppercase: e.target.checked })}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              <span>H1 Huruf Kapital</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.headings.h1PageBreak)}
+                onChange={(e) => updateHeadings({ h1PageBreak: e.target.checked })}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              <span>H1 Pindah Halaman</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.headings.indentSubheadings)}
+                onChange={(e) => updateHeadings({ indentSubheadings: e.target.checked })}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              <span>H3/H4 Menjorok</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.headings.indentBodyUnderSubheadings)}
+                onChange={(e) =>
+                  updateHeadings({ indentBodyUnderSubheadings: e.target.checked })
+                }
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              <span>Isi Ikut Indent Sub-bab</span>
+            </label>
           </div>
 
           <div className="flex gap-2 pt-1">
             <input
               type="text"
-              placeholder="Nama preset kampus (mis. Skripsi UNTAR)"
+              placeholder="Nama preset kampus (mis. Laporan MDP)"
               value={customName}
               onChange={(e) => setCustomName(e.target.value)}
               className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"

@@ -45,8 +45,8 @@ export function AuditResultCard({
             </div>
             <h2 className="mt-1 text-lg font-bold text-slate-900">Hasil Audit Format</h2>
             <p className="text-xs text-slate-500">
-              {report.passedChecks} dari {report.totalChecks} kriteria utama terpenuhi ·{" "}
-              {report.stats.paragraphCount} paragraf diperiksa
+              {report.passedChecks} dari {report.totalChecks} kriteria terpenuhi ·{" "}
+              {report.stats.paragraphCount} paragraf · {report.stats.detectedColumns} kolom
             </p>
           </div>
 
@@ -57,7 +57,7 @@ export function AuditResultCard({
         </div>
 
         {/* Ringkasan Deteksi */}
-        <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-3">
+        <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-4">
           <div>
             <span className="text-slate-500">Kertas</span>
             <p className="font-semibold text-slate-900">{report.stats.detectedPaper}</p>
@@ -70,7 +70,14 @@ export function AuditResultCard({
                 : "Tidak terdeteksi"}
             </p>
           </div>
-          <div className="col-span-2 sm:col-span-1">
+          <div>
+            <span className="text-slate-500">Heading</span>
+            <p className="font-semibold text-slate-900">
+              H1:{report.stats.headingCounts.h1} · H2:{report.stats.headingCounts.h2} · H3:{report.stats.headingCounts.h3}
+              {report.stats.headingCounts.h4 > 0 ? ` · H4:${report.stats.headingCounts.h4}` : ""}
+            </p>
+          </div>
+          <div>
             <span className="text-slate-500">Font Terdeteksi</span>
             <p className="truncate font-semibold text-slate-900">
               {report.stats.detectedFonts.join(", ") || "-"}
@@ -128,7 +135,7 @@ export function AuditResultCard({
             <div>
               <p className="font-semibold">Format dokumen sudah rapi!</p>
               <p className="text-xs text-emerald-700">
-                Semua kriteria kertas, margin, font, dan spasi sesuai dengan aturan yang dipilih.
+                Semua kriteria kertas, margin, font, spasi, dan konsistensi gaya sesuai aturan preset.
               </p>
             </div>
           </div>
@@ -154,6 +161,18 @@ export function AuditResultCard({
                     )}
                   </div>
                   <p className="mt-0.5 text-xs text-slate-600">{issue.detail}</p>
+                  {issue.examples && issue.examples.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {issue.examples.map((ex, idx) => (
+                        <span
+                          key={idx}
+                          className="max-w-full truncate rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600"
+                        >
+                          {ex}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </li>
             ))}
