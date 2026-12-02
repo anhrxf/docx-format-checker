@@ -1,2 +1,18 @@
-
 __pycache__/
+
+# AI Agents, Skills & Instructions
+.agents/
+.agent/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.windsurf/
+.github/copilot-instructions.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursorrules
+.windsurfrules
+.clinerules
+skills-lock.json
