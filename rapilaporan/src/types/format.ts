@@ -19,6 +19,8 @@ export interface FormatRule {
   badge?: string;
   description: string;
   paper: PaperSize;
+  abstractNoIndent?: boolean;
+  captionStyle?: "indo" | "apa";
   customPaperTwip?: {
     w: number;
     h: number;
@@ -45,6 +47,7 @@ export interface FormatRule {
     h2Pt: number;
     h3Pt: number;
     h1Center: boolean;
+    h3Italic?: boolean;
     h1Uppercase?: boolean;
     h1Bold?: boolean;
     h1PageBreak?: boolean;
@@ -61,9 +64,17 @@ export interface FormatRule {
   table?: {
     fontSizePt?: number;
     headerFill?: string;
+    borderStyle?: "grid" | "apa-horizontal" | "horizontal-only";
   };
   caption?: {
     fontSizePt?: number;
+  };
+  pageNumbering?: {
+    mode: "kampus" | "international" | "standard";
+    position: "bottom-center" | "top-right";
+    suppressCover?: boolean;
+    frontMatterRoman?: boolean;
+    restartBodyAtOne?: boolean;
   };
   toleranceCm?: number;
 }
@@ -97,6 +108,11 @@ export interface AuditReport {
     } | null;
     detectedFonts: string[];
     headingCounts: { h1: number; h2: number; h3: number; h4: number };
+    hasCoverPage?: boolean;
+    hasTableOfContents?: boolean;
+    tocCount?: number;
+    hasPageNumbers?: boolean;
+    pageNumberSummary?: string;
     styleConsistency?: {
       headingJumps: number;
       directOverrideHeadings: number;

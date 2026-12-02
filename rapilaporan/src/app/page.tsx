@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef } from "react";
-import { Upload, ShieldCheck, RotateCcw, Loader2, FileCheck2 } from "lucide-react";
+import { Upload, ShieldCheck, RotateCcw, Loader2, FileCheck2, Lock } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
@@ -10,6 +10,7 @@ import { RuleSelector } from "@/components/RuleSelector";
 import { AuditResultCard } from "@/components/AuditResultCard";
 
 export default function HomePage() {
+  const [ruleSourceTab, setRuleSourceTab] = useState<"preset" | "template">("preset");
   const [rule, setRule] = useState<FormatRule>(FORMAT_PRESETS[0]);
   const [templateFile, setTemplateFile] = useState<File | null>(null);
   const [templateAnalysis, setTemplateAnalysis] = useState<TemplateAnalysisResult | null>(null);
@@ -50,7 +51,7 @@ export default function HomePage() {
   const handleTemplateUpload = async (picked: File | undefined) => {
     if (!picked) return;
     if (!picked.name.toLowerCase().endsWith(".docx")) {
-      setTemplateError("File templat contoh harus berformat .docx (Microsoft Word).");
+      setTemplateError("File template contoh harus berformat .docx (Microsoft Word).");
       return;
     }
     setTemplateLoading(true);
@@ -65,7 +66,7 @@ export default function HomePage() {
       }
     } catch (err) {
       setTemplateError(
-        err instanceof Error ? err.message : "Gagal membaca struktur templat .docx."
+        err instanceof Error ? err.message : "Gagal membaca struktur template .docx."
       );
     } finally {
       setTemplateLoading(false);
@@ -106,7 +107,7 @@ export default function HomePage() {
       );
     } catch (err) {
       setTemplateError(
-        err instanceof Error ? err.message : "Gagal membersihkan file templat."
+        err instanceof Error ? err.message : "Gagal membersihkan file template."
       );
     } finally {
       setFixingTemplate(false);
@@ -149,12 +150,14 @@ export default function HomePage() {
     if (inputRef.current) inputRef.current.value = "";
   };
 
+  const isAwaitingTemplate = ruleSourceTab === "template" && !templateAnalysis;
+
   return (
     <main className="min-h-screen px-4 py-8 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-5xl">
         {/* Header */}
-        <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-          <div>
+        <header className="mb-8 flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          <div className="min-w-0 flex-1">
             <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
               <FileCheck2 className="h-3.5 w-3.5" />
               RapiLaporan
@@ -166,9 +169,9 @@ export default function HomePage() {
               Deteksi otomatis margin, kertas A4, font, dan spasi laporan atau skripsi .docx kamu.
             </p>
           </div>
-          <div className="inline-flex items-center gap-1.5 self-start rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 sm:self-auto">
+          <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 self-start rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:self-auto md:whitespace-nowrap">
             <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-            100% diproses di browser · Privasi aman
+            <span>100% diproses di browser · Privasi aman</span>
           </div>
         </header>
 
@@ -179,6 +182,8 @@ export default function HomePage() {
             <RuleSelector
               rule={rule}
               onChange={handleRuleChange}
+              sourceTab={ruleSourceTab}
+              onSourceTabChange={setRuleSourceTab}
               templateAnalysis={templateAnalysis}
               templateLoading={templateLoading}
               templateError={templateError}
@@ -188,14 +193,20 @@ export default function HomePage() {
               onFixTemplate={handleFixTemplate}
             />
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="mb-3 flex items-center justify-between">
+            <div
+              className={`rounded-2xl border p-5 shadow-sm transition ${
+                isAwaitingTemplate
+                  ? "border-slate-200/80 bg-white/75 opacity-70"
+                  : "border-slate-200 bg-white"
+              }`}
+            >
+              <div className="mb-3 flex items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-slate-900">2. Upload Laporan Target (.docx)</h2>
-                {file && (
+                {file && !isAwaitingTemplate && (
                   <button
                     type="button"
                     onClick={handleReset}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600"
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Ganti File
@@ -203,8 +214,16 @@ export default function HomePage() {
                 )}
               </div>
 
+              {isAwaitingTemplate && (
+                <div className="mb-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span>Unggah contoh template dulu di langkah 1.</span>
+                </div>
+              )}
+
               <div
                 onDragOver={(e) => {
+                  if (isAwaitingTemplate) return;
                   e.preventDefault();
                   setDragActive(true);
                 }}
@@ -212,26 +231,48 @@ export default function HomePage() {
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragActive(false);
+                  if (isAwaitingTemplate) return;
                   handleFilePick(e.dataTransfer.files[0]);
                 }}
-                onClick={() => inputRef.current?.click()}
-                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition ${
-                  dragActive
-                    ? "border-indigo-500 bg-indigo-50/70"
-                    : "border-slate-300 bg-slate-50/60 hover:border-indigo-400 hover:bg-slate-50"
+                onClick={() => {
+                  if (isAwaitingTemplate) return;
+                  inputRef.current?.click();
+                }}
+                aria-disabled={isAwaitingTemplate}
+                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition ${
+                  isAwaitingTemplate
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100/80 text-slate-400"
+                    : dragActive
+                      ? "cursor-pointer border-indigo-500 bg-indigo-50/70"
+                      : "cursor-pointer border-slate-300 bg-slate-50/60 hover:border-indigo-400 hover:bg-slate-50"
                 }`}
               >
-                <Upload className="h-8 w-8 text-indigo-600" />
-                <p className="mt-3 text-sm font-semibold text-slate-800">
-                  {file ? file.name : "Tarik file .docx ke sini atau klik untuk memilih"}
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Hanya mendukung Microsoft Word (.docx)
-                </p>
+                {isAwaitingTemplate ? (
+                  <>
+                    <Lock className="h-8 w-8 text-slate-400" />
+                    <p className="mt-3 text-sm font-semibold text-slate-600">
+                      Menunggu contoh template (.docx)
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Unggah contoh template dulu di langkah 1 untuk mengaktifkan upload laporan.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-8 w-8 text-indigo-600" />
+                    <p className="mt-3 text-sm font-semibold text-slate-800">
+                      {file ? file.name : "Tarik file .docx ke sini atau klik untuk memilih"}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Hanya mendukung Microsoft Word (.docx)
+                    </p>
+                  </>
+                )}
                 <input
                   ref={inputRef}
                   type="file"
                   accept=".docx"
+                  disabled={isAwaitingTemplate}
                   className="hidden"
                   onChange={(e) => handleFilePick(e.target.files?.[0])}
                 />
@@ -266,7 +307,7 @@ export default function HomePage() {
                   Belum ada dokumen yang diperiksa
                 </p>
                 <p className="mt-1 max-w-sm text-xs text-slate-500">
-                  Pilih preset aturan atau unggah contoh templat di sebelah kiri, lalu upload file{" "}
+                  Pilih preset aturan atau unggah contoh template di sebelah kiri, lalu upload file{" "}
                   <code>.docx</code> laporan yang ingin dirapikan agar formatnya mengikuti aturan tersebut.
                 </p>
               </div>

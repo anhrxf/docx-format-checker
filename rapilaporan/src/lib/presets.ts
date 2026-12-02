@@ -36,6 +36,13 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 11 },
+    pageNumbering: {
+      mode: "kampus",
+      position: "bottom-center",
+      suppressCover: true,
+      frontMatterRoman: true,
+      restartBodyAtOne: true,
+    },
     toleranceCm: 0.15,
   },
   {
@@ -65,13 +72,20 @@ export const FORMAT_PRESETS: FormatRule[] = [
       indentBodyUnderSubheadings: true,
     },
     bibliography: {
-      lineSpacing: 2.0,
+      lineSpacing: 1.15,
       spaceAfterPt: 6,
       fontSizePt: 12,
       pageBreakBefore: true,
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 11 },
+    pageNumbering: {
+      mode: "kampus",
+      position: "bottom-center",
+      suppressCover: true,
+      frontMatterRoman: true,
+      restartBodyAtOne: true,
+    },
     toleranceCm: 0.15,
   },
   {
@@ -108,6 +122,13 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 11 },
+    pageNumbering: {
+      mode: "kampus",
+      position: "bottom-center",
+      suppressCover: true,
+      frontMatterRoman: true,
+      restartBodyAtOne: true,
+    },
     toleranceCm: 0.15,
   },
   {
@@ -144,12 +165,19 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 11 },
+    pageNumbering: {
+      mode: "kampus",
+      position: "bottom-center",
+      suppressCover: true,
+      frontMatterRoman: true,
+      restartBodyAtOne: true,
+    },
     toleranceCm: 0.15,
   },
   {
     id: "laporan-teknis-arial",
     name: "Laporan Teknis / Perusahaan (Calibri 11pt)",
-    badge: "Kampus",
+    badge: "Umum",
     description: "A4 · 1 Kolom · 2.54 cm semua sisi · Calibri 11pt · Spasi 1.15",
     paper: "A4",
     columns: 1,
@@ -181,6 +209,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "DCE6F1" },
     caption: { fontSizePt: 10 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
 
@@ -220,6 +252,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 9, headerFill: "EAEAEA" },
     caption: { fontSizePt: 9 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
   {
@@ -257,6 +293,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 8, headerFill: "EAEAEA" },
     caption: { fontSizePt: 8 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
   {
@@ -294,6 +334,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 9, headerFill: "EAEAEA" },
     caption: { fontSizePt: 9 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
   {
@@ -331,6 +375,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 10 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
   {
@@ -361,12 +409,16 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     bibliography: {
       lineSpacing: 2.0,
-      spaceAfterPt: 3,
+      spaceAfterPt: 0,
       fontSizePt: 11,
       pageBreakBefore: false,
     },
     table: { fontSizePt: 11, headerFill: "EAEAEA" },
     caption: { fontSizePt: 11 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
   {
@@ -404,6 +456,10 @@ export const FORMAT_PRESETS: FormatRule[] = [
     },
     table: { fontSizePt: 10, headerFill: "EAEAEA" },
     caption: { fontSizePt: 10 },
+    pageNumbering: {
+      mode: "standard",
+      position: "bottom-center",
+    },
     toleranceCm: 0.15,
   },
 
@@ -423,6 +479,8 @@ export const FORMAT_PRESETS: FormatRule[] = [
     justifyBody: false,
     firstLineIndentCm: 1.27,
     hasCoverPage: true,
+    abstractNoIndent: true,
+    captionStyle: "apa",
     headings: {
       h1Pt: 12,
       h2Pt: 12,
@@ -430,6 +488,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       h1Center: true,
       h1Uppercase: false,
       h1Bold: true,
+      h3Italic: true,
       h1PageBreak: false,
       indentSubheadings: false,
       indentBodyUnderSubheadings: false,
@@ -440,8 +499,13 @@ export const FORMAT_PRESETS: FormatRule[] = [
       fontSizePt: 12,
       pageBreakBefore: true,
     },
-    table: { fontSizePt: 11, headerFill: "EAEAEA" },
+    table: { fontSizePt: 12, headerFill: "none", borderStyle: "apa-horizontal" },
     caption: { fontSizePt: 12 },
+    pageNumbering: {
+      mode: "international",
+      position: "top-right",
+      suppressCover: false,
+    },
     toleranceCm: 0.15,
   },
   {
@@ -476,8 +540,13 @@ export const FORMAT_PRESETS: FormatRule[] = [
       fontSizePt: 12,
       pageBreakBefore: true,
     },
-    table: { fontSizePt: 11, headerFill: "EAEAEA" },
+    table: { fontSizePt: 12, headerFill: "none", borderStyle: "horizontal-only" },
     caption: { fontSizePt: 12 },
+    pageNumbering: {
+      mode: "international",
+      position: "top-right",
+      suppressCover: false,
+    },
     toleranceCm: 0.15,
   },
   {
@@ -512,8 +581,13 @@ export const FORMAT_PRESETS: FormatRule[] = [
       fontSizePt: 12,
       pageBreakBefore: true,
     },
-    table: { fontSizePt: 11, headerFill: "EAEAEA" },
+    table: { fontSizePt: 12, headerFill: "none", borderStyle: "horizontal-only" },
     caption: { fontSizePt: 12 },
+    pageNumbering: {
+      mode: "international",
+      position: "top-right",
+      suppressCover: true,
+    },
     toleranceCm: 0.15,
   },
 ];

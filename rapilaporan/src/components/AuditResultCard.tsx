@@ -57,30 +57,55 @@ export function AuditResultCard({
         </div>
 
         {/* Ringkasan Deteksi */}
-        <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-4">
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5 text-xs sm:grid-cols-2 lg:grid-cols-3">
           <div>
-            <span className="text-slate-500">Kertas</span>
-            <p className="font-semibold text-slate-900">{report.stats.detectedPaper}</p>
+            <span className="text-slate-500">Kertas &amp; Kolom</span>
+            <p className="mt-0.5 font-semibold text-slate-900">
+              {report.stats.detectedPaper} · {report.stats.detectedColumns} Kolom
+              {report.stats.sectionCount > 1 ? ` (${report.stats.sectionCount} section)` : ""}
+            </p>
           </div>
           <div>
             <span className="text-slate-500">Margin (A-Ki-Ka-B)</span>
-            <p className="font-semibold text-slate-900">
+            <p className="mt-0.5 font-semibold text-slate-900">
               {report.stats.detectedMarginsCm
                 ? `${report.stats.detectedMarginsCm.top}-${report.stats.detectedMarginsCm.left}-${report.stats.detectedMarginsCm.right}-${report.stats.detectedMarginsCm.bottom} cm`
                 : "Tidak terdeteksi"}
             </p>
           </div>
           <div>
-            <span className="text-slate-500">Heading</span>
-            <p className="font-semibold text-slate-900">
-              H1:{report.stats.headingCounts.h1} · H2:{report.stats.headingCounts.h2} · H3:{report.stats.headingCounts.h3}
-              {report.stats.headingCounts.h4 > 0 ? ` · H4:${report.stats.headingCounts.h4}` : ""}
+            <span className="text-slate-500">Font Terdeteksi</span>
+            <p className="mt-0.5 truncate font-semibold text-slate-900">
+              {report.stats.detectedFonts.join(", ") || "-"}
             </p>
           </div>
           <div>
-            <span className="text-slate-500">Font Terdeteksi</span>
-            <p className="truncate font-semibold text-slate-900">
-              {report.stats.detectedFonts.join(", ") || "-"}
+            <span className="text-slate-500">Heading (H1–H4)</span>
+            <p className="mt-0.5 font-semibold text-slate-900">
+              H1: {report.stats.headingCounts.h1} · H2: {report.stats.headingCounts.h2} · H3:{" "}
+              {report.stats.headingCounts.h3} · H4: {report.stats.headingCounts.h4}
+            </p>
+          </div>
+          <div>
+            <span className="text-slate-500">Proteksi Cover &amp; Daftar Isi</span>
+            <p className="mt-0.5 font-semibold text-slate-900">
+              {report.stats.hasCoverPage ? "Cover Terlindungi" : "Tanpa Cover"} ·{" "}
+              {report.stats.hasTableOfContents
+                ? `Daftar Isi (${report.stats.tocCount ?? 0} entri)`
+                : "Tanpa Daftar Isi"}
+            </p>
+          </div>
+          <div>
+            <span className="text-slate-500">Penomoran Halaman</span>
+            <p
+              className={`mt-0.5 font-semibold ${
+                report.stats.hasPageNumbers ? "text-emerald-700" : "text-slate-700"
+              }`}
+            >
+              {report.stats.pageNumberSummary ??
+                (report.stats.hasPageNumbers
+                  ? "Nomor halaman otomatis aktif"
+                  : "Belum ada nomor halaman otomatis")}
             </p>
           </div>
         </div>
@@ -91,14 +116,14 @@ export function AuditResultCard({
             <div className="text-xs text-indigo-950">
               <p className="font-semibold">Perbaiki otomatis dalam 1 klik</p>
               <p className="text-indigo-700">
-                File asli aman—hasil perbaikan diunduh sebagai file `.docx` baru.
+                File asli aman—hasil perbaikan diunduh sebagai file .docx baru.
               </p>
             </div>
             <button
               type="button"
               disabled={fixing}
               onClick={onAutoFix}
-              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {fixing ? (
                 <>

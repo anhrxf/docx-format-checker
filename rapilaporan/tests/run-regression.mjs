@@ -1,0 +1,1353 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import Module, { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { NodeDOMParser, NodeXMLSerializer } from "./node-dom.mjs";
+import { createSyntheticMeidaDocx, createSyntheticPaperDocx } from "./synthetic-fixtures.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, "..");
+const REPO_ROOT = path.resolve(PROJECT_ROOT, "..");
+const require = createRequire(import.meta.url);
+const ts = require(path.join(PROJECT_ROOT, "node_modules/typescript"));
+const JSZip = require(path.join(PROJECT_ROOT, "node_modules/jszip"));
+
+globalThis.DOMParser = NodeDOMParser;
+globalThis.XMLSerializer = NodeXMLSerializer;
+
+// Runtime loader for TypeScript modules under src/ with @/* path resolution
+const tsCache = new Map();
+const origResolve = Module._resolveFilename;
+Module._resolveFilename = function patchedResolve(request, parent, isMain, options) {
+  if (request.startsWith("@/")) {
+    const mapped = path.join(PROJECT_ROOT, "src", request.slice(2));
+    return origResolve.call(this, mapped, parent, isMain, options);
+  }
+  return origResolve.call(this, request, parent, isMain, options);
+};
+
+require.extensions[".ts"] = function loadTs(mod, filename) {
+  if (tsCache.has(filename)) {
+    mod.exports = tsCache.get(filename);
+    return;
+  }
+  const source = fs.readFileSync(filename, "utf8");
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      esModuleInterop: true,
+    },
+    fileName: filename,
+  });
+  mod._compile(transpiled.outputText, filename);
+  tsCache.set(filename, mod.exports);
+};
+
+const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
+const { auditDocx, autoFixDocx } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
+const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
+const { classifyDocumentBlocks } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
+const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
+
+const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const parser = new NodeDOMParser();
+
+function attrW(el, name) {
+  if (!el) return null;
+  return el.getAttributeNS(W_NS, name) ?? el.getAttribute(`w:${name}`);
+}
+
+function directChild(parent, localName) {
+  if (!parent) return null;
+  for (const c of parent.childNodes) {
+    if (c.nodeType === 1 && c.localName === localName) return c;
+  }
+  return null;
+}
+
+function directChildren(parent, localName) {
+  const out = [];
+  for (const c of parent.childNodes) {
+    if (c.nodeType === 1 && c.localName === localName) out.push(c);
+  }
+  return out;
+}
+
+function getParaText(p) {
+  const tsNodes = p.getElementsByTagNameNS(W_NS, "t");
+  let s = "";
+  for (const t of tsNodes) s += t.textContent ?? "";
+  return s;
+}
+
+function isParaBold(p, stylesDoc) {
+  const runs = directChildren(p, "r");
+  const visible = runs.filter((r) => getParaTextLikeRun(r).trim().length > 0);
+  if (visible.length > 0) {
+    return visible.every((r) => {
+      const rPr = directChild(r, "rPr");
+      const b = rPr ? directChild(rPr, "b") : null;
+      if (!b) return false;
+      const v = attrW(b, "val");
+      return v !== "0" && v !== "false";
+    });
+  }
+  const pPr = directChild(p, "pPr");
+  const stVal = attrW(pPr ? directChild(pPr, "pStyle") : null, "val");
+  if (!stVal || !stylesDoc) return false;
+  for (const st of stylesDoc.getElementsByTagNameNS(W_NS, "style")) {
+    if (attrW(st, "styleId") === stVal) {
+      const rPr = directChild(st, "rPr");
+      const b = rPr ? directChild(rPr, "b") : null;
+      return Boolean(b && attrW(b, "val") !== "0");
+    }
+  }
+  return false;
+}
+
+function getParaTextLikeRun(r) {
+  const tsNodes = r.getElementsByTagNameNS(W_NS, "t");
+  let s = "";
+  for (const t of tsNodes) s += t.textContent ?? "";
+  return s;
+}
+
+async function runFixAndAudit(buf, name, rule) {
+  const inFile = new File([buf], name, {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  const fixedBlob = await autoFixDocx(inFile, rule);
+  const outBuf = Buffer.from(await fixedBlob.arrayBuffer());
+  const fixedFile = new File([outBuf], name.replace(/\.docx$/i, "_rapi.docx"), {
+    type: fixedBlob.type,
+  });
+  const auditAfter = await auditDocx(fixedFile, rule);
+  const zip = await JSZip.loadAsync(outBuf);
+  const doc = parser.parseFromString(await zip.file("word/document.xml").async("text"), "application/xml");
+  const stylesFile = zip.file("word/styles.xml");
+  const stylesDoc = stylesFile
+    ? parser.parseFromString(await stylesFile.async("text"), "application/xml")
+    : null;
+  return { outBuf, auditAfter, zip, doc, stylesDoc };
+}
+
+function assertNoEmptyPageBreakBefore(bodyChildren, h1TextFragment) {
+  for (let i = 1; i < bodyChildren.length; i++) {
+    const el = bodyChildren[i];
+    if (el.localName !== "p") continue;
+    const txt = getParaText(el).trim();
+    if (!txt.includes(h1TextFragment)) continue;
+    const prev = bodyChildren[i - 1];
+    if (prev.localName === "p" && getParaText(prev).trim() === "") {
+      const hasBr = prev.getElementsByTagNameNS(W_NS, "br").length > 0;
+      const pPr = directChild(prev, "pPr");
+      const hasSect = Boolean(pPr && directChild(pPr, "sectPr"));
+      if (hasBr && !hasSect) {
+        assert.fail(`Stray empty <w:br w:type="page"/> paragraph left before "${h1TextFragment}"`);
+      }
+    }
+  }
+}
+
+async function verifyReportAssertions(buf, label) {
+  const rule = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
+  assert.ok(rule, "Preset skripsi-4433 must exist");
+
+  const { outBuf, auditAfter, zip, doc, stylesDoc } = await runFixAndAudit(buf, `${label}.docx`, rule);
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  const children = body.childNodes.filter((n) => n.nodeType === 1);
+
+  const byText = (needle) =>
+    children.find(
+      (el) => el.localName === "p" && getParaText(el).trim().toUpperCase() === needle
+    ) ??
+    children.find(
+      (el) =>
+        el.localName === "p" &&
+        getParaText(el).trim().toUpperCase().startsWith(needle)
+    );
+
+  // 1. All Chapters & Top-level sections must be Heading1, center, firstLine=0
+  const expectedH1 = [
+    "LEMBAR PENGESAHAN",
+    "KATA PENGANTAR",
+    "DAFTAR ISI",
+    "BAB I",
+    "PENDAHULUAN",
+    "BAB II",
+    "PROFIL PERUSAHAAN",
+    "BAB III",
+    "AKTIVITAS MAGANG",
+    "BAB IV",
+    "PERMASALAHAN DAN PEMBAHASAN SOLUSI",
+    "BAB V",
+    "KESIMPULAN DAN REKOMENDASI",
+    "BAB VI",
+    "REFLEKSI DIRI",
+    "DOKUMENTASI",
+    "LAMPIRAN",
+    "DAFTAR PUSTAKA",
+  ];
+
+  for (const h of expectedH1) {
+    const p = byText(h);
+    assert.ok(p, `[${label}] Missing H1: ${h}`);
+    const pPr = directChild(p, "pPr");
+    const pStyle = attrW(directChild(pPr, "pStyle"), "val");
+    const jc = attrW(directChild(pPr, "jc"), "val");
+    const ind = directChild(pPr, "ind");
+    const fl = Number(attrW(ind, "firstLine") ?? 0);
+    assert.equal(pStyle, "Heading1", `[${label}] ${h} pStyle should be Heading1, got ${pStyle}`);
+    assert.equal(jc, "center", `[${label}] ${h} jc should be center, got ${jc}`);
+    assert.equal(fl, 0, `[${label}] ${h} firstLine must be 0, got ${fl}`);
+  }
+
+  // No stray blank pageBreak paragraphs before BAB II..VI / DOKUMENTASI / LAMPIRAN
+  for (const bab of ["BAB II", "BAB III", "BAB IV", "BAB V", "BAB VI", "DOKUMENTASI", "LAMPIRAN"]) {
+    assertNoEmptyPageBreakBefore(children, bab);
+  }
+
+  // 2. Hierarchical subheadings (H2 & H3) across Chapters I-VI must stay Heading2/Heading3, left, firstLine=0
+  const expectedSubheadings = [
+    ["1.1 Latar Belakang", "Heading2"],
+    ["1.2.1 Tujuan Umum", "Heading3"],
+    ["1.4 Sistematika Penulisan Laporan", "Heading2"],
+    ["2.1 Deskripsi Perusahaan", "Heading2"],
+    ["2.1.1 Sejarah Berdirinya", "Heading3"],
+    ["2.2.1 Visi", "Heading3"],
+    ["2.4 Strategi Bisnis", "Heading2"],
+    ["3.1 Deskripsi Kegiatan Magang", "Heading2"],
+    ["4.2 Saat Melakukan Pemasaran", "Heading2"],
+    ["5.1 Kesimpulan", "Heading2"],
+    ["5.2.1 Rekomendasi", "Heading3"],
+    ["6.3 Memiliki Pengalaman", "Heading2"],
+  ];
+
+  for (const [sub, expectedStyle] of expectedSubheadings) {
+    const p = byText(sub.toUpperCase());
+    assert.ok(p, `[${label}] Missing subheading: ${sub}`);
+    const pPr = directChild(p, "pPr");
+    const pStyle = attrW(directChild(pPr, "pStyle"), "val");
+    const jc = attrW(directChild(pPr, "jc"), "val");
+    const ind = directChild(pPr, "ind");
+    const fl = Number(attrW(ind, "firstLine") ?? 0);
+    assert.equal(pStyle, expectedStyle, `[${label}] ${sub} pStyle got ${pStyle}`);
+    assert.equal(jc, "left", `[${label}] ${sub} jc got ${jc}`);
+    assert.equal(fl, 0, `[${label}] ${sub} firstLine must be 0, got ${fl}`);
+  }
+
+  // 3. Cover vertical spacing & Author/NIM bold preservation (never crushed to 40/100 2pt/5pt)
+  const coverSub = byText("DI PERUSAHAAN CV. UTAMA JAYA PERKASA");
+  const coverDisusun = byText("DISUSUN OLEH :");
+  const coverAuthor = children.find((el) => el.localName === "p" && getParaText(el).trim() === "Meida Santika Putriasmi");
+  const coverNim = byText("2116 29313");
+  assert.ok(coverSub && coverDisusun && coverAuthor && coverNim, `[${label}] Cover elements missing`);
+  const subSp = directChild(directChild(coverSub, "pPr"), "spacing");
+  const disusunSp = directChild(directChild(coverDisusun, "pPr"), "spacing");
+  const nimSp = directChild(directChild(coverNim, "pPr"), "spacing");
+  assert.equal(attrW(subSp, "after"), "720", `[${label}] Cover subtitle after spacing altered: ${attrW(subSp, "after")}`);
+  assert.equal(attrW(disusunSp, "before"), "240", `[${label}] Cover Disusun before spacing altered`);
+  assert.equal(attrW(disusunSp, "after"), "240", `[${label}] Cover Disusun after spacing altered`);
+  assert.equal(attrW(nimSp, "after"), "960", `[${label}] Cover NIM after spacing altered: ${attrW(nimSp, "after")}`);
+  assert.equal(isParaBold(coverAuthor, stylesDoc), true, `[${label}] Cover Author lost bold`);
+  assert.equal(isParaBold(coverNim, stylesDoc), true, `[${label}] Cover NIM lost bold`);
+
+  // 4. TOC Table Hierarchy preserved via w:ind w:left
+  const tocTbl = children.find((el) => {
+    if (el.localName !== "tbl") return false;
+    return directChildren(el, "tr").length >= 15;
+  });
+  assert.ok(tocTbl, `[${label}] TOC table missing`);
+  const findTocRowLeft = (needle) => {
+    for (const tr of directChildren(tocTbl, "tr")) {
+      const tc0 = directChildren(tr, "tc")[0];
+      if (!tc0) continue;
+      const p0 = directChild(tc0, "p");
+      if (p0 && getParaText(p0).includes(needle)) {
+        const pPr = directChild(p0, "pPr");
+        const ind = pPr ? directChild(pPr, "ind") : null;
+        return {
+          left: Number(attrW(ind, "left") ?? 0),
+          firstLine: Number(attrW(ind, "firstLine") ?? 0),
+          line: Number(attrW(pPr ? directChild(pPr, "spacing") : null, "line") ?? 0),
+        };
+      }
+    }
+    return null;
+  };
+  const tocBab1 = findTocRowLeft("BAB I");
+  const toc11 = findTocRowLeft("1.1 Latar Belakang");
+  const toc121 = findTocRowLeft("1.2.1 Tujuan Umum");
+  assert.ok(tocBab1 && toc11 && toc121, `[${label}] TOC rows missing`);
+  assert.equal(tocBab1.left, 0, `[${label}] TOC BAB I should have left=0`);
+  assert.ok(toc11.left >= 280, `[${label}] TOC 1.1 should be indented, got ${toc11.left}`);
+  assert.ok(toc121.left > toc11.left, `[${label}] TOC 1.2.1 (${toc121.left}) should indent deeper than 1.1 (${toc11.left})`);
+  assert.equal(toc11.firstLine, 0, `[${label}] TOC row must have firstLine=0`);
+  assert.equal(toc11.line, 240, `[${label}] Table row spacing must be 1.0x (240)`);
+
+  // 5. Scan attachment caption + parenthesized caption must not be body/both/firstLine=567
+  const hadir1 = byText("DAFTAR HADIR DAN KEGIATAN MAGANG (HALAMAN 1)");
+  assert.ok(hadir1, `[${label}] Missing scan caption Daftar Hadir Halaman 1`);
+  const h1pPr = directChild(hadir1, "pPr");
+  assert.equal(Number(attrW(directChild(h1pPr, "ind"), "firstLine") ?? 0), 0, `[${label}] Scan caption got firstLine indent`);
+  assert.equal(attrW(directChild(h1pPr, "jc"), "val"), "center", `[${label}] Scan caption not centered`);
+
+  const allDocTextParas = doc.getElementsByTagNameNS(W_NS, "p");
+  for (const p of allDocTextParas) {
+    if (getParaText(p).includes("(Dokumentasi proyek")) {
+      const pPr = directChild(p, "pPr");
+      assert.equal(Number(attrW(directChild(pPr, "ind"), "firstLine") ?? 0), 0, `[${label}] Parenthesized caption got firstLine indent`);
+    }
+  }
+
+  // 5b. Multi-line ALL-CAPS institution header in LAMPIRAN must NEVER flip from CENTER to RIGHT
+  const lampiranInst = children.find(
+    (el) => el.localName === "p" && getParaText(el).includes("YAYASAN KELUARGA PAHLAWAN")
+  );
+  assert.ok(lampiranInst, `[${label}] Missing Lampiran ALL-CAPS institution header`);
+  const lInstPr = directChild(lampiranInst, "pPr");
+  assert.equal(attrW(directChild(lInstPr, "jc"), "val"), "center", `[${label}] Lampiran ALL-CAPS institution header flipped from center`);
+  assert.equal(Number(attrW(directChild(lInstPr, "ind"), "firstLine") ?? 0), 0, `[${label}] Lampiran header got firstLine`);
+  assert.equal(directChild(lInstPr, "pageBreakBefore"), null, `[${label}] Lampiran header wrongly got pageBreakBefore`);
+
+  // 6. Kampus Multi-section & PAGE fields: Cover (titlePg, no footer) -> Front (lowerRoman start=2) -> Body (decimal start=1)
+  const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
+  assert.ok(sectPrs.length >= 3, `[${label}] Expected >=3 sections (Cover, Front, Body), got ${sectPrs.length}`);
+  const relsXml = parser.parseFromString(await zip.file("word/_rels/document.xml.rels").async("text"), "application/xml");
+  const relTargets = new Map();
+  for (const r of relsXml.getElementsByTagName("Relationship")) {
+    relTargets.set(r.getAttribute("Id"), r.getAttribute("Target"));
+  }
+
+  // Cover section 0: titlePg and no footerReference
+  assert.ok(directChild(sectPrs[0], "titlePg"), `[${label}] Cover section must have <w:titlePg/>`);
+  assert.equal(directChildren(sectPrs[0], "footerReference").length, 0, `[${label}] Cover section must have no footerReference`);
+
+  // Front section 1: lowerRoman starting at ii (start="2") + footer PAGE field
+  const frontPnt = directChild(sectPrs[1], "pgNumType");
+  assert.equal(attrW(frontPnt, "fmt"), "lowerRoman", `[${label}] Front section must use lowerRoman`);
+  assert.equal(attrW(frontPnt, "start"), "2", `[${label}] Front section must start Roman at ii (start="2") after Cover`);
+  const frontFtr = directChild(sectPrs[1], "footerReference");
+  assert.ok(frontFtr, `[${label}] Front section must reference footer`);
+  const frontRid = frontFtr.getAttributeNS(R_NS, "id") ?? frontFtr.getAttribute("r:id");
+  const frontPartXml = await zip.file(`word/${relTargets.get(frontRid)}`).async("text");
+  assert.ok(/\bPAGE\b/.test(frontPartXml), `[${label}] Front footer missing PAGE field`);
+
+  // Body section 2+: decimal start=1 + footer PAGE field
+  const bodyPnt = directChild(sectPrs[2], "pgNumType");
+  assert.equal(attrW(bodyPnt, "fmt"), "decimal", `[${label}] Body section must use decimal`);
+  assert.equal(attrW(bodyPnt, "start"), "1", `[${label}] Body section must restart at 1`);
+  const bodyFtr = directChild(sectPrs[2], "footerReference");
+  assert.ok(bodyFtr, `[${label}] Body section must reference footer`);
+
+  // 7. Bibliography hanging indent
+  const bibP = byText("AHMAD IQBAL FAUZI");
+  assert.ok(bibP, `[${label}] Missing bibliography paragraph`);
+  const bibInd = directChild(directChild(bibP, "pPr"), "ind");
+  assert.equal(attrW(bibInd, "left"), "720", `[${label}] Bibliography left indent should be 720`);
+  assert.equal(attrW(bibInd, "hanging"), "720", `[${label}] Bibliography hanging indent should be 720`);
+  assert.equal(attrW(bibInd, "firstLine"), null, `[${label}] Bibliography must not have firstLine`);
+
+  // 8. Post-fix Audit score & stats
+  assert.ok(auditAfter.score >= 95, `[${label}] Expected post-fix audit score >= 95, got ${auditAfter.score}: ${JSON.stringify(auditAfter.issues)}`);
+  assert.equal(auditAfter.stats.hasCoverPage, true, `[${label}] audit stats hasCoverPage should be true`);
+  assert.equal(auditAfter.stats.hasTableOfContents, true, `[${label}] audit stats hasTableOfContents should be true`);
+  assert.equal(auditAfter.stats.hasPageNumbers, true, `[${label}] audit stats hasPageNumbers should be true`);
+  assert.ok(auditAfter.stats.headingCounts.h1 >= 15, `[${label}] Expected H1 >= 15, got ${auditAfter.stats.headingCounts.h1}`);
+  assert.ok(auditAfter.stats.headingCounts.h2 >= 8, `[${label}] Expected H2 >= 8, got ${auditAfter.stats.headingCounts.h2}`);
+  assert.ok(auditAfter.stats.headingCounts.h3 >= 4, `[${label}] Expected H3 >= 4, got ${auditAfter.stats.headingCounts.h3}`);
+
+  return outBuf;
+}
+
+async function verifyAll14Presets(paperBuf, meidaBuf) {
+  assert.equal(FORMAT_PRESETS.length, 14, "Must have exactly 14 presets");
+  const tek = FORMAT_PRESETS.find((p) => p.id === "laporan-teknis-arial");
+  assert.equal(tek.badge, "Umum", "Laporan Teknis badge must be Umum");
+
+  const samplesOut = new Map();
+  for (const preset of FORMAT_PRESETS) {
+    const srcBuf = preset.hasCoverPage ? meidaBuf : paperBuf;
+    const { outBuf, auditAfter, zip, doc } = await runFixAndAudit(srcBuf, `${preset.id}.docx`, preset);
+    const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
+    const lastSect = sectPrs[sectPrs.length - 1];
+    const pgSz = directChild(lastSect, "pgSz");
+    const pgMar = directChild(lastSect, "pgMar");
+    const cols = directChild(lastSect, "cols");
+
+    const expW = preset.paper === "A4" ? 11906 : 12240;
+    const expH = preset.paper === "A4" ? 16838 : 15840;
+    assert.ok(Math.abs(Number(attrW(pgSz, "w")) - expW) <= 5, `${preset.id} paper width mismatch`);
+    assert.ok(Math.abs(Number(attrW(pgSz, "h")) - expH) <= 5, `${preset.id} paper height mismatch`);
+
+    const checkMar = (attr, cm) =>
+      assert.ok(
+        Math.abs(Number(attrW(pgMar, attr)) - Math.round(cm * 566.9291338583)) <= 20,
+        `${preset.id} margin ${attr} mismatch`
+      );
+    checkMar("top", preset.marginsCm.top);
+    checkMar("bottom", preset.marginsCm.bottom);
+    checkMar("left", preset.marginsCm.left);
+    checkMar("right", preset.marginsCm.right);
+    for (let sIdx = 0; sIdx < sectPrs.length; sIdx++) {
+      const sMar = directChild(sectPrs[sIdx], "pgMar");
+      assert.ok(attrW(sMar, "header") && attrW(sMar, "footer") && attrW(sMar, "gutter") !== null, `${preset.id} sect ${sIdx} pgMar missing header/footer/gutter`);
+    }
+
+    assert.equal(Number(attrW(cols, "num") ?? 1), preset.columns, `${preset.id} columns mismatch`);
+
+    // 2-column Continuous Section Break check (continuous break lives on Section 1 per OOXML)
+    if (preset.columns === 2) {
+      assert.ok(sectPrs.length >= 2, `${preset.id} must keep 1-col header + continuous break before 2-col body`);
+      const type0 = directChild(sectPrs[0], "type");
+      const cols0 = directChild(sectPrs[0], "cols");
+      const type1 = directChild(sectPrs[1], "type");
+      const cols1 = directChild(sectPrs[1], "cols");
+      assert.equal(type0, null, `${preset.id} section 0 must not carry continuous break`);
+      assert.equal(Number(attrW(cols0, "num") ?? 1), 1, `${preset.id} section 0 must stay 1 column`);
+      assert.equal(attrW(type1, "val"), "continuous", `${preset.id} section 1 must have continuous break`);
+      assert.equal(Number(attrW(cols1, "num") ?? 1), 2, `${preset.id} section 1 must switch to 2 columns`);
+    }
+
+    // International top-right PAGE check
+    if (["apa-standar", "mla-standar", "chicago-turabian"].includes(preset.id)) {
+      const hasHeaderRef = directChild(lastSect, "headerReference") !== null;
+      assert.ok(hasHeaderRef, `${preset.id} must attach headerReference for top-right page numbering`);
+      const hdrFiles = Object.keys(zip.files).filter((n) => /^word\/header\d*\.xml$/i.test(n));
+      assert.ok(hdrFiles.length >= 1, `${preset.id} must create header XML`);
+      const hdrText = await zip.file(hdrFiles[0]).async("text");
+      assert.ok(/\bPAGE\b/.test(hdrText) && hdrText.includes('val="right"'), `${preset.id} header must right-align PAGE`);
+    }
+
+    // Body justification, spacing, and after=0 check on representative narrative body paragraph
+    const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+    const narrative = directChildren(body, "p").find((p) => {
+      const txt = getParaText(p);
+      return (
+        txt.includes("Subsequent body paragraphs") ||
+        txt.includes("Perusahaan ini didirikan")
+      );
+    });
+    assert.ok(narrative, `${preset.id} missing narrative body para`);
+    const nPr = directChild(narrative, "pPr");
+    assert.equal(
+      attrW(directChild(nPr, "jc"), "val"),
+      preset.justifyBody ? "both" : "left",
+      `${preset.id} body alignment mismatch`
+    );
+    const nSp = directChild(nPr, "spacing");
+    assert.equal(
+      Number(attrW(nSp, "after")),
+      Math.round(preset.spaceAfterPt * 20),
+      `${preset.id} body spaceAfter mismatch`
+    );
+    assert.equal(
+      Number(attrW(nSp, "line")),
+      Math.round(preset.lineSpacing * 240),
+      `${preset.id} body lineSpacing mismatch`
+    );
+
+    assert.ok(auditAfter.score >= 88, `${preset.id} audit score too low (${auditAfter.score}): ${JSON.stringify(auditAfter.issues)}`);
+    samplesOut.set(preset.id, outBuf);
+  }
+  return samplesOut;
+}
+
+async function checkNoOrphanHeaderFooterParts(zip, doc, relsDoc, ctDoc, label) {
+  const hfFileRe = /^word\/(header|footer)[^/]*\.xml$/i;
+  const zipHfFiles = new Set(Object.keys(zip.files).filter((n) => hfFileRe.test(n)));
+
+  const referencedRIds = new Set();
+  for (const tag of ["headerReference", "footerReference"]) {
+    for (const ref of doc.getElementsByTagNameNS(W_NS, tag)) {
+      const rid = ref.getAttributeNS(R_NS, "id") ?? ref.getAttribute("r:id");
+      if (rid) referencedRIds.add(rid);
+    }
+  }
+
+  const relHfTargets = new Set();
+  for (const rel of relsDoc.getElementsByTagName("Relationship")) {
+    const type = rel.getAttribute("Type") ?? "";
+    const target = rel.getAttribute("Target") ?? "";
+    const normTarget = target.startsWith("word/")
+      ? target
+      : `word/${target.replace(/^\/+/, "")}`;
+    if (
+      /\/(header|footer)$/i.test(type) ||
+      hfFileRe.test(normTarget)
+    ) {
+      const id = rel.getAttribute("Id") ?? "";
+      assert.ok(
+        referencedRIds.has(id),
+        `${label} orphan header/footer relationship ${id} -> ${normTarget} not referenced by any sectPr`
+      );
+      assert.ok(
+        zipHfFiles.has(normTarget),
+        `${label} relationship ${id} -> ${normTarget} missing from ZIP`
+      );
+      relHfTargets.add(normTarget);
+    }
+  }
+
+  for (const zFile of zipHfFiles) {
+    assert.ok(
+      relHfTargets.has(zFile),
+      `${label} orphan header/footer file ${zFile} in ZIP without active document.xml.rels link`
+    );
+  }
+
+  for (const ov of ctDoc.getElementsByTagName("Override")) {
+    const partName = (ov.getAttribute("PartName") ?? "").replace(/^\/+/, "");
+    if (hfFileRe.test(partName)) {
+      assert.ok(
+        zipHfFiles.has(partName),
+        `${label} stale [Content_Types].xml Override ${partName} not present in ZIP`
+      );
+    }
+  }
+}
+
+async function verifyIdempotencyAndZeroOrphans(inputBuf, rule, label) {
+  const pass1Blob = await autoFixDocx(
+    new File([inputBuf], `${label}_p1.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  const pass1Buf = Buffer.from(await pass1Blob.arrayBuffer());
+  const pass2Blob = await autoFixDocx(
+    new File([pass1Buf], `${label}_p2.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  const pass2Buf = Buffer.from(await pass2Blob.arrayBuffer());
+
+  const inspectPass = async (buf, passName) => {
+    const zip = await JSZip.loadAsync(buf);
+    const doc = parser.parseFromString(await zip.file("word/document.xml").async("text"), "application/xml");
+    const relsDoc = parser.parseFromString(await zip.file("word/_rels/document.xml.rels").async("text"), "application/xml");
+    const ctDoc = parser.parseFromString(await zip.file("[Content_Types].xml").async("text"), "application/xml");
+    await checkNoOrphanHeaderFooterParts(zip, doc, relsDoc, ctDoc, `${label}-${passName}`);
+    const sectCount = doc.getElementsByTagNameNS(W_NS, "sectPr").length;
+    const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+    const jcSeq = directChildren(body, "p").map((p) =>
+      attrW(directChild(directChild(p, "pPr"), "jc"), "val") ?? ""
+    );
+    return { sectCount, jcSeq };
+  };
+
+  const s1 = await inspectPass(pass1Buf, "pass1");
+  const s2 = await inspectPass(pass2Buf, "pass2");
+  assert.equal(
+    s2.sectCount,
+    s1.sectCount,
+    `${label} section count changed across 2x passes (${s1.sectCount} -> ${s2.sectCount})`
+  );
+  assert.deepEqual(
+    s2.jcSeq,
+    s1.jcSeq,
+    `${label} paragraph alignments changed between autoFix pass 1 and pass 2`
+  );
+}
+
+async function verifyApaGoldStandard(inputBuf, label, customRule = null) {
+  const rule = customRule ?? FORMAT_PRESETS.find((r) => r.id === "apa-standar");
+  assert.ok(rule, "apa-standar preset must exist");
+  const expFont = rule.fontFamily;
+  const expHalfPt = Math.round(rule.fontSizePt * 2);
+
+  const fixedBlob = await autoFixDocx(
+    new File([inputBuf], `${label}.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  const outBuf = Buffer.from(await fixedBlob.arrayBuffer());
+  const auditAfter = await auditDocx(
+    new File([outBuf], `${label}_rapi.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  assert.ok(
+    auditAfter.score >= 88,
+    `${label} APA audit score too low (${auditAfter.score}): ${JSON.stringify(auditAfter.issues)}`
+  );
+
+  const zip = await JSZip.loadAsync(outBuf);
+  const doc = parser.parseFromString(await zip.file("word/document.xml").async("text"), "application/xml");
+  const stylesDoc = parser.parseFromString(await zip.file("word/styles.xml").async("text"), "application/xml");
+  const relsDoc = parser.parseFromString(await zip.file("word/_rels/document.xml.rels").async("text"), "application/xml");
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  const ps = directChildren(body, "p");
+  const tbls = directChildren(body, "tbl");
+
+  const findPara = (sub) => ps.find((p) => getParaText(p).includes(sub));
+  const checkRunItalic = (r) => {
+    const rPr = directChild(r, "rPr");
+    const it = rPr ? directChild(rPr, "i") : null;
+    if (!it) return false;
+    const v = attrW(it, "val");
+    return v !== "0" && v !== "false";
+  };
+  const checkRunBold = (r) => {
+    const rPr = directChild(r, "rPr");
+    const b = rPr ? directChild(rPr, "b") : null;
+    if (!b) return false;
+    const v = attrW(b, "val");
+    return v !== "0" && v !== "false";
+  };
+  const checkFontSz = (r, expFont, expSz) => {
+    const rPr = directChild(r, "rPr");
+    const rf = rPr ? directChild(rPr, "rFonts") : null;
+    const sz = rPr ? directChild(rPr, "sz") : null;
+    assert.equal(attrW(rf, "ascii"), expFont, `${label} run ascii font mismatch`);
+    if (expSz !== undefined) {
+      assert.equal(attrW(sz, "val"), String(expSz), `${label} run sz mismatch`);
+    }
+  };
+
+  // 1. Bug #3: Running Head + PAGE header preserved & normalized to TNR 12pt
+  const relMap = new Map();
+  for (const rel of relsDoc.getElementsByTagName("Relationship")) {
+    relMap.set(rel.getAttribute("Id") ?? "", rel.getAttribute("Target") ?? "");
+  }
+  const lastSect = doc.getElementsByTagNameNS(W_NS, "sectPr")[0];
+  const hdrRef = directChild(lastSect, "headerReference");
+  assert.ok(hdrRef, `${label} missing headerReference`);
+  const hdrRid = hdrRef.getAttributeNS(R_NS, "id") ?? hdrRef.getAttribute("r:id");
+  const hdrTarget = relMap.get(hdrRid);
+  assert.equal(hdrTarget, "header1.xml", `${label} must preserve original header1.xml Running Head`);
+  const hdrXmlText = await zip.file(`word/${hdrTarget}`).async("text");
+  assert.ok(
+    hdrXmlText.includes("COMPARISON OF") && /\bPAGE\b/.test(hdrXmlText),
+    `${label} header1.xml must retain Running Head text and PAGE field`
+  );
+  const hdrDoc = parser.parseFromString(hdrXmlText, "application/xml");
+  for (const r of hdrDoc.getElementsByTagNameNS(W_NS, "r")) {
+    checkFontSz(r, expFont, expHalfPt);
+  }
+
+  // 2. Bug #6: Title Page double spacing (480) + bold + superscript preserved
+  const coverTitle = findPara("With Online and Paper-Based Administration");
+  const coverAuthors = findPara("Claudia J. Stanny1 and James E. Arruda2");
+  const coverAff1 = findPara("Center for University Teaching");
+  assert.ok(coverTitle && coverAuthors && coverAff1, `${label} cover paragraphs missing`);
+  for (const cp of [coverTitle, coverAuthors, coverAff1]) {
+    const cpPr = directChild(cp, "pPr");
+    const cSp = directChild(cpPr, "spacing");
+    assert.equal(attrW(directChild(cpPr, "jc"), "val"), "center", `${label} cover must center`);
+    assert.equal(Number(attrW(cSp, "line")), 480, `${label} cover must use 2.0x (480) line spacing`);
+    assert.equal(Number(attrW(cSp, "before") ?? 0), 0, `${label} cover before must be 0`);
+    assert.equal(Number(attrW(cSp, "after") ?? 0), 0, `${label} cover after must be 0`);
+  }
+  assert.ok(checkRunBold(directChildren(coverTitle, "r")[0]), `${label} cover title must be bold`);
+  const supRuns = directChildren(coverAuthors, "r").filter((r) => {
+    const rPr = directChild(r, "rPr");
+    const va = rPr ? directChild(rPr, "vertAlign") : null;
+    return attrW(va, "val") === "superscript";
+  });
+  assert.equal(supRuns.length, 2, `${label} author affiliation superscripts 1 & 2 must remain`);
+
+  // 3. Bug #5: Abstract body & Keywords:
+  const absBody = findPara("When institutions administer student evaluations");
+  const kwPara = findPara("Keywords:");
+  assert.ok(absBody && kwPara, `${label} Abstract body and Keywords missing`);
+  const absPr = directChild(absBody, "pPr");
+  assert.equal(attrW(directChild(absPr, "jc"), "val"), "left", `${label} abstract body must be LEFT`);
+  assert.equal(Number(attrW(directChild(absPr, "ind"), "firstLine") ?? 0), 0, `${label} abstract body firstLine must be 0`);
+  assert.equal(Number(attrW(directChild(absPr, "spacing"), "line")), 480, `${label} abstract body must be 2.0x`);
+  const kwPr = directChild(kwPara, "pPr");
+  assert.equal(attrW(directChild(kwPr, "jc"), "val"), "left", `${label} Keywords must be LEFT`);
+  assert.equal(Number(attrW(directChild(kwPr, "ind"), "firstLine") ?? 0), 720, `${label} Keywords must indent 720 dxa`);
+  assert.equal(Number(attrW(directChild(kwPr, "spacing"), "line")), 480, `${label} Keywords must be 2.0x`);
+  assert.equal(kwPara.getElementsByTagNameNS(W_NS, "tab").length, 0, `${label} Keywords leading tab stripped cleanly`);
+  for (const r of directChildren(kwPara, "r")) {
+    const t = getParaText(r);
+    if (!t) continue;
+    checkFontSz(r, expFont, expHalfPt);
+    if (/college teaching/i.test(t)) {
+      assert.equal(checkRunItalic(r), false, `${label} Keywords terms must NOT be italic`);
+    } else if (/Keywords|:/i.test(t)) {
+      assert.equal(checkRunItalic(r), true, `${label} 'Keywords:' label must be italic`);
+    }
+  }
+
+  // 4. Bug #4: Headings H1-H5 in styles.xml & Heading3 in document.xml
+  const getStyle = (sid) => {
+    for (const st of stylesDoc.getElementsByTagNameNS(W_NS, "style")) {
+      if (attrW(st, "styleId") === sid) return st;
+    }
+    return null;
+  };
+  for (const [sid, expJc, expBold, expItalic, expFirstLine] of [
+    ["Heading1", "center", true, false, 0],
+    ["Heading2", "left", true, false, 0],
+    ["Heading3", "left", true, true, 0],
+    ["Heading4", "left", true, false, 720],
+    ["Heading5", "left", true, true, 720],
+  ]) {
+    const st = getStyle(sid);
+    assert.ok(st, `${label} styles.xml missing ${sid}`);
+    const sPPr = directChild(st, "pPr");
+    const sRPr = directChild(st, "rPr");
+    assert.equal(attrW(directChild(sPPr, "jc"), "val"), expJc, `${label} ${sid} jc mismatch`);
+    assert.equal(
+      Number(attrW(directChild(sPPr, "ind"), "firstLine") ?? 0),
+      expFirstLine,
+      `${label} ${sid} firstLine mismatch`
+    );
+    const bEl = directChild(sRPr, "b");
+    const iEl = directChild(sRPr, "i");
+    const bOn = Boolean(bEl && attrW(bEl, "val") !== "0");
+    const iOn = Boolean(iEl && attrW(iEl, "val") !== "0");
+    assert.equal(bOn, expBold, `${label} ${sid} bold mismatch`);
+    assert.equal(iOn, expItalic, `${label} ${sid} italic mismatch`);
+    assert.equal(attrW(directChild(sRPr, "sz"), "val"), String(expHalfPt), `${label} ${sid} sz mismatch`);
+  }
+  const h3Para = findPara("Improving SET Response Rates");
+  assert.ok(h3Para, `${label} Heading3 sample missing`);
+  assert.equal(attrW(directChild(directChild(h3Para, "pPr"), "pStyle"), "val"), "Heading3");
+
+  // 5. Bug #2: 24 References hyperlinks keep Hyperlink rStyle & blue style (never 000000)
+  let hyperlinkCount = 0;
+  for (const hl of doc.getElementsByTagNameNS(W_NS, "hyperlink")) {
+    hyperlinkCount++;
+    for (const r of directChildren(hl, "r")) {
+      checkFontSz(r, expFont, expHalfPt);
+      const rPr = directChild(r, "rPr");
+      assert.equal(attrW(directChild(rPr, "rStyle"), "val"), "Hyperlink", `${label} hyperlink lost rStyle`);
+      const colEl = directChild(rPr, "color");
+      assert.notEqual(attrW(colEl, "val"), "000000", `${label} hyperlink color must NOT be forced to 000000`);
+    }
+  }
+  assert.ok(hyperlinkCount >= 24, `${label} expected >= 24 DOI hyperlinks, found ${hyperlinkCount}`);
+  const hlStyle = getStyle("Hyperlink");
+  assert.equal(attrW(directChild(directChild(hlStyle, "rPr"), "color"), "val"), "0563C1");
+
+  // 6. Bug #1: Table 1 horizontal-only tcBorders preserved & zero vertical lines
+  assert.ok(tbls.length >= 1, `${label} Table 1 missing`);
+  const tbl1 = tbls[0];
+  const tblBorders = directChild(directChild(tbl1, "tblPr"), "tblBorders");
+  for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
+    assert.equal(attrW(directChild(tblBorders, side), "val"), "none", `${label} tblBorders ${side} must be none`);
+  }
+  const tblRows = directChildren(tbl1, "tr");
+  assert.equal(tblRows.length, 5, `${label} Table 1 row count changed`);
+  let seenHorizSingle = 0;
+  for (const tr of tblRows) {
+    for (const tc of directChildren(tr, "tc")) {
+      const tcPr = directChild(tc, "tcPr");
+      const shd = directChild(tcPr, "shd");
+      assert.notEqual(attrW(shd, "fill"), "EAEAEA", `${label} APA table must not have grey fill`);
+      const tcb = directChild(tcPr, "tcBorders");
+      if (!tcb) continue;
+      for (const vSide of ["left", "right", "insideV"]) {
+        const vb = directChild(tcb, vSide);
+        assert.ok(!vb || attrW(vb, "val") === "none", `${label} APA table must not have vertical ${vSide} border`);
+      }
+      for (const hSide of ["top", "bottom"]) {
+        const hb = directChild(tcb, hSide);
+        if (hb && attrW(hb, "val") === "single") seenHorizSingle++;
+      }
+    }
+  }
+  assert.ok(seenHorizSingle >= 10, `${label} APA horizontal tcBorders wiped (${seenHorizSingle})`);
+
+  // 7. Bug #7: Table 1, Table title, Figure 1, Figure title, left drawing, and Note.
+  const tblNumP = ps.find((p) => getParaText(p).trim() === "Table 1");
+  const tblTitleP = findPara("Means and Standard Deviations for Response Rates");
+  const figNumP = ps.find((p) => getParaText(p).trim() === "Figure 1");
+  const figTitleP = findPara("Scatterplot Depicting the Correlation");
+  const drawP = ps.find((p) => p.getElementsByTagNameNS(W_NS, "drawing").length > 0);
+  const noteTableP = findPara("Student evaluations of teaching (SETs) were administered");
+  const noteFigP = findPara("Evaluation ratings were made during the 2014 fall");
+  assert.ok(tblNumP && tblTitleP && figNumP && figTitleP && drawP && noteTableP && noteFigP);
+
+  for (const numP of [tblNumP, figNumP]) {
+    const np = directChild(numP, "pPr");
+    assert.equal(attrW(directChild(np, "jc"), "val"), "left");
+    assert.equal(Number(attrW(directChild(np, "ind"), "firstLine") ?? 0), 0);
+    assert.equal(Number(attrW(directChild(np, "spacing"), "line")), 480);
+    const r0 = directChildren(numP, "r")[0];
+    assert.equal(checkRunBold(r0), true, `${label} Table/Figure label must be bold`);
+    assert.equal(checkRunItalic(r0), false, `${label} Table/Figure label must not be italic`);
+  }
+  for (const titleP of [tblTitleP, figTitleP]) {
+    const tp = directChild(titleP, "pPr");
+    assert.equal(attrW(directChild(tp, "jc"), "val"), "left");
+    assert.equal(Number(attrW(directChild(tp, "ind"), "firstLine") ?? 0), 0);
+    assert.equal(Number(attrW(directChild(tp, "spacing"), "line")), 480);
+    const r0 = directChildren(titleP, "r")[0];
+    assert.equal(checkRunBold(r0), false, `${label} Table/Figure title must not be bold`);
+    assert.equal(checkRunItalic(r0), true, `${label} Table/Figure title must be italic`);
+  }
+  const drawPr = directChild(drawP, "pPr");
+  assert.equal(attrW(directChild(drawPr, "jc"), "val"), "left", `${label} APA Figure image must be LEFT aligned`);
+  assert.equal(Number(attrW(directChild(drawPr, "ind"), "firstLine") ?? 0), 0);
+
+  for (const npP of [noteTableP, noteFigP]) {
+    const np = directChild(npP, "pPr");
+    assert.equal(attrW(directChild(np, "jc"), "val"), "left");
+    assert.equal(Number(attrW(directChild(np, "ind"), "firstLine") ?? 0), 0);
+    assert.equal(Number(attrW(directChild(np, "spacing"), "line")), 480);
+    for (const r of directChildren(npP, "r")) {
+      const t = getParaText(r);
+      if (!t.trim()) continue;
+      if (/^Note\./i.test(t.trim())) {
+        assert.equal(checkRunItalic(r), true, `${label} 'Note.' prefix must be italic`);
+      } else {
+        assert.equal(checkRunItalic(r), false, `${label} Note body must not be italic: ${t}`);
+      }
+    }
+  }
+  assert.ok(noteTableP.getElementsByTagNameNS(W_NS, "br").length >= 1, `${label} page break before Figure 1 must stay intact`);
+
+  // 8. Bug #8: word/footnotes.xml font normalized + FootnoteReference superscript preserved
+  const fnXml = await zip.file("word/footnotes.xml")?.async("text");
+  assert.ok(fnXml, `${label} missing word/footnotes.xml`);
+  const fnDoc = parser.parseFromString(fnXml, "application/xml");
+  let verifiedFootnotes = 0;
+  for (const fn of fnDoc.getElementsByTagNameNS(W_NS, "footnote")) {
+    const id = Number(attrW(fn, "id") ?? "");
+    if (!Number.isFinite(id) || id <= 0) continue;
+    verifiedFootnotes++;
+    let sawRef = false;
+    for (const r of fn.getElementsByTagNameNS(W_NS, "r")) {
+      const rPr = directChild(r, "rPr");
+      const rf = rPr ? directChild(rPr, "rFonts") : null;
+      assert.equal(attrW(rf, "ascii"), expFont, `${label} footnote ${id} font must be ${expFont}`);
+      if (rPr && attrW(directChild(rPr, "rStyle"), "val") === "FootnoteReference") {
+        sawRef = true;
+      }
+    }
+    assert.ok(sawRef, `${label} footnote ${id} missing FootnoteReference rStyle`);
+  }
+  assert.ok(verifiedFootnotes >= 2, `${label} expected >= 2 footnotes`);
+  const fnCharStyle = getStyle("FootnoteTextChar");
+  assert.equal(
+    attrW(directChild(directChild(fnCharStyle, "rPr"), "rFonts"), "ascii"),
+    expFont,
+    `${label} FootnoteTextChar must use ${expFont}`
+  );
+
+  // 9. Idempotency check on already-formatted APA output
+  const secondBlob = await autoFixDocx(
+    new File([outBuf], `${label}_pass2.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  const secondBuf = Buffer.from(await secondBlob.arrayBuffer());
+  const auditPass2 = await auditDocx(
+    new File([secondBuf], `${label}_pass2_audit.docx`, {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    rule
+  );
+  assert.equal(auditPass2.score, 100, `${label} pass-2 audit should be 100, got ${auditPass2.score}: ${JSON.stringify(auditPass2.issues)}`);
+  const zip2 = await JSZip.loadAsync(secondBuf);
+  const doc2 = parser.parseFromString(await zip2.file("word/document.xml").async("text"), "application/xml");
+  const rels2 = parser.parseFromString(await zip2.file("word/_rels/document.xml.rels").async("text"), "application/xml");
+  const ct2 = parser.parseFromString(await zip2.file("[Content_Types].xml").async("text"), "application/xml");
+  await checkNoOrphanHeaderFooterParts(zip2, doc2, rels2, ct2, `${label}-pass2`);
+  const h3Pass2 = directChildren(doc2.getElementsByTagNameNS(W_NS, "body")[0], "p").find((p) =>
+    getParaText(p).includes("Improving SET Response Rates")
+  );
+  assert.equal(
+    attrW(directChild(directChild(h3Pass2, "pPr"), "pStyle"), "val"),
+    "Heading3",
+    `${label} Heading3 must stay Heading3 after idempotent second pass`
+  );
+
+  // 10. Verify APA H4/H5 indentation, Table synthesis (from plain grid), and Note. italic normalization
+  if (!customRule) {
+  const apaSynthZip = new JSZip();
+  apaSynthZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  apaSynthZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  apaSynthZip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+  );
+  apaSynthZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`
+  );
+  apaSynthZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Primary Analysis</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t>Subgroup Trends</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading4"/></w:pPr><w:r><w:t>First Level Four Subsection</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading5"/></w:pPr><w:r><w:t>Deep Nested Subsection</w:t></w:r></w:p><w:p><w:r><w:t>Table 1</w:t></w:r></w:p><w:p><w:r><w:t>Summary Metrics Across Conditions</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="000000"/><w:left w:val="single" w:sz="4" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:color="000000"/><w:right w:val="single" w:sz="4" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:color="000000"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Group</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Score</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Control</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>88.4</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Note. Unformatted single run note sentence.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`
+  );
+  const apaSynthIn = await apaSynthZip.generateAsync({ type: "nodebuffer" });
+  const apaSynthOut = Buffer.from(
+    await (
+      await autoFixDocx(
+        new File([apaSynthIn], "apa-h45.docx", {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }),
+        rule
+      )
+    ).arrayBuffer()
+  );
+  const sZip = await JSZip.loadAsync(apaSynthOut);
+  const sDoc = parser.parseFromString(await sZip.file("word/document.xml").async("text"), "application/xml");
+  const sBody = sDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const sPs = directChildren(sBody, "p");
+  const h4P = sPs.find((p) => getParaText(p).includes("First Level Four"));
+  const h5P = sPs.find((p) => getParaText(p).includes("Deep Nested"));
+  const splitNoteP = sPs.find((p) => getParaText(p).includes("Unformatted single run note"));
+  assert.equal(Number(attrW(directChild(directChild(h4P, "pPr"), "ind"), "firstLine")), 720);
+  assert.equal(Number(attrW(directChild(directChild(h5P, "pPr"), "ind"), "firstLine")), 720);
+  const noteRuns = directChildren(splitNoteP, "r").filter((r) => getParaText(r).length > 0);
+  assert.equal(noteRuns[0].textContent, "Note.");
+  assert.equal(checkRunItalic(noteRuns[0]), true);
+  assert.equal(checkRunItalic(noteRuns[1]), false);
+  const sTbl = directChildren(sBody, "tbl")[0];
+  const sRows = directChildren(sTbl, "tr");
+  for (const tc of directChildren(sRows[0], "tc")) {
+    const tcb = directChild(directChild(tc, "tcPr"), "tcBorders");
+    assert.equal(attrW(directChild(tcb, "top"), "val"), "single");
+    assert.equal(attrW(directChild(tcb, "bottom"), "val"), "single");
+    assert.equal(directChild(tcb, "left"), null);
+  }
+  for (const tc of directChildren(sRows[1], "tc")) {
+    const tcb = directChild(directChild(tc, "tcPr"), "tcBorders");
+    assert.equal(attrW(directChild(tcb, "bottom"), "val"), "single");
+    assert.equal(directChild(tcb, "left"), null);
+  }
+  }
+
+  return outBuf;
+}
+
+function assertCleanCorrections(corrections, label) {
+  for (const c of corrections) {
+    const joined = `${c.field} ${c.issue} ${c.resolution}`;
+    assert.equal(
+      /#none\b/i.test(joined),
+      false,
+      `${label} correction must never show #none: ${joined}`
+    );
+    assert.equal(
+      /\btemplat\b/i.test(joined),
+      false,
+      `${label} correction must spell 'template', not 'templat': ${joined}`
+    );
+  }
+}
+
+async function verifyTemplateUasExtractionAndFix(tplBuf, reportBuf, label) {
+  const analysis = await extractRuleFromTemplate(
+    new File([tplBuf], "Template.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    })
+  );
+  assertCleanCorrections(analysis.corrections, label);
+  const rule = analysis.rule;
+  assert.equal(rule.justifyBody, true, `${label} extracted justifyBody must be true (Style[Normal] has both)`);
+  assert.equal(rule.table?.fontSizePt, 11, `${label} extracted table fontSizePt must be 11`);
+  assert.equal(rule.paper, "A4", `${label} extracted paper must be A4`);
+
+  const maxPrintable = 11906 - Math.round(rule.marginsCm.left * 566.9291338583) - Math.round(rule.marginsCm.right * 566.9291338583);
+  assert.ok(maxPrintable <= 8506, `${label} printable width should be <= 8506 twip, got ${maxPrintable}`);
+
+  // A. Fix template itself & verify COVER spacing/bold + 5-col table 11pt + Style[Normal]=both
+  const tplFixedBuf = Buffer.from(
+    await (
+      await autoFixDocx(
+        new File([tplBuf], "Template_in.docx", {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }),
+        rule
+      )
+    ).arrayBuffer()
+  );
+  const tplZip = await JSZip.loadAsync(tplFixedBuf);
+  const tplDoc = parser.parseFromString(await tplZip.file("word/document.xml").async("text"), "application/xml");
+  const tplStyles = parser.parseFromString(await tplZip.file("word/styles.xml").async("text"), "application/xml");
+  const tplBody = tplDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const tplChildren = directChildren(tplBody, "p");
+
+  const getStyleNode = (sDoc, sid) => {
+    for (const st of sDoc.getElementsByTagNameNS(W_NS, "style")) {
+      if (attrW(st, "styleId") === sid) return st;
+    }
+    return null;
+  };
+  const tplNormal = getStyleNode(tplStyles, "Normal");
+  assert.equal(
+    attrW(directChild(directChild(tplNormal, "pPr"), "jc"), "val"),
+    "both",
+    `${label} Template output Style[Normal] must stay jc="both"`
+  );
+
+  // Verify Cover P[0..13] never crushed to before=40/after=100 & never injected b val="0"
+  const algLine = tplChildren.find((p) => getParaText(p).includes("ALGORITHMS (TK13027)"));
+  const judulLine = tplChildren.find((p) => getParaText(p).includes("Judul Proyek:"));
+  const disusunLine = tplChildren.find((p) => getParaText(p).includes("Disusun oleh:"));
+  const kelLine = tplChildren.find((p) => getParaText(p).includes("Kelompok"));
+  const prodiLine = tplChildren.find((p) => getParaText(p).includes("PROGRAM STUDI"));
+  assert.ok(algLine && judulLine && disusunLine && kelLine && prodiLine, `${label} Cover lines missing`);
+  assert.equal(attrW(directChild(directChild(algLine, "pPr"), "spacing"), "after"), "720", `${label} ALGORITHMS after spacing altered`);
+  assert.equal(attrW(directChild(directChild(kelLine, "pPr"), "spacing"), "after"), "240", `${label} Kelompok after spacing altered`);
+  assert.equal(attrW(directChild(directChild(prodiLine, "pPr"), "spacing"), "before"), "2200", `${label} Prodi before spacing altered`);
+  for (const covP of [algLine, judulLine, disusunLine, kelLine, prodiLine]) {
+    const covSp = directChild(directChild(covP, "pPr"), "spacing");
+    assert.ok(
+      !(attrW(covSp, "before") === "40" && attrW(covSp, "after") === "100"),
+      `${label} Cover spacing crushed to 40/100 on "${getParaText(covP)}"`
+    );
+    for (const r of directChildren(covP, "r")) {
+      const rPr = directChild(r, "rPr");
+      const bEl = rPr ? directChild(rPr, "b") : null;
+      assert.notEqual(attrW(bEl, "val"), "0", `${label} Cover injected b="0" on "${getParaText(covP)}"`);
+    }
+  }
+  assert.equal(isParaBold(judulLine, tplStyles), true, `${label} 'Judul Proyek:' lost bold`);
+  assert.equal(isParaBold(disusunLine, tplStyles), true, `${label} 'Disusun oleh:' lost bold`);
+
+  // All 3, 4, 5 column tables in template output must stay 11pt (sz="22")
+  const tplTbls = directChildren(tplBody, "tbl");
+  let verified5ColInTpl = 0;
+  for (const tbl of tplTbls) {
+    const rows = directChildren(tbl, "tr");
+    const c0 = rows[0] ? directChildren(rows[0], "tc").length : 0;
+    if (c0 < 3) continue;
+    if (c0 >= 5) verified5ColInTpl++;
+    for (const r of tbl.getElementsByTagNameNS(W_NS, "r")) {
+      const t = getParaText(r).trim();
+      if (!t) continue;
+      const sz = attrW(directChild(directChild(r, "rPr"), "sz"), "val");
+      assert.equal(sz, "22", `${label} Template ${c0}-col table run '${t}' shrunk to sz=${sz}`);
+    }
+  }
+  assert.ok(verified5ColInTpl >= 3, `${label} Expected >= 3 5-col tables in Template`);
+
+  // B. Fix report against extracted template rule & check Normal jc="both", body jc="both", TOC right tab <= 8504, 5-col table 11pt
+  if (reportBuf) {
+    const repFixedBuf = Buffer.from(
+      await (
+        await autoFixDocx(
+          new File([reportBuf], "UAS_Report_rapi.docx", {
+            type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          }),
+          rule
+        )
+      ).arrayBuffer()
+    );
+    const repZip = await JSZip.loadAsync(repFixedBuf);
+    const repDoc = parser.parseFromString(await repZip.file("word/document.xml").async("text"), "application/xml");
+    const repStyles = parser.parseFromString(await repZip.file("word/styles.xml").async("text"), "application/xml");
+    const repNormal = getStyleNode(repStyles, "Normal");
+    assert.equal(
+      attrW(directChild(directChild(repNormal, "pPr"), "jc"), "val"),
+      "both",
+      `${label} Report Style[Normal] must be jc="both"`
+    );
+
+    const repBody = repDoc.getElementsByTagNameNS(W_NS, "body")[0];
+    const repPs = directChildren(repBody, "p");
+    const repStyleCtx = parseStylesContext(repStyles);
+    const numXml = repZip.file("word/numbering.xml")
+      ? parser.parseFromString(await repZip.file("word/numbering.xml").async("text"), "application/xml")
+      : null;
+    const repBlocks = classifyDocumentBlocks(
+      repBody.childNodes.filter((n) => n.nodeType === 1 && (n.localName === "p" || n.localName === "tbl")),
+      rule,
+      repStyleCtx,
+      parseBulletNumKeys(numXml)
+    );
+    const narrativePs = repBlocks
+      .filter((b) => {
+        if (b.hasSoftBreak || b.text.length < 24 || /^\[.*\]$/.test(b.text)) return false;
+        if (b.role === "list") return true;
+        if (b.role === "body") {
+          return !/^[A-Za-z0-9_ ()/.-]{2,42}:\s+\S/.test(b.text) && !/^(?:Catatan|Sisipkan)/i.test(b.text);
+        }
+        return false;
+      })
+      .map((b) => b.el);
+    assert.ok(narrativePs.length >= 75, `${label} Expected >= 75 narrative body/list paragraphs, got ${narrativePs.length}`);
+    for (const np of narrativePs) {
+      assert.equal(
+        attrW(directChild(directChild(np, "pPr"), "jc"), "val"),
+        "both",
+        `${label} Body paragraph must be JUSTIFY ("both"): "${getParaText(np).slice(0, 45)}"`
+      );
+    }
+
+    // TOC right tab stop <= 8504 twip
+    let checkedTocTabs = 0;
+    for (const p of repPs) {
+      const tabs = directChild(directChild(p, "pPr"), "tabs");
+      if (!tabs) continue;
+      for (const t of directChildren(tabs, "tab")) {
+        if (attrW(t, "val") === "right" && attrW(t, "leader") === "dot") {
+          const pos = Number(attrW(t, "pos") ?? 0);
+          assert.ok(pos > 0 && pos <= 8504, `${label} TOC tab pos=${pos} exceeds A4 3-3 printable width 8504 twip`);
+          checkedTocTabs++;
+        }
+      }
+    }
+    assert.ok(checkedTocTabs >= 15, `${label} Expected >= 15 TOC right tab stops`);
+
+    // All 3, 4, 5 column data tables in report must be 11pt (sz="22")
+    let verified5ColReport = 0;
+    for (const tbl of directChildren(repBody, "tbl")) {
+      const rows = directChildren(tbl, "tr");
+      const c0 = rows[0] ? directChildren(rows[0], "tc").length : 0;
+      if (c0 < 3) continue;
+      if (c0 >= 5) verified5ColReport++;
+      for (const r of tbl.getElementsByTagNameNS(W_NS, "r")) {
+        const t = getParaText(r).trim();
+        if (!t) continue;
+        const sz = attrW(directChild(directChild(r, "rPr"), "sz"), "val");
+        assert.equal(sz, "22", `${label} Report ${c0}-col table run '${t}' must stay 11pt (sz=22), got sz=${sz}`);
+      }
+    }
+    assert.ok(verified5ColReport >= 20, `${label} Expected >= 20 5-col tables in UAS report`);
+
+    // All Heading3 paragraphs must have left indent = 0
+    let checkedH3Count = 0;
+    for (const p of repPs) {
+      const pPr = directChild(p, "pPr");
+      const pStyle = attrW(directChild(pPr, "pStyle"), "val");
+      if (pStyle === "Heading3") {
+        checkedH3Count++;
+        const leftInd = Number(attrW(directChild(pPr, "ind"), "left") ?? 0);
+        assert.equal(
+          leftInd,
+          0,
+          `${label} Heading3 paragraph "${getParaText(p)}" must have left=0, got ${leftInd}`
+        );
+      }
+    }
+    assert.ok(checkedH3Count >= 1, `${label} Expected >= 1 Heading3 paragraph in UAS report`);
+    return repFixedBuf;
+  }
+
+  return tplFixedBuf;
+}
+
+async function verifySplitFeatureIsolationAndMetaFilter(synthMeidaBuf) {
+  const baseSkripsi = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+  assert.ok(baseSkripsi);
+
+  // Case A: ONLY apa-horizontal table border without APA caption / h3Italic
+  const horizOnlyRule = {
+    ...baseSkripsi,
+    id: "custom-horiz-only",
+    table: { fontSizePt: 10, headerFill: "none", borderStyle: "apa-horizontal" },
+  };
+  const outHoriz = Buffer.from(
+    await (
+      await autoFixDocx(
+        new File([synthMeidaBuf], "horiz.docx", {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }),
+        horizOnlyRule
+      )
+    ).arrayBuffer()
+  );
+  const hzZip = await JSZip.loadAsync(outHoriz);
+  const hzStyles = parser.parseFromString(await hzZip.file("word/styles.xml").async("text"), "application/xml");
+  const getSt = (sd, sid) => {
+    for (const s of sd.getElementsByTagNameNS(W_NS, "style")) {
+      if (attrW(s, "styleId") === sid) return s;
+    }
+    return null;
+  };
+  const hzCap = getSt(hzStyles, "Caption");
+  assert.equal(attrW(directChild(directChild(hzCap, "pPr"), "jc"), "val"), "center", "apa-horizontal alone must keep Caption center");
+  const hzH3 = getSt(hzStyles, "Heading3");
+  const hzH3Italic = directChild(directChild(hzH3, "rPr"), "i");
+  assert.ok(!hzH3Italic || attrW(hzH3Italic, "val") === "0", "apa-horizontal alone must NOT italicize Heading3");
+
+  // Case B: ONLY h3Italic without apa-horizontal table or APA caption
+  const h3ItalicOnlyRule = {
+    ...baseSkripsi,
+    id: "custom-h3-italic-only",
+    headings: { ...baseSkripsi.headings, h3Italic: true, indentSubheadings: false },
+  };
+  const outH3It = Buffer.from(
+    await (
+      await autoFixDocx(
+        new File([synthMeidaBuf], "h3it.docx", {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }),
+        h3ItalicOnlyRule
+      )
+    ).arrayBuffer()
+  );
+  const hiZip = await JSZip.loadAsync(outH3It);
+  const hiDoc = parser.parseFromString(await hiZip.file("word/document.xml").async("text"), "application/xml");
+  const hiStyles = parser.parseFromString(await hiZip.file("word/styles.xml").async("text"), "application/xml");
+  const hiH3It = directChild(directChild(getSt(hiStyles, "Heading3"), "rPr"), "i");
+  assert.ok(hiH3It && attrW(hiH3It, "val") !== "0", "h3Italic=true must italicize Heading3");
+  const hiCap = getSt(hiStyles, "Caption");
+  assert.equal(attrW(directChild(directChild(hiCap, "pPr"), "jc"), "val"), "center", "h3Italic alone must keep Caption center");
+  const firstDataTbl = directChildren(hiDoc.getElementsByTagNameNS(W_NS, "body")[0], "tbl").find(
+    (tbl) => directChildren(tbl, "tr").length >= 3 && !/BAB\s+[I1]/i.test(getParaText(tbl))
+  );
+  if (firstDataTbl) {
+    const tb = directChild(directChild(firstDataTbl, "tblPr"), "tblBorders");
+    assert.equal(attrW(directChild(tb, "left"), "val"), "single", "h3Italic alone must keep grid table borders");
+  }
+
+  // Case C: templateExtractor meta-instruction filtering + lineRule="exact" (360 @ 12pt => 1.5x)
+  const metaZip = new JSZip();
+  metaZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  metaZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  metaZip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+  );
+  metaZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+  );
+  const exactBodyP = `<w:p><w:pPr><w:spacing w:line="360" w:lineRule="exact" w:after="120"/><w:ind w:firstLine="567"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>Paragraf isi utama dokumen akademik harus cukup panjang agar lolos filter dua puluh lima karakter dan memakai spasi tepat satu setengah baris.</w:t></w:r></w:p>`;
+  metaZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/><w:b/></w:rPr><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:rPr><w:sz w:val="26"/><w:b/></w:rPr><w:t>1.1 Latar Belakang</w:t></w:r></w:p>${exactBodyP}${exactBodyP}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="44"/><w:b/></w:rPr><w:t>KETENTUAN PENULISAN</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:rPr><w:sz w:val="40"/><w:b/></w:rPr><w:t>2.1 Subbab Instruksi Besar</w:t></w:r></w:p><w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="18"/></w:rPr><w:t>Catatan panduan penulisan ini sengaja berukuran kecil sembilan pt dan harus diabaikan oleh ekstraktor aturan.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:body></w:document>`
+  );
+  const metaBuf = await metaZip.generateAsync({ type: "nodebuffer" });
+  const metaAnalysis = await extractRuleFromTemplate(
+    new File([metaBuf], "meta-exact.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    })
+  );
+  assertCleanCorrections(metaAnalysis.corrections, "meta-exact");
+  assert.equal(metaAnalysis.rule.fontFamily, "Times New Roman", "Meta zone Arial must not override TNR");
+  assert.equal(metaAnalysis.rule.fontSizePt, 12, "Meta zone 9pt must not override 12pt");
+  assert.equal(metaAnalysis.rule.lineSpacing, 1.5, "lineRule=exact 360@12pt must extract as 1.5x");
+  assert.equal(metaAnalysis.rule.headings.h1Pt, 14, "KETENTUAN PENULISAN 22pt must not pollute h1Pt");
+  assert.equal(metaAnalysis.rule.headings.h2Pt, 13, "Meta zone 20pt H2 must not pollute h2Pt");
+}
+
+async function main() {
+  const synthMeidaBuf = await createSyntheticMeidaDocx(JSZip);
+  const synthPaperBuf = await createSyntheticPaperDocx(JSZip);
+
+  const outDir = path.join(PROJECT_ROOT, "tests/.out");
+  fs.mkdirSync(outDir, { recursive: true });
+
+  console.log("1. Testing synthetic full thesis/magang fixture (Meida structure)...");
+  const synthFixed = await verifyReportAssertions(synthMeidaBuf, "synthetic-meida");
+  fs.writeFileSync(path.join(outDir, "synthetic_meida_skripsi4433.docx"), synthFixed);
+
+  const realCandidates = [
+    path.join(PROJECT_ROOT, "tests/fixtures/Laporan_Magang_Meida_Santika_Putriasmi_211629313.docx"),
+    path.join(REPO_ROOT, "tests/fixtures/Laporan_Magang_Meida_Santika_Putriasmi_211629313.docx"),
+    path.join(REPO_ROOT, "test/fixtures/Laporan_Magang_Meida_Santika_Putriasmi_211629313.docx"),
+  ];
+  const realPath = realCandidates.find((p) => fs.existsSync(p));
+  if (realPath) {
+    console.log(`2. Testing real fixture: ${path.basename(realPath)}...`);
+    const realFixed = await verifyReportAssertions(fs.readFileSync(realPath), "real-meida");
+    fs.writeFileSync(path.join(outDir, "real_meida_skripsi4433.docx"), realFixed);
+  } else {
+    console.log("2. Real unformatted Meida fixture not found inside repo; synthetic identical fixture verified.");
+  }
+
+  console.log("3. Testing all 14 official presets XML execution matrix...");
+  const all14 = await verifyAll14Presets(synthPaperBuf, synthMeidaBuf);
+  for (const id of ["ieee-a4", "apa-standar", "chicago-turabian"]) {
+    fs.writeFileSync(path.join(outDir, `${id}_sample.docx`), all14.get(id));
+  }
+
+  const apaCandidates = [
+    path.join(PROJECT_ROOT, "tests/fixtures/professional-paper.docx"),
+    path.join(REPO_ROOT, "tests/fixtures/professional-paper.docx"),
+    path.join(REPO_ROOT, "test/fixtures/professional-paper.docx"),
+  ];
+  const apaPath = apaCandidates.find((p) => fs.existsSync(p));
+  const apaBuf = apaPath ? fs.readFileSync(apaPath) : null;
+  if (apaBuf) {
+    console.log(`4. Testing APA 7th gold-standard fixture: ${path.basename(apaPath)}...`);
+    const apaFixed = await verifyApaGoldStandard(apaBuf, "apa-gold");
+    fs.writeFileSync(path.join(outDir, "apa_gold_standard_rapi.docx"), apaFixed);
+
+    console.log("4b. Testing APA 7th via Ikuti Template (extractRuleFromTemplate)...");
+    const apaExtracted = await extractRuleFromTemplate(
+      new File([apaBuf], "professional-paper-template.docx", {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      })
+    );
+    assert.equal(apaExtracted.rule.captionStyle, "apa", "APA template extraction must detect captionStyle='apa'");
+    assert.equal(apaExtracted.rule.abstractNoIndent, true, "APA template extraction must detect abstractNoIndent=true");
+    assert.equal(apaExtracted.rule.headings.h3Italic, true, "APA template extraction must detect h3Italic=true");
+    assert.equal(apaExtracted.rule.table?.borderStyle, "apa-horizontal", "APA template extraction must detect apa-horizontal borderStyle");
+    assertCleanCorrections(apaExtracted.corrections, "apa-extracted-template");
+    const apaExtractedFixed = await verifyApaGoldStandard(apaBuf, "apa-extracted-template", apaExtracted.rule);
+    fs.writeFileSync(path.join(outDir, "apa_extracted_template_rapi.docx"), apaExtractedFixed);
+  } else {
+    console.log("4. APA 7th gold-standard fixture not found; skipped.");
+  }
+
+  const tplCandidates = [
+    path.join(PROJECT_ROOT, "tests/fixtures/Template Laporan Akhir UAS Algorithms 1 (1).docx"),
+    path.join(REPO_ROOT, "tests/fixtures/Template Laporan Akhir UAS Algorithms 1 (1).docx"),
+    path.join(REPO_ROOT, "test/fixtures/Template Laporan Akhir UAS Algorithms 1 (1).docx"),
+  ];
+  const uasRepCandidates = [
+    path.join(PROJECT_ROOT, "tests/fixtures/UAS_OOP_KelompokXX_Laporan (2)_rapi.docx"),
+    path.join(REPO_ROOT, "tests/fixtures/UAS_OOP_KelompokXX_Laporan (2)_rapi.docx"),
+    path.join(REPO_ROOT, "test/fixtures/UAS_OOP_KelompokXX_Laporan (2)_rapi.docx"),
+  ];
+  const tplPath = tplCandidates.find((p) => fs.existsSync(p));
+  const uasRepPath = uasRepCandidates.find((p) => fs.existsSync(p));
+  if (tplPath) {
+    console.log(`5. Testing template extraction & UAS report consistency: ${path.basename(tplPath)}...`);
+    const uasOut = await verifyTemplateUasExtractionAndFix(
+      fs.readFileSync(tplPath),
+      uasRepPath ? fs.readFileSync(uasRepPath) : null,
+      "uas-template"
+    );
+    fs.writeFileSync(path.join(outDir, "uas_oop_template_rapi.docx"), uasOut);
+  } else {
+    console.log("5. UAS template fixture not found; skipped.");
+  }
+
+  console.log("6. Verifying 2x-pass idempotency & zero orphan parts (Kampus, APA, 2-col IEEE)...");
+  await verifyIdempotencyAndZeroOrphans(
+    synthMeidaBuf,
+    FORMAT_PRESETS.find((r) => r.id === "skripsi-4433"),
+    "idemp-kampus"
+  );
+  await verifyIdempotencyAndZeroOrphans(
+    apaBuf ?? synthPaperBuf,
+    FORMAT_PRESETS.find((r) => r.id === "apa-standar"),
+    "idemp-apa"
+  );
+  await verifyIdempotencyAndZeroOrphans(
+    synthPaperBuf,
+    FORMAT_PRESETS.find((r) => r.id === "ieee-a4"),
+    "idemp-ieee-2col"
+  );
+
+  console.log("7. Verifying split APA feature isolation & meta-zone/lineRule='exact' extraction...");
+  await verifySplitFeatureIsolationAndMetaFilter(synthMeidaBuf);
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags).");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

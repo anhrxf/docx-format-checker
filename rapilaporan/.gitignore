@@ -12,6 +12,7 @@
 
 # testing
 /coverage
+/tests/.out/
 
 # next.js
 /.next/

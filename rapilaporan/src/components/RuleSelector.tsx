@@ -20,6 +20,8 @@ import { FORMAT_PRESETS } from "@/lib/presets";
 interface RuleSelectorProps {
   rule: FormatRule;
   onChange: (nextRule: FormatRule) => void;
+  sourceTab?: "preset" | "template";
+  onSourceTabChange?: (tab: "preset" | "template") => void;
   templateAnalysis?: TemplateAnalysisResult | null;
   templateLoading?: boolean;
   templateError?: string | null;
@@ -29,7 +31,7 @@ interface RuleSelectorProps {
   onFixTemplate?: () => void;
 }
 
-const CATEGORIES = ["Semua", "Kampus", "Jurnal", "Internasional", "Custom"] as const;
+const CATEGORIES = ["Semua", "Kampus", "Umum", "Jurnal", "Internasional", "Custom"] as const;
 type Category = (typeof CATEGORIES)[number];
 
 const STORAGE_KEY = "rapilaporan_custom_presets";
@@ -80,6 +82,8 @@ const BASE_INDENT_OPTIONS = [0, 0.35, 0.5, 1.0, 1.27] as const;
 export function RuleSelector({
   rule,
   onChange,
+  sourceTab,
+  onSourceTabChange,
   templateAnalysis = null,
   templateLoading = false,
   templateError = null,
@@ -88,7 +92,12 @@ export function RuleSelector({
   onClearTemplate,
   onFixTemplate,
 }: RuleSelectorProps) {
-  const [sourceTab, setSourceTab] = useState<"preset" | "template">("preset");
+  const [internalSourceTab, setInternalSourceTab] = useState<"preset" | "template">("preset");
+  const activeSourceTab = sourceTab ?? internalSourceTab;
+  const setSourceTab = (nextTab: "preset" | "template") => {
+    setInternalSourceTab(nextTab);
+    onSourceTabChange?.(nextTab);
+  };
   const [showCustom, setShowCustom] = useState(false);
   const [category, setCategory] = useState<Category>("Semua");
   const [customName, setCustomName] = useState("");
@@ -209,10 +218,10 @@ export function RuleSelector({
   return (
     <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0 flex-1">
           <h2 className="text-base font-semibold text-slate-900">1. Pilih Aturan Format</h2>
           <p className="text-xs text-slate-500">
-            Pilih preset bawaan atau ikuti langsung contoh file template `.docx` kamu.
+            Pilih preset bawaan atau ikuti langsung contoh file template .docx kamu.
           </p>
         </div>
         <button
@@ -231,7 +240,7 @@ export function RuleSelector({
           type="button"
           onClick={() => setSourceTab("preset")}
           className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-            sourceTab === "preset"
+            activeSourceTab === "preset"
               ? "bg-white text-slate-900 shadow-xs"
               : "text-slate-600 hover:text-slate-900"
           }`}
@@ -242,7 +251,7 @@ export function RuleSelector({
           type="button"
           onClick={() => setSourceTab("template")}
           className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-            sourceTab === "template"
+            activeSourceTab === "template"
               ? "bg-white text-indigo-700 shadow-xs"
               : "text-slate-600 hover:text-slate-900"
           }`}
@@ -255,7 +264,7 @@ export function RuleSelector({
         </button>
       </div>
 
-      {sourceTab === "template" ? (
+      {activeSourceTab === "template" ? (
         <div className="space-y-3">
           {!templateAnalysis ? (
             <div
@@ -280,7 +289,7 @@ export function RuleSelector({
                 <>
                   <Loader2 className="h-7 w-7 animate-spin text-indigo-600" />
                   <p className="mt-2.5 text-xs font-semibold text-slate-800">
-                    Menganalisis struktur & format templat...
+                    Menganalisis struktur & format template...
                   </p>
                   <p className="mt-0.5 text-[11px] text-slate-500">
                     Mendeteksi margin, font, hierarki bab, tabel, sekaligus auto-correct kekeliruan.
@@ -290,10 +299,10 @@ export function RuleSelector({
                 <>
                   <FileUp className="h-7 w-7 text-indigo-600" />
                   <p className="mt-2.5 text-xs font-semibold text-slate-800">
-                    Upload contoh templat `.docx` kamu di sini
+                    Upload contoh template .docx kamu di sini
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    Sistem otomatis meniru formatnya persis & memperbaiki ketidakkonsistenan di dalam templat.
+                    Sistem otomatis meniru formatnya persis & memperbaiki ketidakkonsistenan di dalam template.
                   </p>
                 </>
               )}
@@ -325,7 +334,7 @@ export function RuleSelector({
                             : "bg-rose-100 text-rose-800"
                       }`}
                     >
-                      Konsistensi Templat {templateAnalysis.templateScore}/100
+                      Konsistensi Template {templateAnalysis.templateScore}/100
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-slate-600">
@@ -346,7 +355,7 @@ export function RuleSelector({
                 <button
                   type="button"
                   onClick={() => onClearTemplate?.()}
-                  title="Hapus templat"
+                  title="Hapus template"
                   className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-white hover:text-rose-600"
                 >
                   <X className="h-4 w-4" />
@@ -374,11 +383,20 @@ export function RuleSelector({
                   </span>
                 )}
                 <span className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 ring-1 ring-slate-200">
-                  <span
-                    className="h-2.5 w-2.5 rounded-xs border border-slate-300"
-                    style={{ backgroundColor: `#${templateAnalysis.summary.sampleTableHeaderFill}` }}
-                  />
-                  Tabel #{templateAnalysis.summary.sampleTableHeaderFill}
+                  {templateAnalysis.summary.sampleTableHeaderFill.toLowerCase() === "none" ? (
+                    <>
+                      <span className="h-2.5 w-2.5 rounded-xs border border-slate-300 bg-white" />
+                      <span>Tabel polos (tanpa warna header)</span>
+                    </>
+                  ) : (
+                    <>
+                      <span
+                        className="h-2.5 w-2.5 rounded-xs border border-slate-300"
+                        style={{ backgroundColor: `#${templateAnalysis.summary.sampleTableHeaderFill}` }}
+                      />
+                      <span>Tabel #{templateAnalysis.summary.sampleTableHeaderFill}</span>
+                    </>
+                  )}
                 </span>
               </div>
 
@@ -386,17 +404,17 @@ export function RuleSelector({
               {templateAnalysis.corrections.length === 0 ? (
                 <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] font-medium text-emerald-800">
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                  <span>Templat sudah konsisten — tidak ditemukan kekeliruan internal.</span>
+                  <span>Template sudah konsisten — tidak ditemukan kekeliruan internal.</span>
                 </div>
               ) : (
                 <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50/90 p-2.5">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
                     <span>
-                      {templateAnalysis.corrections.length} Ketidakkonsistenan Templat Di-Auto-Correct:
+                      {templateAnalysis.corrections.length} Ketidakkonsistenan Template Di-Auto-Correct:
                     </span>
                   </div>
-                  <ul className="max-h-36 space-y-1 overflow-y-auto pr-1 text-[11px] text-amber-950">
+                  <ul className="max-h-36 space-y-1 overflow-y-auto pr-2.5 [scrollbar-gutter:stable] text-[11px] text-amber-950">
                     {templateAnalysis.corrections.map((corr, idx) => (
                       <li key={idx} className="rounded-md bg-white/80 px-2 py-1 ring-1 ring-amber-200/70">
                         <span className="font-semibold">{corr.field}:</span> {corr.issue}{" "}
@@ -413,7 +431,7 @@ export function RuleSelector({
                   onClick={() => selectPreset(templateAnalysis.rule)}
                   className="w-full rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
                 >
-                  Aktifkan Lagi Aturan Templat Ini
+                  Aktifkan Lagi Aturan Template Ini
                 </button>
               )}
 
@@ -436,7 +454,7 @@ export function RuleSelector({
                   ) : (
                     <Download className="h-3.5 w-3.5" />
                   )}
-                  Unduh Templat Bersih
+                  Unduh Template Bersih
                 </button>
                 <button
                   type="button"
@@ -453,7 +471,7 @@ export function RuleSelector({
                   onClick={() => templateInputRef.current?.click()}
                   className="ml-auto text-[11px] font-medium text-indigo-700 hover:underline"
                 >
-                  Ganti Templat
+                  Ganti Template
                 </button>
                 <input
                   ref={templateInputRef}
@@ -478,18 +496,20 @@ export function RuleSelector({
       ) : (
         <>
           {/* Filter Kategori */}
-          <div className="mb-3 flex flex-wrap gap-1.5">
+          <div className="mb-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Filter kategori preset">
             {CATEGORIES.map((cat) => {
               const active = category === cat;
               return (
                 <button
                   key={cat}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => setCategory(cat)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                     active
                       ? "bg-slate-900 text-white"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                   }`}
                 >
                   {cat}
@@ -499,7 +519,7 @@ export function RuleSelector({
           </div>
 
           {/* Daftar Preset */}
-          <div className="grid max-h-85 gap-2 overflow-y-auto pr-1">
+          <div className="grid max-h-96 gap-2 overflow-y-auto overflow-x-hidden pr-3 [scrollbar-gutter:stable]">
             {filteredPresets.length === 0 ? (
               <p className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
                 Belum ada preset tersimpan. Klik <strong>Atur Manual</strong> atau unggah contoh di tab{" "}
@@ -516,48 +536,58 @@ export function RuleSelector({
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") selectPreset(preset);
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        selectPreset(preset);
+                      }
                     }}
-                    className={`flex cursor-pointer items-start justify-between rounded-xl border p-3 text-left transition ${
+                    className={`flex min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3.5 py-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                       active
-                        ? "border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600"
+                        ? "border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-600"
                         : "border-slate-200 hover:border-slate-300 hover:bg-slate-50"
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <p className="truncate text-sm font-semibold text-slate-900">{preset.name}</p>
+                    <div className="min-w-0 flex-1 pr-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <p className="whitespace-normal break-words text-sm font-semibold leading-snug text-slate-900">
+                          {preset.name}
+                        </p>
                         {preset.badge && (
                           <span
                             className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                              active ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-600"
+                              active ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700"
                             }`}
                           >
                             {preset.badge}
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-xs text-slate-600">{preset.description}</p>
+                      <p className="mt-1 whitespace-normal break-words text-xs leading-relaxed text-slate-600">
+                        {preset.description}
+                      </p>
                     </div>
 
-                    <div className="ml-2 flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                       {isUserSaved && (
                         <button
                           type="button"
                           title="Hapus preset"
+                          aria-label={`Hapus preset ${preset.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleDeleteCustom(preset.id);
                           }}
-                          className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
-                      {active && (
+                      {active ? (
                         <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-white">
                           <Check className="h-3.5 w-3.5" />
                         </span>
+                      ) : (
+                        <span className="h-5 w-5" aria-hidden="true" />
                       )}
                     </div>
                   </div>
@@ -566,8 +596,8 @@ export function RuleSelector({
             )}
           </div>
 
-          <p className="mt-2.5 text-[11px] text-slate-500">
-            Preset kampus bersifat acuan umum; sesuaikan kembali dengan pedoman resmi kampus/penerbit lewat{" "}
+          <p className="mt-2.5 text-[11px] leading-relaxed text-slate-500">
+            Pilih preset akademis, jurnal, atau umum sesuai panduan; sesuaikan detailnya lewat{" "}
             <strong>Atur Manual</strong> atau <strong>Ikuti Template (.docx)</strong>.
           </p>
         </>

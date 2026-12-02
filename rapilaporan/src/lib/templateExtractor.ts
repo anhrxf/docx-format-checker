@@ -9,6 +9,7 @@ import { classifyDocumentBlocks, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE } fro
 import { auditDocx, getBodyChildren, getEffectiveRunProps } from "./docxEngine";
 import {
   W_NS,
+  computeLineSpacingFromElement,
   findDirectChild,
   findDirectChildren,
   getParagraphText,
@@ -203,15 +204,13 @@ function getEffectiveParagraphProps(
   const jc = rawJc ?? "left";
 
   const spacing = pPr ? findDirectChild(pPr, "spacing") : null;
-  const lineRaw = getWAttr(spacing, "line");
-  const lineRule = getWAttr(spacing, "lineRule") ?? "auto";
-  let lineSpacing =
-    resolveStyleProp(styleCtx, pStyleVal, "lineSpacing") ?? styleCtx.defaultLineSpacing;
-  if (lineRaw && Number(lineRaw) > 0 && (lineRule === "auto" || !getWAttr(spacing, "lineRule"))) {
-    lineSpacing = snapLineSpacing(Number(lineRaw) / 240);
-  } else if (lineRaw && Number(lineRaw) > 0 && lineRule === "exact") {
-    lineSpacing = snapLineSpacing(Number(lineRaw) / 240);
-  }
+  const effSizePt =
+    resolveStyleProp(styleCtx, pStyleVal, "sizePt") ?? styleCtx.defaultSizePt ?? 12;
+  const computedLine = computeLineSpacingFromElement(spacing, effSizePt);
+  const lineSpacing =
+    computedLine !== undefined
+      ? snapLineSpacing(computedLine)
+      : (resolveStyleProp(styleCtx, pStyleVal, "lineSpacing") ?? styleCtx.defaultLineSpacing);
 
   const afterRaw = getWAttr(spacing, "after");
   const afterAuto = getWAttr(spacing, "afterAutospacing");
@@ -228,8 +227,8 @@ function getEffectiveParagraphProps(
   const hangingAttr = getWAttr(ind, "hanging");
   const hasTabIndent = hasLeadingIndentTab(p);
   let firstLineCm = 0;
-  if (firstLineAttr !== null && Number(firstLineAttr) > 0) {
-    if (getWAttr(ind, "firstLine")) {
+  if (firstLineAttr !== null && Number.isFinite(Number(firstLineAttr)) && Number(firstLineAttr) >= 0) {
+    if (getWAttr(ind, "firstLine") !== null) {
       firstLineCm = roundCmFromTwip(Number(firstLineAttr));
     } else {
       firstLineCm = roundCmFromTwip((Number(firstLineAttr) / 100) * 240);
@@ -383,7 +382,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
 
   const docEntry = zip.file("word/document.xml");
   if (!docEntry) {
-    throw new Error("File templat .docx tidak valid: word/document.xml tidak ditemukan.");
+    throw new Error("File template .docx tidak valid: word/document.xml tidak ditemukan.");
   }
 
   const parser = new DOMParser();
@@ -396,6 +395,11 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   const numberingDoc = numberingEntry
     ? parser.parseFromString(await numberingEntry.async("string"), "application/xml")
     : null;
+  const themeEntry = zip.file("word/theme/theme1.xml");
+  const themeDoc = themeEntry
+    ? parser.parseFromString(await themeEntry.async("string"), "application/xml")
+    : null;
+  const styleCtx = parseStylesContext(stylesDoc, themeDoc);
 
   const detectedHeadersFooters = Object.keys(zip.files).some((name) =>
     /^word\/(?:header|footer)\d*\.xml$/i.test(name)
@@ -406,7 +410,6 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     throw new Error("Struktur word/document.xml tidak memiliki elemen <w:body>.");
   }
 
-  const styleCtx = parseStylesContext(stylesDoc);
   const bulletNumKeys = parseBulletNumKeys(numberingDoc);
   const bodyChildren = getBodyChildren(body);
   const corrections: TemplateCorrectionItem[] = [];
@@ -447,7 +450,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   if ((paperMode.distinctValues.length ?? 0) > 1) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Ukuran Kertas Antar-Section",
-      issue: `Templat mencampur ${paperMode.distinctValues.map((d) => d.value).join(" dan ")} antar-section.`,
+      issue: `Template mencampur ${paperMode.distinctValues.map((d) => d.value).join(" dan ")} antar-section.`,
       resolution: `Disatukan mengikuti section konten utama (${chosenPaperSpec.paperLabel}).`,
     });
   }
@@ -475,7 +478,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   if ((marginSignatureMode.distinctValues.length ?? 0) > 1) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Margin Antar-Section",
-      issue: `Ditemukan ${marginSignatureMode.distinctValues.length} kombinasi margin berbeda pada section templat.`,
+      issue: `Ditemukan ${marginSignatureMode.distinctValues.length} kombinasi margin berbeda pada section template.`,
       resolution: `Menggunakan margin konten mayoritas (Atas ${marginsCm.top}, Kiri ${marginsCm.left}, Bawah ${marginsCm.bottom}, Kanan ${marginsCm.right} cm).`,
     });
   }
@@ -486,7 +489,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       marginsCm[key] = Math.min(6.0, Math.max(1.5, orig));
       addCorrectionUnique(corrections, seenFields, {
         field: `Margin Ekstrem (${key})`,
-        issue: `Margin ${key} templat tercatat tidak wajar (${orig} cm).`,
+        issue: `Margin ${key} template tercatat tidak wajar (${orig} cm).`,
         resolution: `Dinormalisasi ke ${marginsCm[key]} cm agar tetap aman dicetak.`,
       });
     }
@@ -519,6 +522,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     spaceAfterPt: styleCtx.defaultSpaceAfterPt || 0,
     justifyBody: true,
     firstLineIndentCm: 0,
+    abstractNoIndent: true,
     headings: {
       h1Pt: Math.max(12, styleCtx.defaultSizePt || 12),
       h2Pt: styleCtx.defaultSizePt || 12,
@@ -551,10 +555,27 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   const subheadingBodyLefts: Array<{ value: number; weight: number }> = [];
   const firstAfterHeadingIndents: boolean[] = [];
   const subsequentBodyIndents: boolean[] = [];
+  const META_INSTRUCTION_H1_RE =
+    /^(?:KETENTUAN\s+PENULISAN|CATATAN\s+PENTING|PETUNJUK\s+(?:PENGISIAN|PENULISAN)|ATURAN\s+PENULISAN)\b/i;
+  const contentBlocks: typeof blocks = [];
+  let skippingMetaZone = false;
+  for (const blk of blocks) {
+    if (blk.role === "h1") {
+      if (META_INSTRUCTION_H1_RE.test(blk.text)) {
+        skippingMetaZone = true;
+        continue;
+      }
+      skippingMetaZone = false;
+    } else if (skippingMetaZone) {
+      continue;
+    }
+    contentBlocks.push(blk);
+  }
+
   let currentHeadingDepth = 0;
   let prevWasHeading = false;
 
-  for (const blk of blocks) {
+  for (const blk of contentBlocks) {
     if (blk.role === "h1") {
       currentHeadingDepth = 1;
       prevWasHeading = true;
@@ -648,13 +669,13 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       .join(", ");
     addCorrectionUnique(corrections, seenFields, {
       field: "Font Paragraf Campuran",
-      issue: `Templat mencampur font (${fontFamily} ${(fontMode.topShare * 100).toFixed(0)}%, serta ${minorFonts}).`,
-      resolution: `Diseragamkan ke font dominan templat: ${fontFamily}.`,
+      issue: `Template mencampur font (${fontFamily} ${(fontMode.topShare * 100).toFixed(0)}%, serta ${minorFonts}).`,
+      resolution: `Diseragamkan ke font dominan template: ${fontFamily}.`,
     });
   } else if (hasThemeFontNoise) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Theme Font Override",
-      issue: "Sebagian teks templat masih terikat Theme Font Office (+Body/+Headings).",
+      issue: "Sebagian teks template masih terikat Theme Font Office (+Body/+Headings).",
       resolution: `Dikunci eksplisit ke ${fontFamily} ${fontSizePt} pt agar konsisten di semua perangkat.`,
     });
   }
@@ -709,7 +730,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
             ).toFixed(0)}%).`,
       resolution: justifyBody
         ? "Dipilih Justify (rata kanan-kiri) sesuai pola utama laporan."
-        : "Dipilih rata kiri (Align Left) mengikuti mayoritas templat.",
+        : "Dipilih rata kiri (Align Left) mengikuti mayoritas template.",
     });
   }
 
@@ -740,7 +761,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   } else if (indentedRatio > 0.08 && spaceAfterPt >= 6) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Campuran Block & Indentasi",
-      issue: `Templat memakai spasi antar-paragraf (${spaceAfterPt} pt), namun ${longIndentedCount} paragraf tetap memakai indentasi awal.`,
+      issue: `Template memakai spasi antar-paragraf (${spaceAfterPt} pt), namun ${longIndentedCount} paragraf tetap memakai indentasi awal.`,
       resolution: "Diseragamkan ke gaya paragraf blok (0 cm indent) agar rapi.",
     });
   }
@@ -753,11 +774,11 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     });
   }
 
-  // 4. Analyze headings H1, H2, H3, H4
-  const h1Blocks = blocks.filter((b) => b.role === "h1");
-  const h2Blocks = blocks.filter((b) => b.role === "h2");
-  const h3Blocks = blocks.filter((b) => b.role === "h3");
-  const h4Blocks = blocks.filter((b) => b.role === "h4");
+  // 4. Analyze headings H1, H2, H3, H4 (excluding trailing meta instructions)
+  const h1Blocks = contentBlocks.filter((b) => b.role === "h1");
+  const h2Blocks = contentBlocks.filter((b) => b.role === "h2");
+  const h3Blocks = contentBlocks.filter((b) => b.role === "h3");
+  const h4Blocks = contentBlocks.filter((b) => b.role === "h4");
 
   const collectHeadingSizes = (hBlocks: typeof blocks): Array<{ value: number; weight: number }> => {
     const votes: Array<{ value: number; weight: number }> = [];
@@ -942,10 +963,11 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       Boolean(prev && hasExplicitPageBreak(prev.el));
   }
 
-  // 6. Table header shading & font size
-  const tableBlocks = blocks.filter((b) => b.role === "table");
+  // 6. Table header shading, border style & font size (skip cover tables & meta instructions)
+  const tableBlocks = contentBlocks.filter((b) => b.role === "table");
   const headerFillVotes: Array<{ value: string; weight: number }> = [];
   const tableSizeVotes: Array<{ value: number; weight: number }> = [];
+  let apaHorizBorderTables = 0;
   for (const tblBlk of tableBlocks) {
     const rows = findDirectChildren(tblBlk.el, "tr");
     if (rows.length === 0) continue;
@@ -954,10 +976,31 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       const tcPr = findDirectChild(tc, "tcPr");
       const shd = tcPr ? findDirectChild(tcPr, "shd") : null;
       const fill = (getWAttr(shd, "fill") ?? "").toUpperCase();
-      if (fill && fill !== "AUTO" && fill !== "CLEAR" && fill !== "FFFFFF") {
+      if (fill && fill !== "AUTO" && fill !== "CLEAR" && fill !== "FFFFFF" && fill !== "NONE") {
         headerFillVotes.push({ value: fill, weight: 1 });
+      } else {
+        headerFillVotes.push({ value: "none", weight: 1 });
       }
     }
+    let hasHoriz = false;
+    let hasVert = false;
+    for (const tr of rows) {
+      for (const tc of findDirectChildren(tr, "tc")) {
+        const tcPr = findDirectChild(tc, "tcPr");
+        const tcb = tcPr ? findDirectChild(tcPr, "tcBorders") : null;
+        if (!tcb) continue;
+        for (const s of ["top", "bottom", "insideH"]) {
+          const v = getWAttr(findDirectChild(tcb, s), "val");
+          if (v && v !== "none" && v !== "nil") hasHoriz = true;
+        }
+        for (const s of ["left", "right", "insideV"]) {
+          const v = getWAttr(findDirectChild(tcb, s), "val");
+          if (v && v !== "none" && v !== "nil") hasVert = true;
+        }
+      }
+    }
+    if (hasHoriz && !hasVert) apaHorizBorderTables++;
+
     const ps = tblBlk.el.getElementsByTagNameNS(W_NS, "p");
     for (let i = 0; i < ps.length; i++) {
       const pStyle = getParagraphPStyleVal(ps[i]);
@@ -969,20 +1012,44 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     }
   }
   const fillMode = weightedMode(headerFillVotes);
-  const headerFill = fillMode.value ?? "EAEAEA";
+  const tableBorderStyle: "grid" | "apa-horizontal" | undefined =
+    tableBlocks.length > 0 && apaHorizBorderTables >= Math.ceil(tableBlocks.length / 2)
+      ? "apa-horizontal"
+      : undefined;
+  const headerFill =
+    fillMode.value ?? (tableBorderStyle === "apa-horizontal" ? "none" : "EAEAEA");
+  const headerFillResolutionLabel =
+    headerFill.toLowerCase() === "none" ? "tanpa warna header (polos)" : `#${headerFill}`;
+  if (tableBlocks.length >= 2 && fillMode.distinctValues.length > 1 && fillMode.topShare < 0.85) {
+    addCorrectionUnique(corrections, seenFields, {
+      field: "Warna Header Tabel Beragam",
+      issue: `Tabel data pada template memiliki variasi shading baris header (${fillMode.distinctValues
+        .slice(0, 3)
+        .map((d) => (d.value.toLowerCase() === "none" ? "polos" : `#${d.value}`))
+        .join(", ")}).`,
+      resolution: `Seluruh tabel diseragamkan ke ${headerFillResolutionLabel}.`,
+    });
+  }
   const tableFontSizePt =
     weightedMode(tableSizeVotes).value ?? (fontSizePt >= 12 ? 10 : Math.max(9, fontSizePt - 1));
 
-  if ((fillMode.distinctValues.length ?? 0) > 1) {
-    addCorrectionUnique(corrections, seenFields, {
-      field: "Warna Header Tabel Tidak Seragam",
-      issue: `Tabel menggunakan beberapa warna header berbeda (#${fillMode.distinctValues
-        .slice(0, 3)
-        .map((d) => d.value)
-        .join(", #")}).`,
-      resolution: `Seluruh tabel diseragamkan memakai warna header #${headerFill}.`,
-    });
-  }
+  const h3Italic =
+    resolveStyleProp(styleCtx, "Heading3", "italic") === true ||
+    (h3Blocks.length > 0 &&
+      h3Blocks.every((b) => resolveStyleProp(styleCtx, b.pStyleVal, "italic") === true));
+  const abstractBodyBlks = blocks.filter(
+    (b) => b.role === "abstract-body" && !/^Keywords\s*:/i.test(b.text)
+  );
+  const abstractNoIndent =
+    abstractBodyBlks.length > 0 &&
+    abstractBodyBlks.every(
+      (b) => getEffectiveParagraphProps(b.el, b.pStyleVal, styleCtx).firstLineCm <= 0.1
+    );
+  const hasApaCaptionStyle =
+    tableBorderStyle === "apa-horizontal" ||
+    blocks.some((b) => b.role === "apa-caption-title" || b.role === "apa-note") ||
+    (!justifyBody &&
+      blocks.some((c) => c.role === "caption" && /^(?:Table|Figure)\s+\d+\s*$/i.test(c.text)));
 
   // 7. Caption font size
   const captionBlocks = blocks.filter((b) => b.role === "caption");
@@ -1016,6 +1083,8 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     justifyBody,
     firstLineIndentCm,
     ...(noFirstLineIndentAfterHeading ? { noFirstLineIndentAfterHeading: true } : {}),
+    ...(abstractNoIndent ? { abstractNoIndent: true } : {}),
+    ...(hasApaCaptionStyle ? { captionStyle: "apa" as const } : {}),
     hasCoverPage,
     headings: {
       h1Pt,
@@ -1024,6 +1093,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       h1Center,
       h1Uppercase,
       h1Bold,
+      ...(h3Italic ? { h3Italic: true } : {}),
       h1PageBreak,
       ...(h1Color ? { h1Color } : {}),
       indentSubheadings,
@@ -1038,6 +1108,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     table: {
       fontSizePt: tableFontSizePt,
       headerFill,
+      ...(tableBorderStyle ? { borderStyle: tableBorderStyle } : {}),
     },
     caption: {
       fontSizePt: captionFontSizePt,
@@ -1083,11 +1154,11 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       }
     } else if (
       (issue.category === "alignment" || issue.category === "spacing") &&
-      !seenFields.has("Perataan & Spasi Templat") &&
+      !seenFields.has("Perataan & Spasi Template") &&
       !seenFields.has("Perataan Paragraf Isi")
     ) {
       addCorrectionUnique(corrections, seenFields, {
-        field: "Perataan & Spasi Templat",
+        field: "Perataan & Spasi Template",
         issue: issue.title,
         resolution: `Paragraf narasi diseragamkan ke spasi ${lineSpacing}x, indent ${firstLineIndentCm} cm.`,
       });
@@ -1107,7 +1178,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       addCorrectionUnique(corrections, seenFields, {
         field: issue.title,
         issue: issue.detail,
-        resolution: "Disesuaikan otomatis ke aturan utama templat saat Auto-Fix.",
+        resolution: "Disesuaikan otomatis ke aturan utama template saat Auto-Fix.",
       });
     }
   }

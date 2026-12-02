@@ -228,6 +228,18 @@ export function sortChildrenBySequence(parent: Element, sequence: string[]): voi
   }
 }
 
+export function isHyperlinkRun(r: Element): boolean {
+  let curr: Node | null = r.parentNode;
+  while (curr && curr.nodeType === 1) {
+    if ((curr as Element).localName === "hyperlink") return true;
+    curr = curr.parentNode;
+  }
+  const rPr = findDirectChild(r, "rPr");
+  const rStyle = rPr ? findDirectChild(rPr, "rStyle") : null;
+  const rStyleVal = getWAttr(rStyle, "val") ?? "";
+  return /hyperlink/i.test(rStyleVal);
+}
+
 export function clearRunStyleOverrides(p: Element): void {
   const propsToClear = [
     "rFonts",
@@ -247,6 +259,7 @@ export function clearRunStyleOverrides(p: Element): void {
   const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
   if (pPrRPr) targets.push(pPrRPr);
   for (const r of getParagraphVisibleRuns(p)) {
+    if (isHyperlinkRun(r)) continue;
     const rPr = findDirectChild(r, "rPr");
     if (rPr) targets.push(rPr);
   }
@@ -388,6 +401,10 @@ export function preserveAllWhitespaceInDoc(doc: Document): void {
   const tNodes = doc.getElementsByTagNameNS(W_NS, "t");
   for (let i = 0; i < tNodes.length; i++) {
     ensureXmlSpacePreserve(tNodes[i]);
+  }
+  const instrNodes = doc.getElementsByTagNameNS(W_NS, "instrText");
+  for (let i = 0; i < instrNodes.length; i++) {
+    ensureXmlSpacePreserve(instrNodes[i]);
   }
 }
 
@@ -886,6 +903,7 @@ export function applyRunFormatting(
 ): void {
   const runs = getParagraphVisibleRuns(p);
   for (const r of runs) {
+    const isLink = isHyperlinkRun(r);
     const rPr = getOrCreateFirstChild(doc, r, "rPr");
 
     const rFonts = getOrCreateOrderedChild(doc, rPr, "rFonts", RPR_SEQUENCE);
@@ -902,45 +920,122 @@ export function applyRunFormatting(
       setWAttr(szCs, "val", String(opts.sizeHalfPt));
     }
 
-    if (opts.color !== undefined) {
+    if (opts.color !== undefined && !isLink) {
       const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
       clearThemeColorAttrs(color);
       setWAttr(color, "val", opts.color);
     }
 
-    if (opts.bold === true) {
-      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-      removeWAttr(b, "val");
-      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-      removeWAttr(bCs, "val");
-    } else if (opts.bold === false) {
-      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-      setWAttr(b, "val", "0");
-      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-      setWAttr(bCs, "val", "0");
-    }
+    if (!isLink) {
+      if (opts.bold === true) {
+        const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+        removeWAttr(b, "val");
+        const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+        removeWAttr(bCs, "val");
+      } else if (opts.bold === false) {
+        const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+        setWAttr(b, "val", "0");
+        const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+        setWAttr(bCs, "val", "0");
+      }
 
-    if (opts.italic === true) {
-      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-      removeWAttr(it, "val");
-      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-      removeWAttr(itCs, "val");
-    } else if (opts.italic === false) {
-      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-      setWAttr(it, "val", "0");
-      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-      setWAttr(itCs, "val", "0");
-    }
+      if (opts.italic === true) {
+        const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+        removeWAttr(it, "val");
+        const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+        removeWAttr(itCs, "val");
+      } else if (opts.italic === false) {
+        const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+        setWAttr(it, "val", "0");
+        const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+        setWAttr(itCs, "val", "0");
+      }
 
-    if (opts.caps === true) {
-      const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
-      removeWAttr(caps, "val");
-    } else if (opts.caps === false) {
-      removeDirectChildren(rPr, "caps");
+      if (opts.caps === true) {
+        const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
+        removeWAttr(caps, "val");
+      } else if (opts.caps === false) {
+        removeDirectChildren(rPr, "caps");
+      }
     }
 
     removeDirectChildren(rPr, "highlight");
     removeDirectChildren(rPr, "shd");
+  }
+}
+
+export function applyPrefixItalicFormatting(
+  doc: Document,
+  p: Element,
+  prefixRe: RegExp
+): void {
+  const fullText = getParagraphVisibleRuns(p)
+    .map((r) => getRunText(r))
+    .join("");
+  const match = prefixRe.exec(fullText);
+  if (!match) return;
+  const prefixLen = match[0].length;
+  if (prefixLen <= 0) return;
+
+  const setRunItalic = (r: Element, italic: boolean) => {
+    const rPr = getOrCreateFirstChild(doc, r, "rPr");
+    const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+    const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+    if (italic) {
+      removeWAttr(it, "val");
+      removeWAttr(itCs, "val");
+    } else {
+      setWAttr(it, "val", "0");
+      setWAttr(itCs, "val", "0");
+    }
+  };
+
+  let offset = 0;
+  const runs = [...getParagraphVisibleRuns(p)];
+  for (const r of runs) {
+    if (isHyperlinkRun(r)) {
+      offset += getRunText(r).length;
+      continue;
+    }
+    const rText = getRunText(r);
+    if (!rText) continue;
+    const endOffset = offset + rText.length;
+
+    if (endOffset <= prefixLen) {
+      setRunItalic(r, true);
+    } else if (offset >= prefixLen) {
+      setRunItalic(r, false);
+    } else {
+      const splitAt = prefixLen - offset;
+      const beforeStr = rText.slice(0, splitAt);
+      const afterStr = rText.slice(splitAt);
+      const origRPr = findDirectChild(r, "rPr");
+      const tEls = findDirectChildren(r, "t");
+      for (const oldT of tEls) r.removeChild(oldT);
+      const beforeT = doc.createElementNS(W_NS, "w:t");
+      beforeT.textContent = beforeStr;
+      if (/^\s|\s$/.test(beforeStr)) {
+        beforeT.setAttributeNS(XML_NS, "xml:space", "preserve");
+      }
+      r.appendChild(beforeT);
+      setRunItalic(r, true);
+
+      if (afterStr.length > 0 && r.parentNode) {
+        const afterRun = doc.createElementNS(W_NS, "w:r");
+        if (origRPr) {
+          afterRun.appendChild(origRPr.cloneNode(true));
+        }
+        const afterT = doc.createElementNS(W_NS, "w:t");
+        afterT.textContent = afterStr;
+        if (/^\s|\s$/.test(afterStr)) {
+          afterT.setAttributeNS(XML_NS, "xml:space", "preserve");
+        }
+        afterRun.appendChild(afterT);
+        setRunItalic(afterRun, false);
+        r.parentNode.insertBefore(afterRun, r.nextSibling);
+      }
+    }
+    offset = endOffset;
   }
 }
 
@@ -984,9 +1079,11 @@ export interface StyleEntry {
   sizePt?: number;
   color?: string;
   bold?: boolean;
+  italic?: boolean;
   caps?: boolean;
   jc?: string;
   lineSpacing?: number;
+  spaceBeforePt?: number;
   spaceAfterPt?: number;
   firstLineCm?: number;
   leftIndTwip?: number;
@@ -998,18 +1095,79 @@ export interface ResolvedStyleContext {
   defaultSizePt: number;
   defaultLineSpacing: number;
   defaultSpaceAfterPt: number;
+  defaultParagraphStyleId: string;
   styles: Map<string, StyleEntry>;
 }
 
-export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleContext {
-  let defaultFont = "Calibri";
+const DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+function parseThemeFonts(themeDoc: Document | null | undefined): {
+  major?: string;
+  minor?: string;
+} {
+  if (!themeDoc) return {};
+  const extractLatin = (tag: "majorFont" | "minorFont"): string | undefined => {
+    const node = themeDoc.getElementsByTagNameNS(DRAWINGML_NS, tag)[0];
+    if (!node) return undefined;
+    const latin = node.getElementsByTagNameNS(DRAWINGML_NS, "latin")[0];
+    const tf = latin?.getAttribute("typeface")?.trim();
+    return tf || undefined;
+  };
+  return {
+    major: extractLatin("majorFont"),
+    minor: extractLatin("minorFont"),
+  };
+}
+
+function resolveThemeFontAttr(
+  rf: Element | null,
+  themeFonts: { major?: string; minor?: string }
+): string | undefined {
+  if (!rf) return undefined;
+  const explicit = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi");
+  if (explicit) return explicit;
+  const themeAttr = (getWAttr(rf, "asciiTheme") ?? getWAttr(rf, "hAnsiTheme") ?? "").toLowerCase();
+  if (themeAttr.startsWith("major") && themeFonts.major) return themeFonts.major;
+  if (themeAttr.startsWith("minor") && themeFonts.minor) return themeFonts.minor;
+  return undefined;
+}
+
+export function computeLineSpacingFromElement(
+  sp: Element | null,
+  refSizePt: number
+): number | undefined {
+  if (!sp) return undefined;
+  const lineVal = Number(getWAttr(sp, "line") ?? 0);
+  if (!(lineVal > 0)) return undefined;
+  const lineRule = (getWAttr(sp, "lineRule") ?? "auto").toLowerCase();
+  if (lineRule === "exact" || lineRule === "atleast") {
+    const denom = Math.max(8, refSizePt) * 20;
+    return Number((lineVal / denom).toFixed(2));
+  }
+  return Number((lineVal / 240).toFixed(2));
+}
+
+export function parseStylesContext(
+  stylesDoc: Document | null,
+  themeDoc?: Document | null
+): ResolvedStyleContext {
+  const themeFonts = parseThemeFonts(themeDoc);
+  let defaultFont = themeFonts.minor ?? "Calibri";
   let defaultSizePt = 11;
   let defaultLineSpacing = 1.15;
   let defaultSpaceAfterPt = 0;
+  let defaultParagraphStyleId = "Normal";
   const styles = new Map<string, StyleEntry>();
 
   if (!stylesDoc) {
-    return { defaultFont, defaultSizePt, defaultLineSpacing, defaultSpaceAfterPt, styles };
+    return {
+      defaultFont,
+      defaultSizePt,
+      defaultLineSpacing,
+      defaultSpaceAfterPt,
+      defaultParagraphStyleId,
+      styles,
+    };
   }
 
   const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
@@ -1018,7 +1176,7 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
     const rPr = rPrDef ? findDirectChild(rPrDef, "rPr") : null;
     if (rPr) {
       const rf = findDirectChild(rPr, "rFonts");
-      const f = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi");
+      const f = resolveThemeFontAttr(rf, themeFonts);
       if (f) defaultFont = f;
       const sz = getWAttr(findDirectChild(rPr, "sz"), "val");
       if (sz && Number(sz) > 0) defaultSizePt = Number(sz) / 2;
@@ -1027,8 +1185,8 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
     const pPr = pPrDef ? findDirectChild(pPrDef, "pPr") : null;
     if (pPr) {
       const sp = findDirectChild(pPr, "spacing");
-      const line = Number(getWAttr(sp, "line") ?? 0);
-      if (line > 0) defaultLineSpacing = Number((line / 240).toFixed(2));
+      const ls = computeLineSpacingFromElement(sp, defaultSizePt);
+      if (ls !== undefined) defaultLineSpacing = ls;
       const aft = getWAttr(sp, "after");
       if (aft !== null && !Number.isNaN(Number(aft))) {
         defaultSpaceAfterPt = Number((Number(aft) / 20).toFixed(2));
@@ -1036,29 +1194,44 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
     }
   }
 
+  const isToggleOn = (el: Element | null): boolean | undefined => {
+    if (!el) return undefined;
+    const v = (getWAttr(el, "val") ?? "").toLowerCase();
+    return v !== "0" && v !== "false";
+  };
+
   const styleEls = stylesDoc.getElementsByTagNameNS(W_NS, "style");
   for (let i = 0; i < styleEls.length; i++) {
     const st = styleEls[i];
     const sid = getWAttr(st, "styleId");
     if (!sid) continue;
+    if (
+      getWAttr(st, "type") === "paragraph" &&
+      (getWAttr(st, "default") === "1" || getWAttr(st, "default") === "true")
+    ) {
+      defaultParagraphStyleId = sid;
+    }
     const basedOn = getWAttr(findDirectChild(st, "basedOn"), "val") ?? undefined;
     const pPr = findDirectChild(st, "pPr");
     const rPr = findDirectChild(st, "rPr");
 
     const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
-    const font = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi") ?? undefined;
+    const font = resolveThemeFontAttr(rf, themeFonts);
     const sz = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val");
     const sizePt = sz && Number(sz) > 0 ? Number(sz) / 2 : undefined;
     const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val") ?? undefined;
-    const bEl = rPr ? findDirectChild(rPr, "b") : null;
-    const bold = bEl ? getWAttr(bEl, "val") !== "0" : undefined;
-    const capsEl = rPr ? findDirectChild(rPr, "caps") : null;
-    const caps = capsEl ? getWAttr(capsEl, "val") !== "0" : undefined;
+    const bold = isToggleOn(rPr ? findDirectChild(rPr, "b") : null);
+    const italic = isToggleOn(rPr ? findDirectChild(rPr, "i") : null);
+    const caps = isToggleOn(rPr ? findDirectChild(rPr, "caps") : null);
 
     const jc = getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val") ?? undefined;
     const sp = pPr ? findDirectChild(pPr, "spacing") : null;
-    const lineVal = Number(getWAttr(sp, "line") ?? 0);
-    const lineSpacing = lineVal > 0 ? Number((lineVal / 240).toFixed(2)) : undefined;
+    const lineSpacing = computeLineSpacingFromElement(sp, sizePt ?? defaultSizePt);
+    const befAttr = getWAttr(sp, "before");
+    const spaceBeforePt =
+      befAttr !== null && !Number.isNaN(Number(befAttr))
+        ? Number((Number(befAttr) / 20).toFixed(2))
+        : undefined;
     const aftAttr = getWAttr(sp, "after");
     const spaceAfterPt =
       aftAttr !== null && !Number.isNaN(Number(aftAttr))
@@ -1085,9 +1258,11 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
       sizePt,
       color: col,
       bold,
+      italic,
       caps,
       jc,
       lineSpacing,
+      spaceBeforePt,
       spaceAfterPt,
       firstLineCm,
       leftIndTwip,
@@ -1095,13 +1270,20 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
     });
   }
 
-  const normal = styles.get("Normal");
+  const normal = styles.get(defaultParagraphStyleId) ?? styles.get("Normal");
   if (normal?.font) defaultFont = normal.font;
   if (normal?.sizePt) defaultSizePt = normal.sizePt;
   if (normal?.lineSpacing) defaultLineSpacing = normal.lineSpacing;
   if (normal?.spaceAfterPt !== undefined) defaultSpaceAfterPt = normal.spaceAfterPt;
 
-  return { defaultFont, defaultSizePt, defaultLineSpacing, defaultSpaceAfterPt, styles };
+  return {
+    defaultFont,
+    defaultSizePt,
+    defaultLineSpacing,
+    defaultSpaceAfterPt,
+    defaultParagraphStyleId,
+    styles,
+  };
 }
 
 export function resolveStyleProp<K extends keyof StyleEntry>(
@@ -1109,7 +1291,7 @@ export function resolveStyleProp<K extends keyof StyleEntry>(
   styleId: string | undefined,
   prop: K
 ): StyleEntry[K] | undefined {
-  let curr = styleId;
+  let curr: string | undefined = styleId && styleId.trim() ? styleId : ctx.defaultParagraphStyleId;
   const visited = new Set<string>();
   while (curr && !visited.has(curr)) {
     visited.add(curr);
