@@ -2,12 +2,15 @@ import { FormatRule } from "@/types/format";
 import {
   ResolvedStyleContext,
   findDirectChild,
+  findDirectChildren,
+  getActiveNumPrInfo,
   getParagraphText,
   getParagraphVisibleRuns,
   getRunText,
   getWAttr,
   hasExplicitPageBreak,
   hasParagraphDrawing,
+  hasParagraphExplicitBoldOff,
   hasParagraphSoftBreak,
   hasParagraphTab,
   isHiddenTocAnchor,
@@ -18,6 +21,7 @@ import {
 export type BlockRole =
   | "cover"
   | "cover-table"
+  | "layout-table"
   | "title-repeat"
   | "paper-header"
   | "abstract-heading"
@@ -34,6 +38,7 @@ export type BlockRole =
   | "caption-cont"
   | "signature"
   | "bibliography"
+  | "code"
   | "list"
   | "media"
   | "empty"
@@ -56,17 +61,20 @@ export interface ClassifiedBlock {
 
 const BAB_ONLY_RE = /^BAB\s+[IVX0-9]+\s*$/i;
 
+const TOP_LEVEL_ONLY_H1_RE =
+  /^(BAB\s+[IVX0-9]+\b|KATA PENGANTAR|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b)/i;
+
 const KNOWN_H1_RE =
-  /^(BAB\s+[IVX0-9]+\b|KATA PENGANTAR|LEMBAR PENGESAHAN|SURAT PERNYATAAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DAFTAR PUSTAKA|REFERENCES|WORKS CITED|BIBLIOGRAPHY|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|PENDAHULUAN|LATAR BELAKANG|TINJAUAN PUSTAKA|METODOLOGI(?:\s+PENELITIAN)?|HASIL DAN PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|RINGKASAN EKSEKUTIF|SYSTEM REQUEST)/i;
+  /^(BAB\s+[IVX0-9]+\b|KATA PENGANTAR|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|PENDAHULUAN|LATAR BELAKANG|TINJAUAN PUSTAKA|METODOLOGI(?:\s+PENELITIAN)?|HASIL DAN PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|RINGKASAN EKSEKUTIF|SYSTEM REQUEST)/i;
 
 const TOC_HEADING_RE =
   /^(DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS)\b/i;
 
 const BIB_HEADING_RE =
-  /^(DAFTAR PUSTAKA|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\b/i;
+  /^(?:(?:\d+|[IVX]+)\.?\s+)?(DAFTAR PUSTAKA|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
 
 const FRONT_MATTER_H1_RE =
-  /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|LEMBAR PENGESAHAN|SURAT PERNYATAAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN)\s*$/i;
+  /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN)\s*$/i;
 
 const STANDALONE_ABSTRACT_RE = /^(ABSTRAK|ABSTRACT)\s*:?\s*$/i;
 const INLINE_ABSTRACT_RE = /^(ABSTRAK|ABSTRACT|INDEX TERMS|KEYWORDS|KATA KUNCI)\s*[—:\-]/i;
@@ -77,7 +85,104 @@ const DATE_LINE_RE =
   /^\d{1,2}\s+(jan|feb|mar|apr|may|mei|jun|jul|aug|agu|sep|oct|okt|nov|dec|des)[a-z]*\s+\d{4}\b/i;
 const H4_TEXT_RE = /^\d+\.\d+\.\d+\.\d+\.?\s+\S/;
 const H3_TEXT_RE = /^(?:\d+|[A-Z])\.\d+\.\d+\.?\s+\S/;
-const H2_TEXT_RE = /^(?:\d+|[A-Z])\.\d+\.?\s+[A-Z0-9(\[]/;
+const H2_TEXT_RE = /^(?:\d+\.\d+\.?\s+[A-Z0-9(\[]|[A-Z]\.\d+\.?\s+\S)/;
+
+const MONOSPACE_FONT_RE =
+  /consolas|courier|menlo|monaco|fira\s*code|jetbrains\s*mono|lucida\s*console|dejavu\s*sans\s*mono|source\s*code/i;
+const CODE_STYLE_RE = /code|source|listing|preformatted|verbatim/i;
+const CODE_LINE_RE =
+  /^(?:--|\/\/|\/\*|\*\/|[)}];?$|#\s|CREATE\s+(?:DATABASE|TABLE|TRIGGER|VIEW|INDEX)\b|DROP\b|USE\s+\w+\s*;|ALTER\s+TABLE\b|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|SELECT\b|FROM\s+\w+|WHERE\b|(?:LEFT|RIGHT|INNER|OUTER)?\s*JOIN\b|GROUP\s+BY\b|ORDER\s+BY\b|HAVING\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|UNIQUE\s+KEY\b|CONSTRAINT\b|REFERENCES\s+\w+|BEGIN\s*$|END(?:\s+IF)?\s*(?:;|\/\/)?$|DECLARE\b|IF\s+[\w_.]+\s*[<>=]|ELSE\b|END\s+IF\b|CASE\b|WHEN\b|VALUES\s*\(|SIGNAL\s+SQLSTATE|START\s+TRANSACTION\s*;|COMMIT\s*;|ROLLBACK\s*;|DELIMITER\b|CHECK\s*\(|FOR\s+EACH\s+ROW\b)|[;{}]\s*$|\b(?:INT|TINYINT|BIGINT|VARCHAR|CHAR|DECIMAL|NUMERIC|DATE|DATETIME|TIMESTAMP|ENUM|BOOLEAN)\s*(?:\(|UNSIGNED|NOT\s+NULL|NULL)\b|\bENGINE\s*=|^\([^)]+\)\s*[,;]?$/i;
+
+function getParagraphShadingFill(pPr: Element | null): string {
+  if (!pPr) return "";
+  const shd = findDirectChild(pPr, "shd");
+  const fill = (getWAttr(shd, "fill") ?? "").toUpperCase();
+  if (!fill || fill === "AUTO" || fill === "FFFFFF" || fill === "CLEAR") {
+    return "";
+  }
+  return fill;
+}
+
+function isCodeParagraph(
+  el: Element,
+  pPr: Element | null,
+  pStyleVal: string,
+  txt: string,
+  styleCtx: ResolvedStyleContext,
+  prevWasCode: boolean
+): boolean {
+  if (!txt) return false;
+  if (CODE_STYLE_RE.test(pStyleVal)) return true;
+
+  const isStructuralHeading =
+    KNOWN_H1_RE.test(txt) ||
+    H2_TEXT_RE.test(txt) ||
+    H3_TEXT_RE.test(txt) ||
+    H4_TEXT_RE.test(txt) ||
+    isRealCaption(pStyleVal, txt);
+  if (isStructuralHeading && !/^REFERENCES\s+\S+/i.test(txt)) {
+    return false;
+  }
+
+  const runs = getParagraphVisibleRuns(el).filter(
+    (r) => getRunText(r).trim().length > 0
+  );
+  if (runs.length > 0) {
+    let monoChars = 0;
+    let totalChars = 0;
+    for (const r of runs) {
+      const t = getRunText(r).trim();
+      const rPr = findDirectChild(r, "rPr");
+      const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+      const fontName =
+        getWAttr(rf, "ascii") ??
+        getWAttr(rf, "hAnsi") ??
+        resolveStyleProp(styleCtx, pStyleVal, "font") ??
+        "";
+      totalChars += t.length;
+      if (MONOSPACE_FONT_RE.test(fontName)) monoChars += t.length;
+    }
+    if (totalChars > 0 && monoChars >= totalChars * 0.7) {
+      return true;
+    }
+  }
+
+  const shdFill = getParagraphShadingFill(pPr);
+  if (shdFill) {
+    if (CODE_LINE_RE.test(txt)) return true;
+    if (prevWasCode) return true;
+  }
+  return false;
+}
+
+function isBorderlessLayoutTable(tbl: Element, compactOnly = false): boolean {
+  const tblPr = findDirectChild(tbl, "tblPr");
+  const borders = tblPr ? findDirectChild(tblPr, "tblBorders") : null;
+  const rows = findDirectChildren(tbl, "tr");
+  if (rows.length === 0) return false;
+
+  if (borders) {
+    const sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
+    const allNone = sides.every((s) => {
+      const b = findDirectChild(borders, s);
+      const val = getWAttr(b, "val");
+      return !b || val === "none" || val === "nil";
+    });
+    if (allNone) {
+      const firstRowTcs = findDirectChildren(rows[0], "tc");
+      if (compactOnly && (rows.length > 6 || firstRowTcs.length > 3)) {
+        return false;
+      }
+      const firstHdrShd = firstRowTcs.some((tc) => {
+        const tcPr = findDirectChild(tc, "tcPr");
+        const fill = (getWAttr(tcPr ? findDirectChild(tcPr, "shd") : null, "fill") ?? "").toUpperCase();
+        return fill && fill !== "AUTO" && fill !== "FFFFFF" && fill !== "CLEAR";
+      });
+      if (!firstHdrShd) return true;
+    }
+  }
+  return false;
+}
 
 const TITLE_CASE_H1_WORDS = new Set([
   "introduction",
@@ -101,13 +206,19 @@ const TOC_DOTS_RE = /\.{3,}\s*([ivxlcdm]+|\d+)\s*$/i;
 const TOC_TAB_PAGE_RE = /\t\s*([ivxlcdm]+|\d+)\s*$/i;
 
 const SIGNATURE_RE =
-  /^(\[[^\]]+\],\s*\w+\s+\d{4}|[A-Z][a-z]+,\s+\w+\s+\d{4}|Penulis|Penyusun|Mahasiswa)\s*$/i;
+  /^(\[[^\]]+\],\s*\w+\s+\d{4}|[A-Z][a-z]+,\s+(?:\w+\s+\d{4}|\[[^\]]+\])|Penulis,?|Penyusun,?|Mahasiswa)\s*$/i;
+
+const APPROVAL_H1_RE =
+  /^(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)\b/i;
+
+export const TEMPLATE_NOTE_RE = /^Catatan\s*:/i;
+export const TEMPLATE_PLACEHOLDER_RE = /^\[\s*sisipkan\b.*\]$/i;
 
 export const MANUAL_LIST_RE =
   /^(\d{1,2}[.)]\s+\S|[a-zA-Z][.)]\s+\S|[•●○▪▫]\s*\S|[-–—*]\s+\S)/;
 
 const PERSON_INITIAL_NAME_RE =
-  /^[B-Z]\.\s+(?:[A-Z]\.\s+)*[A-Z][a-z]{1,20}(?:\s+(?:[A-Z][a-z]{1,20}|bin|binti|al-[A-Z][a-z]+)){0,4}$/;
+  /^(?:[B-Z]\.\s+(?:[A-Z]\.\s+)*[A-Z][a-z]{1,20}(?:\s+(?:[A-Z][a-z]{1,20}|bin|binti|al-[A-Z][a-z]+)){0,4}(?:\s*,.*|\s*\d{5,})?|A\.\s+(?:[A-Z]\.\s+)*[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,4}(?:\s*,.*|\s*\d{5,}))$/;
 
 export function isManualListText(txt: string): boolean {
   if (!MANUAL_LIST_RE.test(txt)) return false;
@@ -163,10 +274,12 @@ function isTocLine(
     if (/\bTOC\b/i.test(instrs[i].textContent ?? "")) return true;
   }
   if (TOC_DOTS_RE.test(tabTxt)) return true;
+  const pPr = findDirectChild(p, "pPr");
+  const hasTabsPr = Boolean(pPr && findDirectChild(pPr, "tabs"));
   if (
     inTocBlock &&
-    hasParagraphTab(p) &&
-    tabTxt.length < 140 &&
+    tabTxt.length < 160 &&
+    (hasParagraphTab(p) || hasTabsPr || tabTxt.includes("\t")) &&
     TOC_TAB_PAGE_RE.test(tabTxt)
   ) {
     return true;
@@ -320,7 +433,17 @@ function isBoldLeadInItem(
     .map((r) => getRunText(r))
     .join("")
     .trim();
-  return idx < runs.length && !runBold(runs[idx]) && restText.length >= 25;
+  if (idx >= runs.length || runBold(runs[idx]) || restText.length < 25) {
+    return false;
+  }
+
+  // Jika lead-in diakhiri titik (bukan ":") dan diikuti paragraf naratif panjang/multi-kalimat,
+  // perlakukan sebagai paragraf isi biasa (bukan bullet list) agar menjorok konsisten.
+  if (!/:\s*$/.test(cleanLead) && (restText.length >= 150 || /\.\s+[A-Z]/.test(restText))) {
+    return false;
+  }
+
+  return true;
 }
 
 function findBoldLeadInGroupIndices(
@@ -459,7 +582,8 @@ function findCoverEndIndex(
 export function classifyDocumentBlocks(
   bodyChildren: Element[],
   rule: FormatRule,
-  styleCtx: ResolvedStyleContext
+  styleCtx: ResolvedStyleContext,
+  bulletNumKeys: Set<string> = new Set()
 ): ClassifiedBlock[] {
   const coverEndIdx = findCoverEndIndex(bodyChildren, rule, styleCtx);
   const pdfArtifactIndices = findPdfPageArtifactIndices(bodyChildren, coverEndIdx);
@@ -480,13 +604,17 @@ export function classifyDocumentBlocks(
   let sectionIndex = 0;
   let inBibliography = false;
   let inFrontMatter = false;
+  let inApprovalPage = false;
+  let inSistematikaBlock = false;
   let inTocBlock = false;
   let inAbstractBlock = false;
   let inPaperHeader = rule.hasCoverPage === false;
   let prevWasBabOnly = false;
   let prevWasLeadIn = false;
   let prevWasSectionBreak = false;
+  let prevWasCode = false;
   let seenFirstBodyOrHeading = false;
+  let protectedEmptyStreak = 0;
 
   for (let i = 0; i < bodyChildren.length; i++) {
     const el = bodyChildren[i];
@@ -494,7 +622,12 @@ export function classifyDocumentBlocks(
     const precededBySectionBreak = prevWasSectionBreak;
 
     if (el.localName === "tbl") {
-      const role: BlockRole = i < coverEndIdx ? "cover-table" : "table";
+      const role: BlockRole =
+        i < coverEndIdx
+          ? "cover-table"
+          : isBorderlessLayoutTable(el, !inFrontMatter)
+          ? "layout-table"
+          : "table";
       blocks.push({
         index: i,
         el,
@@ -510,6 +643,7 @@ export function classifyDocumentBlocks(
       prevWasBabOnly = false;
       prevWasLeadIn = false;
       prevWasSectionBreak = false;
+      prevWasCode = false;
       inPaperHeader = false;
       continue;
     }
@@ -580,15 +714,29 @@ export function classifyDocumentBlocks(
     // Paragraf kosong / media-only
     if (!txt) {
       if (hasDrawing) {
+        protectedEmptyStreak = 0;
         push("media");
-      } else if (hasSect || hasPageBreak) {
+      } else if (
+        hasSect ||
+        hasPageBreak ||
+        ((inApprovalPage || (inFrontMatter && jcVal === "right")) &&
+          protectedEmptyStreak < 5)
+      ) {
+        if (hasSect || hasPageBreak) {
+          protectedEmptyStreak = 0;
+          inTocBlock = false;
+          if (hasSect) inApprovalPage = false;
+        } else {
+          protectedEmptyStreak++;
+        }
         push("protected-empty");
-        inTocBlock = false;
       } else {
+        protectedEmptyStreak = 0;
         push("empty");
       }
       continue;
     }
+    protectedEmptyStreak = 0;
 
     // APA repeated title tepat setelah halaman cover
     if (
@@ -606,13 +754,22 @@ export function classifyDocumentBlocks(
     if (isTocLine(el, pStyleVal, tabText, inTocBlock)) {
       push("toc");
       inPaperHeader = false;
+      prevWasCode = false;
       continue;
+    }
+    if (inTocBlock) {
+      inTocBlock = false;
     }
 
     // Jika sedang di TOC block, cek apakah sudah masuk bab berikutnya
     const explicitLvl = getExplicitHeadingLevel(pStyleVal, outlineLvl);
+    const numInfo = getActiveNumPrInfo(pPr);
+    const isBulletNum =
+      numInfo !== null && bulletNumKeys.has(`${numInfo.numId}:${numInfo.ilvl}`);
     const inheritedBold = resolveStyleProp(styleCtx, pStyleVal, "bold") ?? false;
     const isBold = isParagraphBold(el, inheritedBold);
+    const explicitBoldOff = hasParagraphExplicitBoldOff(el);
+    const isCode = isCodeParagraph(el, pPr, pStyleVal, txt, styleCtx, prevWasCode);
 
     // Paper header (untuk artikel/paper/MLA tanpa cover terpisah)
     if (inPaperHeader) {
@@ -674,20 +831,76 @@ export function classifyDocumentBlocks(
     // Standalone Abstract / Keywords di tengah front-matter atau setelah section break
     if (INLINE_ABSTRACT_RE.test(txt) && txt.length > 25) {
       push("abstract-body");
+      prevWasCode = false;
       continue;
+    }
+
+    // Blok Kode / Skrip SQL (harus dicek sebelum Daftar Pustaka dan Heading agar "REFERENCES tabel" tidak dianggap bab)
+    if (isCode) {
+      push("code");
+      prevWasBabOnly = false;
+      prevWasLeadIn = false;
+      prevWasCode = true;
+      inBibliography = false;
+      seenFirstBodyOrHeading = true;
+      continue;
+    }
+    prevWasCode = false;
+
+    // Halaman Lembar Pengesahan / Persetujuan: jaga baris judul, nama/NIM, tanggal, & prodi agar tidak terpecah menjadi Heading1 baru
+    if (inApprovalPage) {
+      const exitsApproval =
+        (KNOWN_H1_RE.test(txt) && !APPROVAL_H1_RE.test(txt)) ||
+        STANDALONE_ABSTRACT_RE.test(txt) ||
+        (explicitLvl === 1 && !APPROVAL_H1_RE.test(txt) && jcVal !== "center") ||
+        (txt.length > 160 && jcVal !== "center" && !isBold);
+      if (!exitsApproval) {
+        push("signature");
+        prevWasBabOnly = false;
+        prevWasLeadIn = false;
+        continue;
+      }
+      inApprovalPage = false;
     }
 
     // Daftar Pustaka
     if (inBibliography) {
+      if (TEMPLATE_NOTE_RE.test(txt)) {
+        push("body");
+        prevWasBabOnly = false;
+        prevWasLeadIn = false;
+        continue;
+      }
       const exitsBib =
         explicitLvl === 1 ||
+        explicitLvl === 2 ||
         /^LAMPIRAN\b/i.test(txt) ||
+        H2_TEXT_RE.test(txt) ||
+        H3_TEXT_RE.test(txt) ||
+        H4_TEXT_RE.test(txt) ||
+        KNOWN_H1_RE.test(txt) ||
+        isRealCaption(pStyleVal, txt) ||
+        numInfo !== null ||
         (isAllCapsHeadingCandidate(txt) && KNOWN_H1_RE.test(txt));
       if (!exitsBib) {
         push("bibliography");
         continue;
       }
       inBibliography = false;
+    }
+
+    // Blok tanda tangan rata kanan di akhir Kata Pengantar / Surat Pernyataan
+    if (
+      inFrontMatter &&
+      !KNOWN_H1_RE.test(txt) &&
+      !TEMPLATE_NOTE_RE.test(txt) &&
+      (SIGNATURE_RE.test(txt) ||
+        (jcVal === "right" && txt.length < 120 && explicitLvl === 0))
+    ) {
+      push("signature");
+      prevWasBabOnly = false;
+      prevWasLeadIn = false;
+      continue;
     }
 
     // Caption Tabel / Gambar (cek SEBELUM heading supaya "TABLE I. ..." tidak dianggap H1 Romawi)
@@ -704,13 +917,19 @@ export function classifyDocumentBlocks(
       prevBlock &&
       prevBlock.role === "caption" &&
       !/[.!?)]$/.test(prevBlock.text) &&
-      txt.length < 90 &&
+      (/\b(CV|PT|UD|dan|atau|di|pada|untuk|dari|yang|dengan|oleh|ke|serta|berdasarkan|tentang|dalam|melalui|sebagai)$/i.test(
+        prevBlock.text
+      ) ||
+        /[,(\-–—]$/.test(prevBlock.text)) &&
+      txt.length < 75 &&
+      !/[.!?:]$/.test(txt) &&
+      !/^[A-Za-z0-9_ ()/.-]{1,35}:\s+\S/.test(txt) &&
+      !/\bsebagai berikut\.?$/i.test(txt) &&
       !isManualListText(txt) &&
       !H2_TEXT_RE.test(txt) &&
       !H3_TEXT_RE.test(txt) &&
       !KNOWN_H1_RE.test(txt) &&
-      !isAllCapsHeadingCandidate(txt) &&
-      (prevBlock.text.length >= 45 || /\b(CV|PT|UD|dan|atau|di|pada|untuk|dari|yang)$/i.test(prevBlock.text))
+      !isAllCapsHeadingCandidate(txt)
     ) {
       push("caption-cont");
       prevWasBabOnly = false;
@@ -718,11 +937,13 @@ export function classifyDocumentBlocks(
       continue;
     }
 
-    // Bullet simbolik atau list bawaan Word tidak boleh dianggap Heading (mis. "•Penyimpanan..." bertag Heading2)
-    const isNativeList =
-      findDirectChild(pPr ?? el, "numPr") !== null || /list/i.test(pStyleVal);
+    // Bullet simbolik atau list bawaan Word tidak boleh dianggap Heading (mis. "•Penyimpanan..." atau bullet numId bertag Heading2)
     const isBulletSymbol = /^([•●○▪▫]\s*\S|[-–—*]\s+\S)/.test(txt);
-    if (isNativeList || isBulletSymbol) {
+    const isListAnnotatedHeading =
+      explicitLvl >= 1 && (isBulletSymbol || isBulletNum || /list/i.test(pStyleVal));
+    const isNativeList =
+      explicitLvl === 0 && (numInfo !== null || /list/i.test(pStyleVal));
+    if (isListAnnotatedHeading || isNativeList || isBulletSymbol) {
       push("list");
       seenFirstBodyOrHeading = true;
       prevWasBabOnly = false;
@@ -733,11 +954,43 @@ export function classifyDocumentBlocks(
 
     // Deteksi Heading 1-4: prioritaskan struktur penomoran & judul bab nyata daripada pStyle kotor hasil konversi PDF
     let hLvl: 0 | 1 | 2 | 3 | 4 = 0;
+    let nextNonEmptyTxt = "";
+    if (
+      explicitLvl !== 1 &&
+      !hasPageBreak &&
+      /^BAB\s+(?:\d+|[IVX]+)\b/i.test(txt)
+    ) {
+      for (let j = i + 1; j < Math.min(bodyChildren.length, i + 4); j++) {
+        if (bodyChildren[j].localName === "p") {
+          const nt = getParagraphText(bodyChildren[j]);
+          if (nt) {
+            nextNonEmptyTxt = nt;
+            break;
+          }
+        } else if (bodyChildren[j].localName === "tbl") {
+          break;
+        }
+      }
+    }
+    const isSistematikaOutline =
+      explicitLvl !== 1 &&
+      !hasPageBreak &&
+      !TOC_HEADING_RE.test(txt) &&
+      !BIB_HEADING_RE.test(txt) &&
+      (inSistematikaBlock ||
+        (seenFirstBodyOrHeading &&
+          /^BAB\s+(?:\d+|[IVX]+)\b/i.test(txt) &&
+          /^Bab\s+(?:ini|pertama|kedua|ketiga|keempat|kelima|\d+|[IVX]+)\b/i.test(
+            nextNonEmptyTxt
+          )));
+
     const isLongSentence =
       txt.length > 130 ||
       (/[.!?]$/.test(txt) && txt.split(/\s+/).length > 10 && !KNOWN_H1_RE.test(txt));
+    const isBoldOffPollutedHeading =
+      explicitLvl >= 2 && explicitBoldOff && txt.length > 70;
 
-    if (!isLongSentence) {
+    if (!isLongSentence && !isBoldOffPollutedHeading && !isSistematikaOutline) {
       if (prevWasBabOnly) {
         hLvl = 1;
       } else if (H4_TEXT_RE.test(txt) && txt.length < 150) {
@@ -748,6 +1001,7 @@ export function classifyDocumentBlocks(
         hLvl = 2;
       } else if (
         KNOWN_H1_RE.test(txt) &&
+        (explicitLvl < 2 || TOP_LEVEL_ONLY_H1_RE.test(txt)) &&
         txt.length < 120 &&
         !/[.!?]$/.test(txt)
       ) {
@@ -778,15 +1032,16 @@ export function classifyDocumentBlocks(
         // APA Level 2 heading (rata kiri, bold, Title Case seperti "Results and Discussion")
         hLvl = 2;
       } else if (
+        explicitLvl < 2 &&
         isAllCapsHeadingCandidate(txt) &&
         !prevWasLeadIn &&
         (explicitLvl === 1 ||
-          explicitLvl === 2 ||
           ((isBold || jcVal === "center" || /\s/.test(txt)) &&
             (isBold || jcVal === "center" || seenFirstBodyOrHeading || i === coverEndIdx)))
       ) {
         hLvl = 1;
       } else if (
+        explicitLvl < 2 &&
         TITLE_CASE_H1_WORDS.has(txt.toLowerCase()) &&
         txt.length < 60 &&
         (isBold || jcVal === "center" || !rule.headings.h1Bold || explicitLvl === 1)
@@ -801,6 +1056,8 @@ export function classifyDocumentBlocks(
       inTocBlock = TOC_HEADING_RE.test(txt);
       inBibliography = BIB_HEADING_RE.test(txt);
       inFrontMatter = FRONT_MATTER_H1_RE.test(txt);
+      inApprovalPage = APPROVAL_H1_RE.test(txt);
+      inSistematikaBlock = false;
       seenFirstBodyOrHeading = true;
       prevWasLeadIn = false;
 
@@ -817,6 +1074,7 @@ export function classifyDocumentBlocks(
     inTocBlock = false;
 
     if (hLvl === 2 || hLvl === 3 || hLvl === 4) {
+      inSistematikaBlock = /sistematika\s+penulisan/i.test(txt);
       seenFirstBodyOrHeading = true;
       prevWasLeadIn = false;
       push(`h${hLvl}` as BlockRole);

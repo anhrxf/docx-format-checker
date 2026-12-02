@@ -242,17 +242,23 @@ export function clearRunStyleOverrides(p: Element): void {
     "highlight",
     "shd",
   ];
+  const targets: Element[] = [];
+  const pPr = findDirectChild(p, "pPr");
+  const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  if (pPrRPr) targets.push(pPrRPr);
   for (const r of getParagraphVisibleRuns(p)) {
     const rPr = findDirectChild(r, "rPr");
-    if (!rPr) continue;
+    if (rPr) targets.push(rPr);
+  }
+  for (const rPr of targets) {
     for (const prop of propsToClear) {
       removeDirectChildren(rPr, prop);
     }
     const hasRemainingElement = Array.from(rPr.childNodes).some(
       (n) => n.nodeType === 1
     );
-    if (!hasRemainingElement) {
-      r.removeChild(rPr);
+    if (!hasRemainingElement && rPr.parentNode) {
+      rPr.parentNode.removeChild(rPr);
     }
   }
 }
@@ -478,7 +484,11 @@ export function getParagraphText(
 
 export function hasParagraphTab(p: Element): boolean {
   const runs = getParagraphVisibleRuns(p);
-  return runs.some((r) => findDirectChild(r, "tab") !== null);
+  return runs.some(
+    (r) =>
+      findDirectChild(r, "tab") !== null ||
+      getRunText(r, { preserveTab: true }).includes("\t")
+  );
 }
 
 export function hasParagraphDrawing(p: Element): boolean {
@@ -528,6 +538,151 @@ export function isParagraphBold(p: Element, inheritedBold = false): boolean {
     }
   }
   return boldCount > 0 && boldCount >= Math.ceil(runs.length / 2);
+}
+
+export function hasParagraphExplicitBoldOff(p: Element): boolean {
+  const pPr = findDirectChild(p, "pPr");
+  const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  const pB = pPrRPr ? findDirectChild(pPrRPr, "b") : null;
+  const pBVal = getWAttr(pB, "val");
+  const runs = getParagraphVisibleRuns(p).filter(
+    (r) => getRunText(r).trim().length > 0
+  );
+  if (runs.length === 0) {
+    return pBVal === "0" || pBVal === "false";
+  }
+  let offCount = 0;
+  for (const r of runs) {
+    const rPr = findDirectChild(r, "rPr");
+    const b = rPr ? findDirectChild(rPr, "b") : null;
+    const val = getWAttr(b, "val");
+    if (val === "0" || val === "false") {
+      offCount++;
+    } else if (!b && (pBVal === "0" || pBVal === "false")) {
+      offCount++;
+    }
+  }
+  return offCount > 0 && offCount >= Math.ceil(runs.length / 2);
+}
+
+export function getActiveNumPrInfo(
+  pPr: Element | null
+): { numId: string; ilvl: number } | null {
+  if (!pPr) return null;
+  const numPr = findDirectChild(pPr, "numPr");
+  if (!numPr) return null;
+  const numId = getWAttr(findDirectChild(numPr, "numId"), "val") ?? "";
+  if (!numId || numId === "0") return null;
+  const ilvl = Number(getWAttr(findDirectChild(numPr, "ilvl"), "val") ?? 0);
+  return { numId, ilvl };
+}
+
+export function parseBulletNumKeys(numberingDoc: Document | null): Set<string> {
+  const keys = new Set<string>();
+  if (!numberingDoc) return keys;
+
+  const absBulletLvls = new Map<string, Set<number>>();
+  const abstractNums = numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum");
+  for (let i = 0; i < abstractNums.length; i++) {
+    const an = abstractNums[i];
+    const aid = getWAttr(an, "abstractNumId");
+    if (!aid) continue;
+    const lvls = new Set<number>();
+    for (const lvl of findDirectChildren(an, "lvl")) {
+      const ilvl = Number(getWAttr(lvl, "ilvl") ?? 0);
+      const numFmt = getWAttr(findDirectChild(lvl, "numFmt"), "val") ?? "";
+      if (numFmt === "bullet") {
+        lvls.add(ilvl);
+      }
+    }
+    if (lvls.size > 0) absBulletLvls.set(aid, lvls);
+  }
+
+  const nums = numberingDoc.getElementsByTagNameNS(W_NS, "num");
+  for (let i = 0; i < nums.length; i++) {
+    const numEl = nums[i];
+    const nid = getWAttr(numEl, "numId");
+    if (!nid || nid === "0") continue;
+    const aid = getWAttr(findDirectChild(numEl, "abstractNumId"), "val") ?? "";
+    const lvls = absBulletLvls.get(aid);
+    if (lvls) {
+      for (const ilvl of lvls) {
+        keys.add(`${nid}:${ilvl}`);
+      }
+    }
+  }
+  return keys;
+}
+
+export function stripLeadingIndentTab(p: Element): void {
+  const pPr = findDirectChild(p, "pPr");
+  if (pPr && findDirectChild(pPr, "tabs")) return;
+
+  for (const r of getParagraphVisibleRuns(p)) {
+    const toRemove: Element[] = [];
+    let hitContent = false;
+
+    for (let i = 0; i < r.childNodes.length; i++) {
+      const ch = r.childNodes[i];
+      if (ch.nodeType !== 1) continue;
+      const el = ch as Element;
+      const ln = el.localName;
+      if (ln === "rPr" || ln === "lastRenderedPageBreak") continue;
+      if (ln === "tab") {
+        toRemove.push(el);
+        continue;
+      }
+      if (ln === "t") {
+        const txt = el.textContent ?? "";
+        if (!txt.trim()) continue;
+        if (txt.startsWith("\t")) {
+          el.textContent = txt.replace(/^\t+/, "");
+        }
+        hitContent = true;
+        break;
+      }
+      hitContent = true;
+      break;
+    }
+
+    for (const tabEl of toRemove) {
+      if (tabEl.parentNode === r) r.removeChild(tabEl);
+    }
+
+    const hasRemainingContent = Array.from(r.childNodes).some(
+      (n) =>
+        n.nodeType === 1 &&
+        (n as Element).localName !== "rPr" &&
+        (n as Element).localName !== "lastRenderedPageBreak"
+    );
+    if (!hasRemainingContent && r.parentNode) {
+      r.parentNode.removeChild(r);
+    }
+    if (hitContent) break;
+  }
+}
+
+export function hasLeadingIndentTab(p: Element): boolean {
+  const pPr = findDirectChild(p, "pPr");
+  if (pPr && findDirectChild(pPr, "tabs")) return false;
+
+  for (const r of getParagraphVisibleRuns(p)) {
+    for (let i = 0; i < r.childNodes.length; i++) {
+      const ch = r.childNodes[i];
+      if (ch.nodeType !== 1) continue;
+      const el = ch as Element;
+      const ln = el.localName;
+      if (ln === "rPr" || ln === "lastRenderedPageBreak") continue;
+      if (ln === "tab") return true;
+      if (ln === "t") {
+        const txt = el.textContent ?? "";
+        if (!txt.trim()) continue;
+        return txt.startsWith("\t");
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 export function isHiddenTocAnchor(p: Element, txt: string): boolean {
@@ -829,8 +984,12 @@ export interface StyleEntry {
   sizePt?: number;
   color?: string;
   bold?: boolean;
+  caps?: boolean;
   jc?: string;
   lineSpacing?: number;
+  spaceAfterPt?: number;
+  firstLineCm?: number;
+  leftIndTwip?: number;
   outlineLvl?: string;
 }
 
@@ -838,6 +997,7 @@ export interface ResolvedStyleContext {
   defaultFont: string;
   defaultSizePt: number;
   defaultLineSpacing: number;
+  defaultSpaceAfterPt: number;
   styles: Map<string, StyleEntry>;
 }
 
@@ -845,10 +1005,11 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
   let defaultFont = "Calibri";
   let defaultSizePt = 11;
   let defaultLineSpacing = 1.15;
+  let defaultSpaceAfterPt = 0;
   const styles = new Map<string, StyleEntry>();
 
   if (!stylesDoc) {
-    return { defaultFont, defaultSizePt, defaultLineSpacing, styles };
+    return { defaultFont, defaultSizePt, defaultLineSpacing, defaultSpaceAfterPt, styles };
   }
 
   const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
@@ -868,6 +1029,10 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
       const sp = findDirectChild(pPr, "spacing");
       const line = Number(getWAttr(sp, "line") ?? 0);
       if (line > 0) defaultLineSpacing = Number((line / 240).toFixed(2));
+      const aft = getWAttr(sp, "after");
+      if (aft !== null && !Number.isNaN(Number(aft))) {
+        defaultSpaceAfterPt = Number((Number(aft) / 20).toFixed(2));
+      }
     }
   }
 
@@ -887,11 +1052,29 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
     const col = getWAttr(rPr ? findDirectChild(rPr, "color") : null, "val") ?? undefined;
     const bEl = rPr ? findDirectChild(rPr, "b") : null;
     const bold = bEl ? getWAttr(bEl, "val") !== "0" : undefined;
+    const capsEl = rPr ? findDirectChild(rPr, "caps") : null;
+    const caps = capsEl ? getWAttr(capsEl, "val") !== "0" : undefined;
 
     const jc = getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val") ?? undefined;
     const sp = pPr ? findDirectChild(pPr, "spacing") : null;
     const lineVal = Number(getWAttr(sp, "line") ?? 0);
     const lineSpacing = lineVal > 0 ? Number((lineVal / 240).toFixed(2)) : undefined;
+    const aftAttr = getWAttr(sp, "after");
+    const spaceAfterPt =
+      aftAttr !== null && !Number.isNaN(Number(aftAttr))
+        ? Number((Number(aftAttr) / 20).toFixed(2))
+        : undefined;
+    const indEl = pPr ? findDirectChild(pPr, "ind") : null;
+    const flAttr = getWAttr(indEl, "firstLine");
+    const firstLineCm =
+      flAttr !== null && !Number.isNaN(Number(flAttr))
+        ? twipToCm(Number(flAttr))
+        : undefined;
+    const leftAttr = getWAttr(indEl, "left");
+    const leftIndTwip =
+      leftAttr !== null && !Number.isNaN(Number(leftAttr))
+        ? Number(leftAttr)
+        : undefined;
     const outlineLvl =
       getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val") ?? undefined;
 
@@ -902,8 +1085,12 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
       sizePt,
       color: col,
       bold,
+      caps,
       jc,
       lineSpacing,
+      spaceAfterPt,
+      firstLineCm,
+      leftIndTwip,
       outlineLvl,
     });
   }
@@ -912,8 +1099,9 @@ export function parseStylesContext(stylesDoc: Document | null): ResolvedStyleCon
   if (normal?.font) defaultFont = normal.font;
   if (normal?.sizePt) defaultSizePt = normal.sizePt;
   if (normal?.lineSpacing) defaultLineSpacing = normal.lineSpacing;
+  if (normal?.spaceAfterPt !== undefined) defaultSpaceAfterPt = normal.spaceAfterPt;
 
-  return { defaultFont, defaultSizePt, defaultLineSpacing, styles };
+  return { defaultFont, defaultSizePt, defaultLineSpacing, defaultSpaceAfterPt, styles };
 }
 
 export function resolveStyleProp<K extends keyof StyleEntry>(

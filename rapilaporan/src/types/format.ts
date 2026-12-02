@@ -19,6 +19,11 @@ export interface FormatRule {
   badge?: string;
   description: string;
   paper: PaperSize;
+  customPaperTwip?: {
+    w: number;
+    h: number;
+    label?: string;
+  };
   columns: 1 | 2;
   columnGapCm?: number; // jarak antar kolom (IEEE ~0.64 cm, ACM ~0.83 cm, Sinta ~0.80 cm)
   marginsCm: {
@@ -33,6 +38,7 @@ export interface FormatRule {
   spaceAfterPt: number; // 0 untuk APA/MLA/Chicago, 3-6 untuk Skripsi/Jurnal
   justifyBody: boolean;
   firstLineIndentCm: number;
+  noFirstLineIndentAfterHeading?: boolean;
   hasCoverPage?: boolean; // true jika punya halaman sampul terpisah (Skripsi, PKM, APA, Chicago)
   headings: {
     h1Pt: number;
@@ -96,5 +102,27 @@ export interface AuditReport {
       directOverrideHeadings: number;
       excessEmptyParagraphs: number;
     };
+  };
+}
+
+export interface TemplateCorrectionItem {
+  field: string;
+  issue: string;
+  resolution: string;
+}
+
+export interface TemplateAnalysisResult {
+  rule: FormatRule;
+  templateFileName: string;
+  templateScore: number;
+  corrections: TemplateCorrectionItem[];
+  summary: {
+    hasCoverPage: boolean;
+    hasTableOfContents: boolean;
+    hasBibliography: boolean;
+    detectedHeadersFooters: boolean;
+    headingCounts: { h1: number; h2: number; h3: number; h4: number };
+    sampleFont: string;
+    sampleTableHeaderFill: string;
   };
 }

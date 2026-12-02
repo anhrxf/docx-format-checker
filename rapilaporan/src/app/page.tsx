@@ -1,15 +1,21 @@
 "use client";
 
-import { useState, useRef} from "react";
+import { useState, useRef } from "react";
 import { Upload, ShieldCheck, RotateCcw, Loader2, FileCheck2 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
-import { AuditReport, FormatRule } from "@/types/format";
+import { extractRuleFromTemplate } from "@/lib/templateExtractor";
+import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
 import { AuditResultCard } from "@/components/AuditResultCard";
 
 export default function HomePage() {
   const [rule, setRule] = useState<FormatRule>(FORMAT_PRESETS[0]);
+  const [templateFile, setTemplateFile] = useState<File | null>(null);
+  const [templateAnalysis, setTemplateAnalysis] = useState<TemplateAnalysisResult | null>(null);
+  const [templateLoading, setTemplateLoading] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [fixingTemplate, setFixingTemplate] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [report, setReport] = useState<AuditReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -41,6 +47,72 @@ export default function HomePage() {
     }
   };
 
+  const handleTemplateUpload = async (picked: File | undefined) => {
+    if (!picked) return;
+    if (!picked.name.toLowerCase().endsWith(".docx")) {
+      setTemplateError("File templat contoh harus berformat .docx (Microsoft Word).");
+      return;
+    }
+    setTemplateLoading(true);
+    setTemplateError(null);
+    try {
+      const analysis = await extractRuleFromTemplate(picked);
+      setTemplateFile(picked);
+      setTemplateAnalysis(analysis);
+      setRule(analysis.rule);
+      if (file) {
+        await runAudit(file, analysis.rule);
+      }
+    } catch (err) {
+      setTemplateError(
+        err instanceof Error ? err.message : "Gagal membaca struktur templat .docx."
+      );
+    } finally {
+      setTemplateLoading(false);
+    }
+  };
+
+  const handleClearTemplate = () => {
+    setTemplateFile(null);
+    setTemplateAnalysis(null);
+    setTemplateError(null);
+    const fallback = FORMAT_PRESETS[0];
+    setRule(fallback);
+    if (file) {
+      runAudit(file, fallback);
+    }
+  };
+
+  const triggerDocxDownload = (blob: Blob, downloadName: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = downloadName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleFixTemplate = async () => {
+    if (!templateFile) return;
+    setFixingTemplate(true);
+    setTemplateError(null);
+    try {
+      const blob = await autoFixDocx(templateFile, templateAnalysis?.rule ?? rule);
+      triggerDocxDownload(
+        blob,
+        templateFile.name.replace(/(_bersih|_rapi)+\.docx$|\.docx$/i, "_bersih.docx")
+      );
+    } catch (err) {
+      setTemplateError(
+        err instanceof Error ? err.message : "Gagal membersihkan file templat."
+      );
+    } finally {
+      setFixingTemplate(false);
+    }
+  };
+
   const handleFilePick = (picked: File | undefined) => {
     if (!picked) return;
     if (!picked.name.toLowerCase().endsWith(".docx")) {
@@ -57,14 +129,10 @@ export default function HomePage() {
     setError(null);
     try {
       const blob = await autoFixDocx(file, rule);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = file.name.replace(/(_rapi)+\.docx$|\.docx$/i, "_rapi.docx");
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      triggerDocxDownload(
+        blob,
+        file.name.replace(/(_rapi)+\.docx$|\.docx$/i, "_rapi.docx")
+      );
       setFixedDone(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
@@ -108,11 +176,21 @@ export default function HomePage() {
         <div className="grid gap-6 lg:grid-cols-12">
           {/* Kolom Kiri: Aturan & Upload */}
           <div className="min-w-0 space-y-5 lg:col-span-5">
-            <RuleSelector rule={rule} onChange={handleRuleChange} />
+            <RuleSelector
+              rule={rule}
+              onChange={handleRuleChange}
+              templateAnalysis={templateAnalysis}
+              templateLoading={templateLoading}
+              templateError={templateError}
+              fixingTemplate={fixingTemplate}
+              onTemplateUpload={handleTemplateUpload}
+              onClearTemplate={handleClearTemplate}
+              onFixTemplate={handleFixTemplate}
+            />
 
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-base font-semibold text-slate-900">2. Upload Dokumen (.docx)</h2>
+                <h2 className="text-base font-semibold text-slate-900">2. Upload Laporan Target (.docx)</h2>
                 {file && (
                   <button
                     type="button"
@@ -188,8 +266,8 @@ export default function HomePage() {
                   Belum ada dokumen yang diperiksa
                 </p>
                 <p className="mt-1 max-w-sm text-xs text-slate-500">
-                  Pilih preset aturan di sebelah kiri lalu upload file `.docx` laporan atau skripsi
-                  untuk melihat skor format dan tombol perbaikan otomatis.
+                  Pilih preset aturan atau unggah contoh templat di sebelah kiri, lalu upload file{" "}
+                  <code>.docx</code> laporan yang ingin dirapikan agar formatnya mengikuti aturan tersebut.
                 </p>
               </div>
             )}

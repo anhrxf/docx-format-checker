@@ -273,6 +273,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
     spaceAfterPt: 3,
     justifyBody: true,
     firstLineIndentCm: 0.4,
+    noFirstLineIndentAfterHeading: true,
     hasCoverPage: false,
     headings: {
       h1Pt: 12,
@@ -308,7 +309,8 @@ export const FORMAT_PRESETS: FormatRule[] = [
     lineSpacing: 1.0,
     spaceAfterPt: 4,
     justifyBody: true,
-    firstLineIndentCm: 0,
+    firstLineIndentCm: 0.5,
+    noFirstLineIndentAfterHeading: true,
     hasCoverPage: false,
     headings: {
       h1Pt: 11,
