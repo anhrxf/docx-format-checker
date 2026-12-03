@@ -372,9 +372,8 @@ function addCorrectionUnique(
 }
 
 /**
- * Extracts formatting specifications from any uploaded reference `.docx` template,
- * detects & auto-corrects internal template inconsistencies, and audits the template
- * so user reports can follow it cleanly.
+ * Extracts formatting specifications from a reference `.docx` template, optionally
+ * normalizes inconsistencies in Auto-Correct mode, and audits it for reporting.
  */
 export async function extractRuleFromTemplate(
   file: File,

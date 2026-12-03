@@ -1457,7 +1457,8 @@ function normalizeTable(
 function syncStylesXml(
   stylesDoc: Document,
   rule: FormatRule,
-  autoCorrect = true
+  autoCorrect = true,
+  headingStylesWithNumPr: ReadonlySet<string> = new Set()
 ): void {
   const font = rule.fontFamily;
   const bodyHalfPt = Math.round(rule.fontSizePt * 2);
@@ -1474,7 +1475,7 @@ function syncStylesXml(
 
   // 1. Bersihkan docDefaults dari font/warna tema bawaan Word
   const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
-  if (docDefaults) {
+  if (docDefaults && autoCorrect) {
     const rPrDef = findDirectChild(docDefaults, "rPrDefault");
     const defRPr = rPrDef ? findDirectChild(rPrDef, "rPr") : null;
     if (defRPr) {
@@ -1490,12 +1491,10 @@ function syncStylesXml(
       setWAttr(rFonts, "cs", font);
       setWAttr(rFonts, "eastAsia", font);
 
-      if (autoCorrect) {
-        const sz = getOrCreateOrderedChild(stylesDoc, defRPr, "sz", RPR_SEQUENCE);
-        setWAttr(sz, "val", String(bodyHalfPt));
-        const szCs = getOrCreateOrderedChild(stylesDoc, defRPr, "szCs", RPR_SEQUENCE);
-        setWAttr(szCs, "val", String(bodyHalfPt));
-      }
+      const sz = getOrCreateOrderedChild(stylesDoc, defRPr, "sz", RPR_SEQUENCE);
+      setWAttr(sz, "val", String(bodyHalfPt));
+      const szCs = getOrCreateOrderedChild(stylesDoc, defRPr, "szCs", RPR_SEQUENCE);
+      setWAttr(szCs, "val", String(bodyHalfPt));
     }
   }
 
@@ -1618,8 +1617,6 @@ function syncStylesXml(
     setWAttr(rFonts, "eastAsia", font);
 
     if (!autoCorrect) {
-      sortChildrenBySequence(rPr, RPR_SEQUENCE);
-      sortChildrenBySequence(st, STYLE_SEQUENCE);
       continue;
     }
 
@@ -1654,7 +1651,9 @@ function syncStylesXml(
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
       setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
     } else if (styleId === "Heading1") {
-      const h1HasNumPr = getActiveNumPrInfo(pPr) !== null;
+      const h1HasNumPr =
+        getActiveNumPrInfo(pPr) !== null ||
+        headingStylesWithNumPr.has(styleId ?? "");
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
       if (rule.headings.h1Bold === false) {
         setWAttr(b, "val", "0");
@@ -1690,7 +1689,9 @@ function syncStylesXml(
       styleId === "Heading4" ||
       styleId === "Heading5"
     ) {
-      const styleHasNumPr = getActiveNumPrInfo(pPr) !== null;
+      const styleHasNumPr =
+        getActiveNumPrInfo(pPr) !== null ||
+        headingStylesWithNumPr.has(styleId ?? "");
       const setHeadingRunStyle = (boldOn: boolean, italicOn: boolean) => {
         const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
         const bCs = getOrCreateOrderedChild(stylesDoc, rPr, "bCs", RPR_SEQUENCE);
@@ -2372,7 +2373,6 @@ async function setupSectionsAndPageNumbering(
           setWAttr(pgMar, "left", String(wantLeft));
           setWAttr(pgMar, "right", String(wantRight));
         }
-        sortChildrenBySequence(sectPr, SECTPR_SEQUENCE);
       }
 
       const rawW = Number(getWAttr(pgSz, "w") ?? targetPaper.w);
@@ -3851,8 +3851,9 @@ export async function autoFixDocx(
   rule: FormatRule,
   options?: { autoCorrectStructure?: boolean }
 ): Promise<Blob> {
+  const isStrictTemplateMode = rule.autoCorrectStructure === false;
   const autoCorrect =
-    options?.autoCorrectStructure ?? rule.autoCorrectStructure ?? true;
+    !isStrictTemplateMode && options?.autoCorrectStructure !== false;
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
   if (!docFile) {
@@ -4750,7 +4751,32 @@ export async function autoFixDocx(
   });
 
   if (stylesDoc) {
-    syncStylesXml(stylesDoc, rule, autoCorrect);
+    const headingStylesWithNumPr = new Set<string>();
+    for (let level = 1; level <= 4; level++) {
+      const headingStyleId = `Heading${level}`;
+      if (resolveStyleProp(styleCtx, headingStyleId, "hasNumPr")) {
+        headingStylesWithNumPr.add(headingStyleId);
+      }
+    }
+    for (const blk of blocks) {
+      const headingStyleId =
+        blk.role === "h1"
+          ? "Heading1"
+          : blk.role === "h2"
+            ? "Heading2"
+            : blk.role === "h3"
+              ? "Heading3"
+              : blk.role === "h4"
+                ? "Heading4"
+                : null;
+      if (
+        headingStyleId &&
+        getActiveNumPrInfo(findDirectChild(blk.el, "pPr")) !== null
+      ) {
+        headingStylesWithNumPr.add(headingStyleId);
+      }
+    }
+    syncStylesXml(stylesDoc, rule, autoCorrect, headingStylesWithNumPr);
     preserveAllWhitespaceInDoc(stylesDoc);
     zip.file("word/styles.xml", serializer.serializeToString(stylesDoc), {
       createFolders: false,
