@@ -745,8 +745,10 @@ export function classifyDocumentBlocks(
     // Halaman Cover
     if (i < coverEndIdx) {
       if (!txt) {
-        if (hasSect || hasDrawing || hasMath || hasPageBreak) {
-          push((hasDrawing || hasMath) && !hasSect ? "cover" : "protected-empty");
+        if (hasMath) {
+          push("protected-empty");
+        } else if (hasSect || hasDrawing || hasPageBreak) {
+          push(hasDrawing && !hasSect ? "cover" : "protected-empty");
         } else {
           push("cover");
         }
@@ -766,14 +768,14 @@ export function classifyDocumentBlocks(
       continue;
     }
 
-    // Paragraf kosong / media-only / equation-only
+    // Paragraf kosong / media-only / persamaan tanpa teks Word
     if (!txt) {
-      if (hasDrawing) {
+      if (hasMath) {
+        protectedEmptyStreak = 0;
+        push("protected-empty");
+      } else if (hasDrawing) {
         protectedEmptyStreak = 0;
         push("media");
-      } else if (hasMath) {
-        protectedEmptyStreak = 0;
-        push("equation");
       } else if (
         hasSect ||
         hasPageBreak ||

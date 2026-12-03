@@ -36,6 +36,7 @@ import {
   hasExplicitPageBreak,
   hasLeadingIndentTab,
   hasParagraphDrawing,
+  hasParagraphMath,
   hasParagraphTab,
   isHiddenTocAnchor,
   isParagraphBold,
@@ -4013,7 +4014,7 @@ export async function autoFixDocx(
     }
 
     if (blk.role === "empty" || blk.role === "pdf-page-artifact") {
-      if (autoCorrect) {
+      if (autoCorrect && !hasParagraphMath(el)) {
         emptyToRemove.push(el);
         removedSet.add(el);
       }
@@ -4397,7 +4398,12 @@ export async function autoFixDocx(
           if (prevBlk.role === "protected-empty") {
             const prevPr = findDirectChild(prevBlk.el, "pPr");
             const prevHasSect = Boolean(prevPr && findDirectChild(prevPr, "sectPr"));
-            if (!prevHasSect && prevBlk.hasPageBreak && !hasParagraphDrawing(prevBlk.el)) {
+            if (
+              !prevHasSect &&
+              prevBlk.hasPageBreak &&
+              !hasParagraphDrawing(prevBlk.el) &&
+              !hasParagraphMath(prevBlk.el)
+            ) {
               emptyToRemove.push(prevBlk.el);
               removedSet.add(prevBlk.el);
               continue;
