@@ -1456,9 +1456,24 @@ async function verifyPtaTemplateAndModes() {
   assert.ok(hdrXml.includes("PTA Sistem Informasi 2025 Header"), "pta-mode-off: Original header1.xml untouched");
   assert.ok(ftrXml.includes("Halaman PTA Asli"), "pta-mode-off: Original footer1.xml untouched");
 
-  const lookalikeP = strictParas.find((p) => getParaText(p).includes("FAKULTAS ILMU KOMPUTER"));
-  const lookalikeStyle = attrW(directChild(directChild(lookalikeP, "pPr"), "pStyle"), "val") ?? "";
-  assert.equal(lookalikeStyle, "", "pta-mode-off: Non-heading ALL-CAPS paragraph must NOT be forced to Heading1");
+  for (const institutionText of [
+    "FAKULTAS TEKNIK",
+    "PRODI SISTEM INFORMASI",
+    "FAKULTAS ILMU KOMPUTER",
+  ]) {
+    const institutionP = strictParas.find((p) => getParaText(p).includes(institutionText));
+    assert.ok(institutionP, `pta-mode-off: ${institutionText} paragraph must remain present`);
+    const institutionPPr = directChild(institutionP, "pPr");
+    const institutionStyle = attrW(
+      directChild(institutionPPr, "pStyle"),
+      "val"
+    ) ?? "";
+    assert.notEqual(
+      institutionStyle,
+      "Heading1",
+      `pta-mode-off: ${institutionText} must NOT be forced to Heading1`
+    );
+  }
 
   const cleanedDirtyP = strictParas.find((p) => getParaText(p).includes("Paragraf ini sengaja memakai"));
   const cleanedDirtyJc = attrW(directChild(directChild(cleanedDirtyP, "pPr"), "jc"), "val");

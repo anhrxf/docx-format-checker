@@ -97,12 +97,8 @@ export default function HomePage() {
       } finally {
         setTemplateLoading(false);
       }
-    } else if (ruleSourceTab === "template") {
-      const nextRule = { ...rule, autoCorrectStructure: next };
-      setRule(nextRule);
-      if (file) {
-        await runAudit(file, nextRule);
-      }
+    } else if (ruleSourceTab === "template" && file) {
+      await runAudit(file, rule);
     }
   };
 
@@ -169,7 +165,9 @@ export default function HomePage() {
       const blob = await autoFixDocx(
         file,
         rule,
-        ruleSourceTab === "template" ? { autoCorrectStructure: autoCorrectTemplate } : undefined
+        ruleSourceTab === "template" && templateAnalysis
+          ? { autoCorrectStructure: autoCorrectTemplate }
+          : undefined
       );
       triggerDocxDownload(
         blob,
@@ -343,7 +341,8 @@ export default function HomePage() {
                 fixedDone={fixedDone}
                 onAutoFix={handleAutoFix}
                 modeLabel={
-                  ruleSourceTab === "template" || rule.badge === "Dari Template"
+                  (ruleSourceTab === "template" && templateAnalysis) ||
+                  rule.badge === "Dari Template"
                     ? (ruleSourceTab === "template"
                         ? autoCorrectTemplate
                         : rule.autoCorrectStructure ?? false)
