@@ -376,7 +376,11 @@ function addCorrectionUnique(
  * detects & auto-corrects internal template inconsistencies, and audits the template
  * so user reports can follow it cleanly.
  */
-export async function extractRuleFromTemplate(file: File): Promise<TemplateAnalysisResult> {
+export async function extractRuleFromTemplate(
+  file: File,
+  options?: { autoCorrectStructure?: boolean }
+): Promise<TemplateAnalysisResult> {
+  const autoCorrect = options?.autoCorrectStructure ?? false;
   const buf = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(buf);
 
@@ -483,15 +487,17 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     });
   }
 
-  for (const key of ["top", "bottom", "left", "right"] as const) {
-    if (marginsCm[key] < 1.0 || marginsCm[key] > 6.5) {
-      const orig = marginsCm[key];
-      marginsCm[key] = Math.min(6.0, Math.max(1.5, orig));
-      addCorrectionUnique(corrections, seenFields, {
-        field: `Margin Ekstrem (${key})`,
-        issue: `Margin ${key} template tercatat tidak wajar (${orig} cm).`,
-        resolution: `Dinormalisasi ke ${marginsCm[key]} cm agar tetap aman dicetak.`,
-      });
+  if (autoCorrect) {
+    for (const key of ["top", "bottom", "left", "right"] as const) {
+      if (marginsCm[key] < 1.0 || marginsCm[key] > 6.5) {
+        const orig = marginsCm[key];
+        marginsCm[key] = Math.min(6.0, Math.max(1.5, orig));
+        addCorrectionUnique(corrections, seenFields, {
+          field: `Margin Ekstrem (${key})`,
+          issue: `Margin ${key} template tercatat tidak wajar (${orig} cm).`,
+          resolution: `Dinormalisasi ke ${marginsCm[key]} cm agar tetap aman dicetak.`,
+        });
+      }
     }
   }
 
@@ -658,9 +664,18 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   const afterMode = weightedMode(bodyAfterVotes);
 
   const fontFamily = fontMode.value ?? (styleCtx.defaultFont || "Times New Roman");
-  const fontSizePt = sizeMode.value ?? (roundHalfPt(styleCtx.defaultSizePt || 12));
-  const lineSpacing = spacingMode.value ?? (snapLineSpacing(styleCtx.defaultLineSpacing || 1.5));
-  const spaceAfterPt = afterMode.value ?? (Math.round(styleCtx.defaultSpaceAfterPt || 0));
+  const defaultFontSize = styleCtx.defaultSizePt || 12;
+  const fontSizePt =
+    sizeMode.value ??
+    (autoCorrect ? roundHalfPt(defaultFontSize) : defaultFontSize);
+  const defaultLineSpacing = styleCtx.defaultLineSpacing || 1.5;
+  const lineSpacing =
+    spacingMode.value ??
+    (autoCorrect ? snapLineSpacing(defaultLineSpacing) : defaultLineSpacing);
+  const defaultSpaceAfter = styleCtx.defaultSpaceAfterPt ?? 0;
+  const spaceAfterPt =
+    afterMode.value ??
+    (autoCorrect ? Math.round(defaultSpaceAfter) : defaultSpaceAfter);
 
   if ((fontMode.distinctValues.length ?? 0) > 1 && fontMode.topShare < 0.94) {
     const minorFonts = fontMode.distinctValues
@@ -809,9 +824,11 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   let h1Pt = rawH1Mode.value ?? fontSizePt;
   let h2Pt = rawH2Mode.value ?? fontSizePt;
   let h3Pt = rawH3Mode.value ?? fontSizePt;
-  h1Pt = roundHalfPt(h1Pt);
-  h2Pt = roundHalfPt(Math.min(h1Pt, h2Pt) < fontSizePt ? fontSizePt : h2Pt);
-  h3Pt = roundHalfPt(rawH3Mode.value ?? Math.min(h2Pt, fontSizePt));
+  if (autoCorrect) {
+    h1Pt = roundHalfPt(h1Pt);
+    h2Pt = roundHalfPt(Math.min(h1Pt, h2Pt) < fontSizePt ? fontSizePt : h2Pt);
+    h3Pt = roundHalfPt(rawH3Mode.value ?? Math.min(h2Pt, fontSizePt));
+  }
 
   if ((rawH1Mode.distinctValues.length ?? 0) > 1 && rawH1Mode.topShare < 0.85) {
     addCorrectionUnique(corrections, seenFields, {
@@ -823,7 +840,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     });
   }
 
-  if (h3Pt < fontSizePt) {
+  if (autoCorrect && h3Pt < fontSizePt) {
     const oldH3 = h3Pt;
     h3Pt = fontSizePt;
     addCorrectionUnique(corrections, seenFields, {
@@ -832,7 +849,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       resolution: `Diperbaiki ke ${h3Pt} pt minimal sejajar teks isi.`,
     });
   }
-  if (h2Pt < h3Pt) {
+  if (autoCorrect && h2Pt < h3Pt) {
     const oldH2 = h2Pt;
     h2Pt = h3Pt;
     addCorrectionUnique(corrections, seenFields, {
@@ -841,7 +858,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       resolution: `Dinaikkan ke ${h2Pt} pt untuk menjaga urutan H2 ≥ H3.`,
     });
   }
-  if (h1Pt < h2Pt) {
+  if (autoCorrect && h1Pt < h2Pt) {
     const oldH1 = h1Pt;
     h1Pt = h2Pt;
     addCorrectionUnique(corrections, seenFields, {
@@ -859,6 +876,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   let h1BreakEligible = 0;
   const h1ColorVotes: Array<{ value: string; weight: number }> = [];
 
+  const blockIndexMap = new Map(blocks.map((b, idx) => [b, idx]));
   for (let i = 0; i < h1Blocks.length; i++) {
     const blk = h1Blocks[i];
     const pProps = getEffectiveParagraphProps(blk.el, blk.pStyleVal, styleCtx);
@@ -881,8 +899,10 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     if (i > 0) {
       h1BreakEligible++;
       let hasBreakBefore = pProps.pageBreakBefore || blk.precededBySectionBreak;
-      for (let k = blk.index - 1; !hasBreakBefore && k >= Math.max(0, blk.index - 3); k--) {
+      const pos = blockIndexMap.get(blk) ?? -1;
+      for (let k = pos - 1; !hasBreakBefore && k >= Math.max(0, pos - 3); k--) {
         const prev = blocks[k];
+        if (!prev) break;
         if (hasExplicitPageBreak(prev.el)) {
           hasBreakBefore = true;
           break;
@@ -956,7 +976,8 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
   let bibPageBreakBefore = true;
   if (bibHeadingBlk) {
     const bp = getEffectiveParagraphProps(bibHeadingBlk.el, bibHeadingBlk.pStyleVal, styleCtx);
-    const prev = bibHeadingBlk.index > 0 ? blocks[bibHeadingBlk.index - 1] : null;
+    const bibPos = blockIndexMap.get(bibHeadingBlk) ?? -1;
+    const prev = bibPos > 0 ? blocks[bibPos - 1] : null;
     bibPageBreakBefore =
       bp.pageBreakBefore ||
       bibHeadingBlk.precededBySectionBreak ||
@@ -1017,10 +1038,10 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       ? "apa-horizontal"
       : undefined;
   const headerFill =
-    fillMode.value ?? (tableBorderStyle === "apa-horizontal" ? "none" : "EAEAEA");
+    fillMode.value ?? (autoCorrect ? (tableBorderStyle === "apa-horizontal" ? "none" : "EAEAEA") : "none");
   const headerFillResolutionLabel =
     headerFill.toLowerCase() === "none" ? "tanpa warna header (polos)" : `#${headerFill}`;
-  if (tableBlocks.length >= 2 && fillMode.distinctValues.length > 1 && fillMode.topShare < 0.85) {
+  if (autoCorrect && tableBlocks.length >= 2 && fillMode.distinctValues.length > 1 && fillMode.topShare < 0.85) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Warna Header Tabel Beragam",
       issue: `Tabel data pada template memiliki variasi shading baris header (${fillMode.distinctValues
@@ -1114,11 +1135,12 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
       fontSizePt: captionFontSizePt,
     },
     toleranceCm: 0.25,
+    autoCorrectStructure: autoCorrect,
   };
 
   // 8. Audit the reference template itself against the extracted rule to surface remaining dirty issues
   const selfAudit = await auditDocx(file, extractedRule);
-  for (const issue of selfAudit.issues) {
+  for (const issue of autoCorrect ? selfAudit.issues : []) {
     if (issue.id === "excess-empty-paragraphs") {
       addCorrectionUnique(corrections, seenFields, {
         field: "Baris Kosong Berlebih",
@@ -1187,7 +1209,7 @@ export async function extractRuleFromTemplate(file: File): Promise<TemplateAnaly
     rule: extractedRule,
     templateFileName: file.name,
     templateScore: selfAudit.score,
-    corrections,
+    corrections: autoCorrect ? corrections : [],
     summary: {
       hasCoverPage,
       hasTableOfContents,

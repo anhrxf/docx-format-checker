@@ -949,7 +949,8 @@ async function verifyTemplateUasExtractionAndFix(tplBuf, reportBuf, label) {
   const analysis = await extractRuleFromTemplate(
     new File([tplBuf], "Template.docx", {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    })
+    }),
+    { autoCorrectStructure: true }
   );
   assertCleanCorrections(analysis.corrections, label);
   const rule = analysis.rule;
@@ -1230,7 +1231,8 @@ async function verifySplitFeatureIsolationAndMetaFilter(synthMeidaBuf) {
   const metaAnalysis = await extractRuleFromTemplate(
     new File([metaBuf], "meta-exact.docx", {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    })
+    }),
+    { autoCorrectStructure: true }
   );
   assertCleanCorrections(metaAnalysis.corrections, "meta-exact");
   assert.equal(metaAnalysis.rule.fontFamily, "Times New Roman", "Meta zone Arial must not override TNR");
@@ -1238,6 +1240,242 @@ async function verifySplitFeatureIsolationAndMetaFilter(synthMeidaBuf) {
   assert.equal(metaAnalysis.rule.lineSpacing, 1.5, "lineRule=exact 360@12pt must extract as 1.5x");
   assert.equal(metaAnalysis.rule.headings.h1Pt, 14, "KETENTUAN PENULISAN 22pt must not pollute h1Pt");
   assert.equal(metaAnalysis.rule.headings.h2Pt, 13, "Meta zone 20pt H2 must not pollute h2Pt");
+
+  // Case D: skipped bodyChildren (<w:bookmarkStart>, <w:bookmarkEnd>, <w:sdt>) before H1 & DAFTAR PUSTAKA must not crash blocks[...] lookup
+  const skippedZip = new JSZip();
+  skippedZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  skippedZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  skippedZip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+  );
+  skippedZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+  );
+  const skippedNoise = [
+    `<w:bookmarkStart w:id="0" w:name="_GoBack"/>`,
+    `<w:bookmarkEnd w:id="0"/>`,
+    `<w:sdt><w:sdtPr/><w:sdtContent><w:p><w:r><w:t>SDT</w:t></w:r></w:p></w:sdtContent></w:sdt>`,
+    `<w:bookmarkStart w:id="1" w:name="_Ref1"/>`,
+    `<w:bookmarkEnd w:id="1"/>`,
+    `<w:bookmarkStart w:id="2" w:name="_Ref2"/>`,
+    `<w:bookmarkEnd w:id="2"/>`,
+    `<w:sdt><w:sdtPr/><w:sdtContent><w:p><w:r><w:t>SDT2</w:t></w:r></w:p></w:sdtContent></w:sdt>`,
+  ].join("");
+  skippedZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${skippedNoise}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/><w:b/></w:rPr><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>${exactBodyP}<w:p><w:r><w:br w:type="page"/></w:r></w:p><w:bookmarkStart w:id="3" w:name="_Toc1"/><w:bookmarkEnd w:id="3"/><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/><w:b/></w:rPr><w:t>BAB II PEMBAHASAN</w:t></w:r></w:p>${exactBodyP}<w:p><w:r><w:br w:type="page"/></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/><w:b/></w:rPr><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p><w:p><w:r><w:t>Author, A. (2024). Judul Referensi.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:body></w:document>`
+  );
+  const skippedBuf = await skippedZip.generateAsync({ type: "nodebuffer" });
+  const skippedAnalysis = await extractRuleFromTemplate(
+    new File([skippedBuf], "skipped-bookmarks.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    })
+  );
+  assert.equal(skippedAnalysis.rule.headings.h1PageBreak, true, "Skipped bodyChildren must not break h1PageBreak detection");
+  assert.equal(skippedAnalysis.rule.bibliography?.pageBreakBefore, true, "Skipped bodyChildren must not break bibPageBreakBefore detection");
+}
+
+async function verifyPtaTemplateAndModes() {
+  const M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+  const z = new JSZip();
+  z.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`
+  );
+  z.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  z.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`
+  );
+  z.file(
+    "word/numbering.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="${W_NS}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="BAB %1"/><w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2.1"/><w:pPr><w:ind w:left="480" w:hanging="480"/></w:pPr></w:lvl><w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2.%3.1"/><w:pPr><w:ind w:left="960" w:hanging="480"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>`
+  );
+  z.file(
+    "word/header1.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="${W_NS}"><w:p><w:r><w:t>PTA Sistem Informasi 2025 Header</w:t></w:r></w:p></w:hdr>`
+  );
+  z.file(
+    "word/footer1.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="${W_NS}"><w:p><w:r><w:t>Halaman PTA Asli</w:t></w:r></w:p></w:ftr>`
+  );
+  z.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="240" w:after="120"/><w:ind w:left="720" w:hanging="720"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="160" w:after="100"/><w:ind w:left="480" w:hanging="480"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="100" w:after="60"/><w:ind w:left="960" w:hanging="480"/><w:outlineLvl w:val="2"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+  );
+
+  const cleanBodyP = (txt) =>
+    `<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>${txt}</w:t></w:r></w:p>`;
+  const dirtyBodyP =
+    `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="22"/></w:rPr><w:t>Paragraf ini sengaja memakai huruf Arial dan perataan kiri agar terdeteksi sebagai narasi utama yang dirapikan mengikuti tipografi template.</w:t></w:r></w:p>`;
+
+  const docXml = [
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`,
+    `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}" xmlns:m="${M_NS}"><w:body>`,
+    // Section 1: Cover with hidden HALAMAN JUDUL LUAR anchor & uppercase cover lines
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>SKRIPSI PERANCANGAN SISTEM INFORMASI</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>HALAMAN JUDUL LUAR</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>FAKULTAS TEKNIK</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>PRODI SISTEM INFORMASI</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr></w:p>`,
+    // Section 2: Front-matter with distinct margins & header/footer
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>KATA PENGANTAR</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:footerReference w:type="default" r:id="rId4"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1984" w:right="1701" w:bottom="1701" w:left="2268"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/><w:titlePg/></w:sectPr></w:pPr></w:p>`,
+    // Section 3: Headings with numPr + spacing, body, unstyled ALL-CAPS, math equations
+    `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="240" w:after="120"/><w:ind w:left="720" w:hanging="720"/></w:pPr><w:r><w:t>PENDAHULUAN</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:ind w:left="480" w:hanging="480"/></w:pPr><w:r><w:t>Latar Belakang</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Heading3"/><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr><w:ind w:left="960" w:hanging="480"/></w:pPr><w:r><w:t>Rumusan Masalah</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>FAKULTAS ILMU KOMPUTER</w:t></w:r></w:p>`,
+    cleanBodyP("Penelitian ini membahas arsitektur sistem informasi terintegrasi pada perguruan tinggi untuk mendukung tata kelola akademik berbasis data secara berkelanjutan."),
+    cleanBodyP("Pengujian dilakukan terhadap konsistensi pemodelan proses bisnis, integrasi basis data relasional, serta kehandalan layanan aplikasi selama simulasi operasional."),
+    cleanBodyP("Hasil evaluasi menunjukkan bahwa standarisasi antarmuka antar modul mampu menekan tingkat kesalahan input pengguna serta mempercepat waktu respons sistem."),
+    dirtyBodyP,
+    `<w:p/>`,
+    `<w:p><m:oMathPara><m:oMath><m:r><m:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>E=mc^2</m:t></w:r></m:oMath></m:oMathPara></w:p>`,
+    `<w:p><m:oMath><m:r><m:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>a+b=c</m:t></w:r></m:oMath><w:r><w:t> (1)</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:footerReference w:type="default" r:id="rId4"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr></w:p>`,
+    // Section 4: Landscape appendix table
+    `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Kolom A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Kolom B</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Nilai 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Nilai 2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+    `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:footerReference w:type="default" r:id="rId4"/><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr></w:p>`,
+    // Section 5: Bibliography
+    `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>`,
+    `<w:p><w:r><w:t>Author, B. (2025). Penelitian Sistem Informasi. Penerbit Akademik.</w:t></w:r></w:p>`,
+    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`,
+    `</w:body></w:document>`,
+  ].join("");
+  z.file("word/document.xml", docXml);
+
+  const ptaBuf = await z.generateAsync({ type: "nodebuffer" });
+  const ptaFile = new File([ptaBuf], "Template_PTA_2025.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+
+  // A. Default extraction must be Mode Murni (OFF) with empty corrections
+  const strictAnalysis = await extractRuleFromTemplate(ptaFile);
+  assert.equal(strictAnalysis.rule.autoCorrectStructure, false, "Default extractRuleFromTemplate must set autoCorrectStructure=false");
+  assert.equal(strictAnalysis.corrections.length, 0, "Mode Murni must emit 0 auto-corrections");
+  assert.ok(strictAnalysis.rule.headings.h1Pt < strictAnalysis.rule.headings.h2Pt, "Mode Murni must retain the template's inverted heading sizes");
+
+  const assertCommonPtaPreservation = async (outZip, modeLabel) => {
+    const outDoc = parser.parseFromString(await outZip.file("word/document.xml").async("text"), "application/xml");
+    const outStyles = parser.parseFromString(await outZip.file("word/styles.xml").async("text"), "application/xml");
+
+    // 1. Equation preservation + Cambria Math intact
+    const oMaths = Array.from(outDoc.getElementsByTagNameNS(M_NS, "oMath"));
+    const oMathParas = Array.from(outDoc.getElementsByTagNameNS(M_NS, "oMathPara"));
+    assert.ok(oMathParas.length >= 1, `${modeLabel}: oMathPara must not be deleted`);
+    assert.ok(oMaths.length >= 2, `${modeLabel}: numbered + standalone oMath must both be preserved`);
+    for (const rF of Array.from(outDoc.getElementsByTagNameNS(M_NS, "oMath")).flatMap((om) =>
+      Array.from(om.getElementsByTagNameNS(W_NS, "rFonts"))
+    )) {
+      assert.equal(attrW(rF, "ascii"), "Cambria Math", `${modeLabel}: Cambria Math font in oMath must stay intact`);
+    }
+
+    // 2. Cover continuity across HALAMAN JUDUL LUAR (PRODI SISTEM INFORMASI must appear before first sectPr)
+    const body = outDoc.getElementsByTagNameNS(W_NS, "body")[0];
+    const children = directChildren(body, "p");
+    const firstBreakIdx = children.findIndex((p) => {
+      const pPr = directChild(p, "pPr");
+      return Boolean(pPr && directChild(pPr, "sectPr"));
+    });
+    const prodiIdx = children.findIndex((p) => getParaText(p).includes("PRODI SISTEM INFORMASI"));
+    const hiddenIdx = children.findIndex((p) => getParaText(p).includes("HALAMAN JUDUL LUAR"));
+    assert.ok(firstBreakIdx > prodiIdx && prodiIdx > hiddenIdx, `${modeLabel}: Cover must not split before PRODI SISTEM INFORMASI across hidden HALAMAN JUDUL LUAR`);
+
+    // 3. Heading1-3 numPr + ind + original spacing preserved in styles.xml & PENDAHULUAN para
+    const expectedHeadings = [
+      ["Heading1", "240", "120"],
+      ["Heading2", "160", "100"],
+      ["Heading3", "100", "60"],
+    ];
+    const stylesList = Array.from(outStyles.getElementsByTagNameNS(W_NS, "style"));
+    for (const [id, before, after] of expectedHeadings) {
+      const st = stylesList.find((s) => attrW(s, "styleId") === id);
+      const pPr = st ? directChild(st, "pPr") : null;
+      assert.ok(pPr && directChild(pPr, "numPr"), `${modeLabel}: Style[${id}] must preserve <w:numPr>`);
+      assert.ok(pPr && directChild(pPr, "ind"), `${modeLabel}: Style[${id}] must preserve numbering <w:ind>`);
+      const sp = pPr ? directChild(pPr, "spacing") : null;
+      assert.equal(attrW(sp, "before"), before, `${modeLabel}: Style[${id}] spacing w:before preserved`);
+      assert.equal(attrW(sp, "after"), after, `${modeLabel}: Style[${id}] spacing w:after preserved`);
+    }
+    const pendPara = children.find((p) => getParaText(p).trim() === "PENDAHULUAN");
+    const pendPPr = pendPara ? directChild(pendPara, "pPr") : null;
+    assert.ok(pendPPr && directChild(pendPPr, "numPr"), `${modeLabel}: PENDAHULUAN paragraph <w:numPr> preserved`);
+    assert.equal(attrW(directChild(pendPPr, "ind"), "hanging"), "720", `${modeLabel}: Heading1 paragraph hanging indent preserved`);
+    for (const [headingText, hanging] of [["Latar Belakang", "480"], ["Rumusan Masalah", "480"]]) {
+      const heading = children.find((p) => getParaText(p).trim() === headingText);
+      const headingPPr = heading ? directChild(heading, "pPr") : null;
+      assert.ok(headingPPr && directChild(headingPPr, "numPr"), `${modeLabel}: ${headingText} paragraph <w:numPr> preserved`);
+      assert.equal(attrW(directChild(headingPPr, "ind"), "hanging"), hanging, `${modeLabel}: ${headingText} hanging indent preserved`);
+    }
+
+    return { outDoc, outStyles, children };
+  };
+
+  // B. Mode OFF (Strict): sections, landscape, cover margins, header/footer, non-heading ALL-CAPS preserved; dirty body fixed
+  const strictFixedBlob = await autoFixDocx(ptaFile, strictAnalysis.rule, { autoCorrectStructure: false });
+  const strictZip = await JSZip.loadAsync(Buffer.from(await strictFixedBlob.arrayBuffer()));
+  const { outDoc: strictDoc, outStyles: strictStyles, children: strictParas } = await assertCommonPtaPreservation(strictZip, "pta-mode-off");
+
+  const strictSectPrs = Array.from(strictDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+  assert.equal(strictSectPrs.length, 5, "pta-mode-off: 5 sections must stay intact");
+  assert.equal(strictSectPrs.filter((sectPr) => directChild(sectPr, "headerReference")).length, 3, "pta-mode-off: section header references preserved");
+  assert.equal(strictSectPrs.filter((sectPr) => directChild(sectPr, "footerReference")).length, 3, "pta-mode-off: section footer references preserved");
+  assert.equal(attrW(directChild(strictSectPrs[1], "pgNumType"), "fmt"), "lowerRoman", "pta-mode-off: section page numbering format preserved");
+  assert.ok(directChild(strictSectPrs[1], "titlePg"), "pta-mode-off: titlePg section property preserved");
+  assert.ok(strictParas.some((p) => getParaText(p) === "" && !directChild(directChild(p, "pPr"), "sectPr")), "pta-mode-off: blank paragraphs are not deleted");
+  const strictNormal = Array.from(strictStyles.getElementsByTagNameNS(W_NS, "style")).find((s) => attrW(s, "styleId") === "Normal");
+  const strictNormalRPr = directChild(strictNormal, "rPr");
+  const strictNormalPPr = directChild(strictNormal, "pPr");
+  assert.equal(attrW(directChild(strictNormalRPr, "rFonts"), "ascii"), "Times New Roman", "pta-mode-off: Normal style font is normalized");
+  assert.equal(attrW(directChild(strictNormalRPr, "sz"), "val"), "20", "pta-mode-off: Normal style size remains unchanged");
+  assert.equal(attrW(directChild(strictNormalPPr, "spacing"), "line"), "360", "pta-mode-off: Normal style spacing remains unchanged");
+  assert.equal(attrW(directChild(strictNormalPPr, "ind"), "firstLine"), "567", "pta-mode-off: Normal style indent remains unchanged");
+  const strictMathParagraph = strictParas.find((p) => p.getElementsByTagNameNS(M_NS, "oMath").length > 0);
+  assert.ok(strictMathParagraph && !directChild(strictMathParagraph, "pPr"), "pta-mode-off: equation paragraph markup remains untouched");
+  const strictCovMar = directChild(strictSectPrs[0], "pgMar");
+  assert.equal(attrW(strictCovMar, "top"), "2268", "pta-mode-off: Cover custom top margin preserved");
+  const strictLandPgSz = directChild(strictSectPrs[3], "pgSz");
+  assert.equal(attrW(strictLandPgSz, "orient"), "landscape", "pta-mode-off: Section 4 landscape preserved");
+  assert.equal(attrW(strictLandPgSz, "w"), "16838", "pta-mode-off: Section 4 landscape width preserved");
+
+  const hdrXml = await strictZip.file("word/header1.xml").async("text");
+  const ftrXml = await strictZip.file("word/footer1.xml").async("text");
+  assert.ok(hdrXml.includes("PTA Sistem Informasi 2025 Header"), "pta-mode-off: Original header1.xml untouched");
+  assert.ok(ftrXml.includes("Halaman PTA Asli"), "pta-mode-off: Original footer1.xml untouched");
+
+  const lookalikeP = strictParas.find((p) => getParaText(p).includes("FAKULTAS ILMU KOMPUTER"));
+  const lookalikeStyle = attrW(directChild(directChild(lookalikeP, "pPr"), "pStyle"), "val") ?? "";
+  assert.equal(lookalikeStyle, "", "pta-mode-off: Non-heading ALL-CAPS paragraph must NOT be forced to Heading1");
+
+  const cleanedDirtyP = strictParas.find((p) => getParaText(p).includes("Paragraf ini sengaja memakai"));
+  const cleanedDirtyJc = attrW(directChild(directChild(cleanedDirtyP, "pPr"), "jc"), "val");
+  assert.equal(cleanedDirtyJc, "both", "pta-mode-off: Dirty body narrative paragraph alignment fixed to template both");
+  const cleanedDirtyFont = attrW(
+    directChild(directChild(directChild(cleanedDirtyP, "r"), "rPr"), "rFonts"),
+    "ascii"
+  );
+  assert.equal(cleanedDirtyFont, "Times New Roman", "pta-mode-off: Dirty body narrative font fixed to template Times New Roman");
+
+  // C. Mode ON (Auto-Correct): protections still hold when full Auto-Correct runs
+  const autoAnalysis = await extractRuleFromTemplate(ptaFile, { autoCorrectStructure: true });
+  assert.equal(autoAnalysis.rule.autoCorrectStructure, true, "Mode Auto-Correct sets autoCorrectStructure=true");
+  assert.ok(autoAnalysis.rule.headings.h1Pt >= autoAnalysis.rule.headings.h2Pt, "Auto-Correct must normalize inverted heading sizes");
+  const autoFixedBlob = await autoFixDocx(ptaFile, autoAnalysis.rule, { autoCorrectStructure: true });
+  const autoZip = await JSZip.loadAsync(Buffer.from(await autoFixedBlob.arrayBuffer()));
+  await assertCommonPtaPreservation(autoZip, "pta-mode-on");
 }
 
 async function main() {
@@ -1287,7 +1525,8 @@ async function main() {
     const apaExtracted = await extractRuleFromTemplate(
       new File([apaBuf], "professional-paper-template.docx", {
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      })
+      }),
+      { autoCorrectStructure: true }
     );
     assert.equal(apaExtracted.rule.captionStyle, "apa", "APA template extraction must detect captionStyle='apa'");
     assert.equal(apaExtracted.rule.abstractNoIndent, true, "APA template extraction must detect abstractNoIndent=true");
@@ -1344,7 +1583,10 @@ async function main() {
   console.log("7. Verifying split APA feature isolation & meta-zone/lineRule='exact' extraction...");
   await verifySplitFeatureIsolationAndMetaFilter(synthMeidaBuf);
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags).");
+  console.log("8. Verifying PTA template Mode Murni (OFF) vs Auto-Correct (ON), oMath, Cover hidden anchor & Heading numPr...");
+  await verifyPtaTemplateAndModes();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA Mode Murni/Auto-Correct).");
 }
 
 main().catch((err) => {

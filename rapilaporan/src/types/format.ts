@@ -76,6 +76,7 @@ export interface FormatRule {
     frontMatterRoman?: boolean;
     restartBodyAtOne?: boolean;
   };
+  autoCorrectStructure?: boolean;
   toleranceCm?: number;
 }
 

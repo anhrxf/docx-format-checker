@@ -22,6 +22,8 @@ interface RuleSelectorProps {
   onChange: (nextRule: FormatRule) => void;
   sourceTab?: "preset" | "template";
   onSourceTabChange?: (tab: "preset" | "template") => void;
+  autoCorrectStructure?: boolean;
+  onAutoCorrectChange?: (next: boolean) => void;
   templateAnalysis?: TemplateAnalysisResult | null;
   templateLoading?: boolean;
   templateError?: string | null;
@@ -84,6 +86,8 @@ export function RuleSelector({
   onChange,
   sourceTab,
   onSourceTabChange,
+  autoCorrectStructure = false,
+  onAutoCorrectChange,
   templateAnalysis = null,
   templateLoading = false,
   templateError = null,
@@ -266,6 +270,40 @@ export function RuleSelector({
 
       {activeSourceTab === "template" ? (
         <div className="space-y-3">
+          {/* Toggle Auto-Correct Struktur & Format */}
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <label
+                htmlFor="toggle-autocorrect-template"
+                className="block cursor-pointer text-xs font-semibold text-slate-800"
+              >
+                Auto-Correct Struktur &amp; Format
+              </label>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
+                {autoCorrectStructure
+                  ? "Mode Perbaikan Penuh: otomatis memperbaiki ketidakkonsistenan struktur, section, tabel, dan penomoran halaman."
+                  : "Mode Murni: mengikuti format template apa adanya tanpa mengubah struktur halaman, section, header/footer, atau nomor halaman."}
+              </p>
+            </div>
+            <button
+              id="toggle-autocorrect-template"
+              type="button"
+              role="switch"
+              aria-checked={autoCorrectStructure}
+              disabled={templateLoading}
+              onClick={() => onAutoCorrectChange?.(!autoCorrectStructure)}
+              className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 ${
+                templateLoading ? "cursor-wait opacity-60" : "cursor-pointer"
+              } ${autoCorrectStructure ? "bg-indigo-600" : "bg-slate-300"}`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
+                  autoCorrectStructure ? "translate-x-4" : "translate-x-0.5"
+                }`}
+              />
+            </button>
+          </div>
+
           {!templateAnalysis ? (
             <div
               onDragOver={(e) => {
@@ -292,7 +330,9 @@ export function RuleSelector({
                     Menganalisis struktur & format template...
                   </p>
                   <p className="mt-0.5 text-[11px] text-slate-500">
-                    Mendeteksi margin, font, hierarki bab, tabel, sekaligus auto-correct kekeliruan.
+                    {autoCorrectStructure
+                      ? "Mendeteksi margin, font, hierarki bab, tabel, sekaligus auto-correct kekeliruan."
+                      : "Mendeteksi margin, font, hierarki bab, tabel, dan spasi sesuai template asli."}
                   </p>
                 </>
               ) : (
@@ -302,7 +342,9 @@ export function RuleSelector({
                     Upload contoh template .docx kamu di sini
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    Sistem otomatis meniru formatnya persis & memperbaiki ketidakkonsistenan di dalam template.
+                    {autoCorrectStructure
+                      ? "Sistem otomatis meniru formatnya persis & memperbaiki ketidakkonsistenan di dalam template."
+                      : "Sistem meniru tipografi dan aturan template apa adanya (Mode Murni)."}
                   </p>
                 </>
               )}
@@ -400,8 +442,15 @@ export function RuleSelector({
                 </span>
               </div>
 
-              {/* Daftar Auto-Correct ketidakkonsistenan template */}
-              {templateAnalysis.corrections.length === 0 ? (
+              {/* Daftar Auto-Correct ketidakkonsistenan template / status Mode Murni */}
+              {!autoCorrectStructure ? (
+                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-2 text-[11px] font-medium text-emerald-900">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <span>
+                    Mode Murni aktif: struktur section, orientasi halaman, header/footer, dan penomoran template dipertahankan utuh.
+                  </span>
+                </div>
+              ) : templateAnalysis.corrections.length === 0 ? (
                 <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] font-medium text-emerald-800">
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                   <span>Template sudah konsisten — tidak ditemukan kekeliruan internal.</span>

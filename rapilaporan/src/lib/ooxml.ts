@@ -1,4 +1,5 @@
 export const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+export const M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 export const XML_NS = "http://www.w3.org/XML/1998/namespace";
 export const CM_TO_TWIP = 566.9291338583;
 
@@ -414,6 +415,8 @@ const SKIPPED_CONTAINERS = new Set([
   "txbxContent",
   "del",
   "AlternateContent",
+  "oMath",
+  "oMathPara",
 ]);
 
 /**
@@ -513,6 +516,21 @@ export function hasParagraphDrawing(p: Element): boolean {
     p.getElementsByTagNameNS(W_NS, "drawing").length > 0 ||
     p.getElementsByTagNameNS(W_NS, "pict").length > 0
   );
+}
+
+export function hasParagraphMath(p: Element): boolean {
+  if (
+    p.getElementsByTagNameNS(M_NS, "oMath").length > 0 ||
+    p.getElementsByTagNameNS(M_NS, "oMathPara").length > 0
+  ) {
+    return true;
+  }
+  const all = p.getElementsByTagName("*");
+  for (let i = 0; i < all.length; i++) {
+    const ln = all[i].localName;
+    if (ln === "oMath" || ln === "oMathPara") return true;
+  }
+  return false;
 }
 
 export function hasParagraphSoftBreak(p: Element): boolean {
@@ -903,6 +921,11 @@ export function applyRunFormatting(
 ): void {
   const runs = getParagraphVisibleRuns(p);
   for (const r of runs) {
+    const existingRPr = findDirectChild(r, "rPr");
+    const existingFonts = existingRPr ? findDirectChild(existingRPr, "rFonts") : null;
+    const existingAscii = (getWAttr(existingFonts, "ascii") ?? getWAttr(existingFonts, "hAnsi") ?? "").toLowerCase();
+    if (existingAscii === "cambria math") continue;
+
     const isLink = isHyperlinkRun(r);
     const rPr = getOrCreateFirstChild(doc, r, "rPr");
 
@@ -1088,6 +1111,7 @@ export interface StyleEntry {
   firstLineCm?: number;
   leftIndTwip?: number;
   outlineLvl?: string;
+  hasNumPr?: boolean;
 }
 
 export interface ResolvedStyleContext {
@@ -1250,6 +1274,7 @@ export function parseStylesContext(
         : undefined;
     const outlineLvl =
       getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val") ?? undefined;
+    const hasNumPr = getActiveNumPrInfo(pPr) !== null;
 
     styles.set(sid, {
       styleId: sid,
@@ -1267,6 +1292,7 @@ export function parseStylesContext(
       firstLineCm,
       leftIndTwip,
       outlineLvl,
+      hasNumPr,
     });
   }
 

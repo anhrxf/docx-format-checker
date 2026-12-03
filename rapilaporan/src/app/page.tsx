@@ -12,6 +12,7 @@ import { AuditResultCard } from "@/components/AuditResultCard";
 export default function HomePage() {
   const [ruleSourceTab, setRuleSourceTab] = useState<"preset" | "template">("preset");
   const [rule, setRule] = useState<FormatRule>(FORMAT_PRESETS[0]);
+  const [autoCorrectTemplate, setAutoCorrectTemplate] = useState(false);
   const [templateFile, setTemplateFile] = useState<File | null>(null);
   const [templateAnalysis, setTemplateAnalysis] = useState<TemplateAnalysisResult | null>(null);
   const [templateLoading, setTemplateLoading] = useState(false);
@@ -57,7 +58,9 @@ export default function HomePage() {
     setTemplateLoading(true);
     setTemplateError(null);
     try {
-      const analysis = await extractRuleFromTemplate(picked);
+      const analysis = await extractRuleFromTemplate(picked, {
+        autoCorrectStructure: autoCorrectTemplate,
+      });
       setTemplateFile(picked);
       setTemplateAnalysis(analysis);
       setRule(analysis.rule);
@@ -70,6 +73,36 @@ export default function HomePage() {
       );
     } finally {
       setTemplateLoading(false);
+    }
+  };
+
+  const handleToggleAutoCorrectTemplate = async (next: boolean) => {
+    setAutoCorrectTemplate(next);
+    if (templateFile) {
+      setTemplateLoading(true);
+      setTemplateError(null);
+      try {
+        const nextAnalysis = await extractRuleFromTemplate(templateFile, {
+          autoCorrectStructure: next,
+        });
+        setTemplateAnalysis(nextAnalysis);
+        setRule(nextAnalysis.rule);
+        if (file) {
+          await runAudit(file, nextAnalysis.rule);
+        }
+      } catch (err) {
+        setTemplateError(
+          err instanceof Error ? err.message : "Gagal memperbarui analisis template .docx."
+        );
+      } finally {
+        setTemplateLoading(false);
+      }
+    } else if (ruleSourceTab === "template") {
+      const nextRule = { ...rule, autoCorrectStructure: next };
+      setRule(nextRule);
+      if (file) {
+        await runAudit(file, nextRule);
+      }
     }
   };
 
@@ -100,7 +133,11 @@ export default function HomePage() {
     setFixingTemplate(true);
     setTemplateError(null);
     try {
-      const blob = await autoFixDocx(templateFile, templateAnalysis?.rule ?? rule);
+      const blob = await autoFixDocx(
+        templateFile,
+        templateAnalysis?.rule ?? rule,
+        { autoCorrectStructure: autoCorrectTemplate }
+      );
       triggerDocxDownload(
         blob,
         templateFile.name.replace(/(_bersih|_rapi)+\.docx$|\.docx$/i, "_bersih.docx")
@@ -129,7 +166,11 @@ export default function HomePage() {
     setFixing(true);
     setError(null);
     try {
-      const blob = await autoFixDocx(file, rule);
+      const blob = await autoFixDocx(
+        file,
+        rule,
+        ruleSourceTab === "template" ? { autoCorrectStructure: autoCorrectTemplate } : undefined
+      );
       triggerDocxDownload(
         blob,
         file.name.replace(/(_rapi)+\.docx$|\.docx$/i, "_rapi.docx")
@@ -184,6 +225,8 @@ export default function HomePage() {
               onChange={handleRuleChange}
               sourceTab={ruleSourceTab}
               onSourceTabChange={setRuleSourceTab}
+              autoCorrectStructure={autoCorrectTemplate}
+              onAutoCorrectChange={handleToggleAutoCorrectTemplate}
               templateAnalysis={templateAnalysis}
               templateLoading={templateLoading}
               templateError={templateError}
@@ -299,6 +342,15 @@ export default function HomePage() {
                 fixing={fixing}
                 fixedDone={fixedDone}
                 onAutoFix={handleAutoFix}
+                modeLabel={
+                  ruleSourceTab === "template" || rule.badge === "Dari Template"
+                    ? (ruleSourceTab === "template"
+                        ? autoCorrectTemplate
+                        : rule.autoCorrectStructure ?? false)
+                      ? "Ikuti Template · Auto-Correct"
+                      : "Ikuti Template · Murni"
+                    : undefined
+                }
               />
             ) : (
               <div className="flex h-full min-h-70 flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white/70 p-8 text-center">

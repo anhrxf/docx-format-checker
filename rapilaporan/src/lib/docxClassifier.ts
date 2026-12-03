@@ -10,6 +10,7 @@ import {
   getWAttr,
   hasExplicitPageBreak,
   hasParagraphDrawing,
+  hasParagraphMath,
   hasParagraphExplicitBoldOff,
   hasParagraphSoftBreak,
   hasParagraphTab,
@@ -42,6 +43,7 @@ export type BlockRole =
   | "signature"
   | "bibliography"
   | "code"
+  | "equation"
   | "list"
   | "media"
   | "empty"
@@ -367,7 +369,7 @@ function findPdfPageArtifactIndices(
   for (let i = coverEndIdx; i < bodyChildren.length; i++) {
     const el = bodyChildren[i];
     if (el.localName !== "p") continue;
-    if (hasParagraphDrawing(el)) continue;
+    if (hasParagraphDrawing(el) || hasParagraphMath(el)) continue;
 
     const pPr = findDirectChild(el, "pPr");
     const pStyleVal = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
@@ -717,6 +719,7 @@ export function classifyDocumentBlocks(
     const hasSoftBreak = hasParagraphSoftBreak(el);
     const hasPageBreak = hasExplicitPageBreak(el);
     const hasDrawing = hasParagraphDrawing(el);
+    const hasMath = hasParagraphMath(el);
 
     const push = (role: BlockRole) => {
       blocks.push({
@@ -742,8 +745,8 @@ export function classifyDocumentBlocks(
     // Halaman Cover
     if (i < coverEndIdx) {
       if (!txt) {
-        if (hasSect || hasDrawing || hasPageBreak) {
-          push(hasDrawing && !hasSect ? "cover" : "protected-empty");
+        if (hasSect || hasDrawing || hasMath || hasPageBreak) {
+          push((hasDrawing || hasMath) && !hasSect ? "cover" : "protected-empty");
         } else {
           push("cover");
         }
@@ -763,11 +766,14 @@ export function classifyDocumentBlocks(
       continue;
     }
 
-    // Paragraf kosong / media-only
+    // Paragraf kosong / media-only / equation-only
     if (!txt) {
       if (hasDrawing) {
         protectedEmptyStreak = 0;
         push("media");
+      } else if (hasMath) {
+        protectedEmptyStreak = 0;
+        push("equation");
       } else if (
         hasSect ||
         hasPageBreak ||
@@ -790,6 +796,12 @@ export function classifyDocumentBlocks(
       continue;
     }
     protectedEmptyStreak = 0;
+
+    // Persamaan matematika bernomor singkat (mis. <m:oMath> + "(1)")
+    if (hasMath && txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) {
+      push("equation");
+      continue;
+    }
 
     // APA repeated title tepat setelah halaman cover
     if (

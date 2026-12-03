@@ -16,6 +16,7 @@ interface AuditResultCardProps {
   fixing: boolean;
   fixedDone: boolean;
   onAutoFix: () => void;
+  modeLabel?: string;
 }
 
 export function AuditResultCard({
@@ -23,6 +24,7 @@ export function AuditResultCard({
   fixing,
   fixedDone,
   onAutoFix,
+  modeLabel,
 }: AuditResultCardProps) {
   const scoreColor =
     report.score >= 80
@@ -43,7 +45,20 @@ export function AuditResultCard({
               <FileText className="h-4 w-4 text-indigo-600" />
               <span className="truncate">{report.fileName}</span>
             </div>
-            <h2 className="mt-1 text-lg font-bold text-slate-900">Hasil Audit Format</h2>
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <h2 className="text-lg font-bold text-slate-900">Hasil Audit Format</h2>
+              {modeLabel && (
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                    modeLabel.includes("Auto-Correct")
+                      ? "bg-indigo-100 text-indigo-800 ring-indigo-200"
+                      : "bg-emerald-100 text-emerald-800 ring-emerald-200"
+                  }`}
+                >
+                  {modeLabel}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500">
               {report.passedChecks} dari {report.totalChecks} kriteria terpenuhi ·{" "}
               {report.stats.paragraphCount} paragraf · {report.stats.detectedColumns} kolom
