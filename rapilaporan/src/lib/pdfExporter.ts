@@ -25,6 +25,20 @@ interface ParagraphNumbering {
   ilvl: number;
 }
 
+interface BlockBound {
+  element: Element;
+  top: number;
+  bottom: number;
+  text: string;
+  fixedNum: string;
+  hasContent: boolean;
+  isHeading: boolean;
+  isImage: boolean;
+  isFigureCaption: boolean;
+  isSplittableParagraph: boolean;
+  isTocOrLink: boolean;
+}
+
 function cleanBaseName(baseFileName: string): string {
   let name = baseFileName.replace(/\.docx$/i, "").trim();
   let previousName: string;
@@ -131,12 +145,7 @@ function fixPreviewCounterResets(container: HTMLElement, wrapper: HTMLElement): 
         const isPageRule = selectors.some((selector) =>
           /(?:^|[\s>+~])section(?:[\s.#:[>+~]|$)/i.test(selector)
         );
-        if (isRootRule) {
-          for (const [name, count] of parseCounterReset(reset)) {
-            rootResets.set(name, count);
-          }
-          rule.style.removeProperty("counter-reset");
-        } else if (isPageRule) {
+        if (isRootRule || isPageRule) {
           for (const [name, count] of parseCounterReset(reset)) {
             rootResets.set(name, count);
           }
@@ -335,7 +344,9 @@ async function applyResolvedNumbering(
   }
 
   const countersByNumId = new Map<string, Map<number, number>>();
-  const paragraphs = Array.from(documentXml.getElementsByTagNameNS(W_NS, "body")[0]?.getElementsByTagNameNS(W_NS, "p") ?? []);
+  const paragraphs = Array.from(
+    documentXml.getElementsByTagNameNS(W_NS, "body")[0]?.getElementsByTagNameNS(W_NS, "p") ?? []
+  );
   const numberingRecords: Array<{ text: string; prefix: string }> = [];
   for (const paragraph of paragraphs) {
     const numbering = resolveParagraphNumbering(
@@ -402,9 +413,12 @@ async function applyResolvedNumbering(
     searchFrom = matchIndex + 1;
   }
 
+  const wrapperClass =
+    Array.from(wrapper.classList).find((className) => className.endsWith("-wrapper")) ??
+    "docx-wrapper";
   const overrideStyle = container.ownerDocument.createElement("style");
   overrideStyle.setAttribute("data-docx-preview-counter-fix", "");
-  overrideStyle.textContent = `.${Array.from(wrapper.classList).find((className) => className.endsWith("-wrapper")) ?? "docx-wrapper"} p[data-fixed-num]::before { content: attr(data-fixed-num) "\\00a0\\00a0" !important; }`;
+  overrideStyle.textContent = `.${wrapperClass} p[data-fixed-num]::before { content: attr(data-fixed-num) "\\00a0\\00a0" !important; }`;
   container
     .querySelectorAll("style[data-docx-preview-counter-fix]")
     .forEach((style) => style.remove());
@@ -421,12 +435,19 @@ export async function fixDocxPreviewCounters(
   await applyResolvedNumbering(container, wrapper, docxBlob);
 }
 
-function hideStaticFooterPageNumbers(wrapper: HTMLElement): void {
+function hideStaticFooterPageNumbers(wrapper: HTMLElement): boolean {
+  let hiddenAny = false;
   for (const footer of Array.from(wrapper.querySelectorAll<HTMLElement>("footer"))) {
-    if ((footer.textContent ?? "").replace(/\s+/g, "").trim() === "1") {
+    const text = (footer.textContent ?? "").replace(/\s+/g, "").trim();
+    if (
+      text.length > 0 &&
+      /^(?:PAGE(?:\d+|[ivxlcdm]+)?|\d+|[ivxlcdm]+)$/i.test(text)
+    ) {
       footer.style.visibility = "hidden";
+      hiddenAny = true;
     }
   }
+  return hiddenAny;
 }
 
 function isCanvasBlank(canvas: HTMLCanvasElement): boolean {
@@ -443,6 +464,145 @@ function isCanvasBlank(canvas: HTMLCanvasElement): boolean {
     }
   }
   return sampleCount === 0 || inkCount / sampleCount < 0.0001;
+}
+
+function findLastInkY(canvas: HTMLCanvasElement): number {
+  const context = canvas.getContext("2d");
+  if (!context) return canvas.height;
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+  for (let y = canvas.height - 1; y >= 0; y--) {
+    const rowStart = y * canvas.width * 4;
+    for (let x = 0; x < canvas.width; x += 4) {
+      const pixel = rowStart + x * 4;
+      if (data[pixel] < 245 || data[pixel + 1] < 245 || data[pixel + 2] < 245) {
+        return y + 1;
+      }
+    }
+  }
+  return 0;
+}
+
+function toLowerRoman(value: number): string {
+  const numerals: Array<[number, string]> = [
+    [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"],
+    [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"],
+    [5, "v"], [4, "iv"], [1, "i"],
+  ];
+  let remaining = value;
+  let result = "";
+  for (const [amount, numeral] of numerals) {
+    while (remaining >= amount) {
+      result += numeral;
+      remaining -= amount;
+    }
+  }
+  return result;
+}
+
+function isElementTocOrLink(element: Element): boolean {
+  if (element.closest("a") !== null || element.querySelector("a") !== null) {
+    return true;
+  }
+  const className = element.className?.toString() ?? "";
+  if (/toc|tableoffigures/i.test(className)) return true;
+  const rawText = element.textContent ?? "";
+  return /\t\s*(?:\d+|[ivxlcdm]+)\s*$/i.test(rawText);
+}
+
+function isElementVisuallyBold(element: Element, style: CSSStyleDeclaration): boolean {
+  const weight = Number.parseInt(style.fontWeight, 10);
+  if (weight >= 600 || style.fontWeight === "bold") return true;
+
+  const totalTextLen = (element.textContent ?? "").replace(/\s+/g, "").length;
+  if (totalTextLen === 0) return false;
+
+  let boldTextLen = 0;
+  for (const child of Array.from(element.querySelectorAll("span, b, strong"))) {
+    if (child.querySelector("span, b, strong") !== null) continue;
+    const childTextLen = (child.textContent ?? "").replace(/\s+/g, "").length;
+    if (childTextLen === 0) continue;
+    const childStyle = getComputedStyle(child);
+    const childWeight = Number.parseInt(childStyle.fontWeight, 10);
+    if (
+      child.tagName === "B" ||
+      child.tagName === "STRONG" ||
+      childWeight >= 600 ||
+      childStyle.fontWeight === "bold"
+    ) {
+      boldTextLen += childTextLen;
+    }
+  }
+  return boldTextLen / totalTextLen >= 0.7;
+}
+
+function isStandaloneMajorHeading(element: Element, text: string): boolean {
+  if (!text || text.length > 45) return false;
+  if (element.closest("table") !== null) return false;
+  if (isElementTocOrLink(element)) return false;
+
+  const fixedNum = (element.getAttribute("data-fixed-num") ?? "").trim();
+  if (/^\d+\.$/.test(fixedNum)) return false;
+
+  if (/^BAB\s+(?:\d+|[IVX]+)$/i.test(fixedNum)) return true;
+
+  const isExactMajorTitle =
+    text === "DAFTAR PUSTAKA" ||
+    text === "LAMPIRAN" ||
+    text === "REFERENCES" ||
+    text === "BIBLIOGRAPHY" ||
+    text === "WORKS CITED" ||
+    /^BAB\s+(?:\d+|[IVX]+)(?:\s+[A-Z][A-Z\s]{1,35})?$/.test(text);
+
+  if (!isExactMajorTitle) return false;
+
+  const className = element.className?.toString() ?? "";
+  const style = getComputedStyle(element);
+  return (
+    /^H1$/i.test(element.tagName) ||
+    /heading\s*1/i.test(className) ||
+    isElementVisuallyBold(element, style)
+  );
+}
+
+function getParagraphLineBounds(
+  element: Element,
+  sectionTop: number,
+  scale: number
+): Array<{ top: number; bottom: number }> {
+  const doc = element.ownerDocument;
+  if (!doc) return [];
+  const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const rawRects: Array<{ top: number; bottom: number }> = [];
+  let node = walker.nextNode();
+  while (node) {
+    if ((node.textContent ?? "").trim().length > 0) {
+      const range = doc.createRange();
+      range.selectNodeContents(node);
+      for (const rect of Array.from(range.getClientRects())) {
+        if (rect.height >= 2 && rect.width >= 1) {
+          rawRects.push({
+            top: (rect.top - sectionTop) * scale,
+            bottom: (rect.bottom - sectionTop) * scale,
+          });
+        }
+      }
+    }
+    node = walker.nextNode();
+  }
+  if (rawRects.length === 0) return [];
+  rawRects.sort((a, b) => a.top - b.top);
+
+  const merged: Array<{ top: number; bottom: number }> = [];
+  for (const r of rawRects) {
+    const prev = merged[merged.length - 1];
+    if (prev && Math.abs(r.top - prev.top) <= 6 * scale) {
+      prev.top = Math.min(prev.top, r.top);
+      prev.bottom = Math.max(prev.bottom, r.bottom);
+    } else {
+      merged.push({ top: r.top, bottom: r.bottom });
+    }
+  }
+  return merged;
 }
 
 export async function exportDocxToPdfDownload(
@@ -468,24 +628,24 @@ export async function exportDocxToPdfDownload(
     await renderAsync(docxBlob, renderTarget, styleTarget, DOCX_RENDER_OPTIONS);
     await fixDocxPreviewCounters(container, docxBlob);
     const wrapper = renderTarget.querySelector<HTMLElement>(".docx-wrapper");
-    if (wrapper) hideStaticFooterPageNumbers(wrapper);
+    const hadStaticFooters = wrapper ? hideStaticFooterPageNumbers(wrapper) : false;
     await waitForImages(container);
 
     const sections = Array.from(
       wrapper?.querySelectorAll(":scope > section") ??
         renderTarget.querySelectorAll("section")
-    )
-      .filter((section) => {
-        const hasText = (section.textContent ?? "").trim().length > 0;
-        const hasVisualContent = section.querySelector(
-          "img, table, svg, canvas, math"
-        ) !== null;
-        return hasText || hasVisualContent;
-      }) as HTMLElement[];
+    ).filter((section) => {
+      const hasText = (section.textContent ?? "").trim().length > 0;
+      const hasVisualContent =
+        section.querySelector("img, table, svg, canvas, math") !== null;
+      return hasText || hasVisualContent;
+    }) as HTMLElement[];
+
     if (sections.length === 0) {
       throw new Error("Renderer tidak menemukan halaman pada dokumen .docx.");
     }
 
+    const addPageNumbers = Boolean(rule.pageNumbering) || hadStaticFooters;
     const paper = getPaperSizeMm(rule);
     const paperWmm = paper.width;
     const paperHmm = paper.height;
@@ -495,16 +655,21 @@ export async function exportDocxToPdfDownload(
     const portraitRefWidthPx = nonZeroSectionWidths.length
       ? Math.min(...nonZeroSectionWidths)
       : Math.min(paperWmm, paperHmm) * (96 / 25.4);
+
     const pdfPages: Array<{
       dataUrl: string;
       pageW: number;
       pageH: number;
       renderHmm: number;
+      renderWmm: number;
       destYmm: number;
+      destXmm: number;
       orientation: "landscape" | "portrait";
+      startsMainBody: boolean;
     }> = [];
 
-    for (const section of sections) {
+    for (let sectionIdx = 0; sectionIdx < sections.length; sectionIdx++) {
+      const section = sections[sectionIdx];
       const isLandscape = section.offsetWidth > portraitRefWidthPx * 1.15;
       const pageW = isLandscape
         ? Math.max(paperWmm, paperHmm)
@@ -513,11 +678,13 @@ export async function exportDocxToPdfDownload(
         ? Math.min(paperWmm, paperHmm)
         : Math.max(paperWmm, paperHmm);
       const orientation = isLandscape ? "landscape" : "portrait";
+
       const fullCanvas = await toCanvas(section, {
         pixelRatio: 2,
         backgroundColor: "#ffffff",
         cacheBust: true,
       });
+
       const pxPerMm = fullCanvas.width / pageW;
       const sectionRect = section.getBoundingClientRect();
       const scale = fullCanvas.height / Math.max(1, section.offsetHeight);
@@ -531,10 +698,229 @@ export async function exportDocxToPdfDownload(
         computedTopPaddingPx > 0
           ? clampMargin((computedTopPaddingPx * scale) / pxPerMm)
           : fallbackTopMarginMm;
-      const bottomMarginMm =
+      const measuredBottomMarginMm =
         computedBottomPaddingPx > 0
           ? clampMargin((computedBottomPaddingPx * scale) / pxPerMm)
           : fallbackBottomMarginMm;
+      const bottomMarginMm = Math.max(24, Math.min(measuredBottomMarginMm, 28));
+      const topMarginPx = topMarginMm * pxPerMm;
+      const fullPagePx = Math.floor(pageH * pxPerMm);
+      const lastInkY = findLastInkY(fullCanvas);
+      if (lastInkY === 0) continue;
+
+      const blockElements = Array.from(
+        section.querySelectorAll("p, tr, h1, h2, h3, h4, li, img")
+      ).filter(
+        (el) => !(el.tagName === "P" && el.closest("td, th") !== null)
+      );
+
+      const blockBounds: BlockBound[] = blockElements
+        .map((block) => {
+          const rect = block.getBoundingClientRect();
+          const top = (rect.top - sectionRect.top) * scale;
+          const bottom = (rect.bottom - sectionRect.top) * scale;
+          const style = getComputedStyle(block);
+          const text = (block.textContent ?? "").replace(/\s+/g, " ").trim();
+          const fixedNum = (block.getAttribute("data-fixed-num") ?? "").trim();
+          const isImage =
+            block.tagName === "IMG" ||
+            block.querySelector("img, svg, canvas") !== null;
+          const hasMath = block.querySelector("math") !== null;
+          const hasContent = text.length > 0 || isImage || hasMath;
+          const isTocOrLink = isElementTocOrLink(block);
+          const classAndStyle = `${block.className?.toString() ?? ""} ${block.getAttribute("style") ?? ""}`;
+          const inTable = block.tagName === "TR" || block.closest("table") !== null;
+          const isBold = hasContent && !inTable ? isElementVisuallyBold(block, style) : false;
+
+          const hasHeadingNumberPrefix =
+            /^(?:BAB\s+(?:\d+|[IVX]+)|\d+(?:\.\d+)+)$/i.test(fixedNum) ||
+            (/^\d+(?:\.\d+)+\s+/.test(text) && isBold) ||
+            (/^BAB\s+(?:\d+|[IVX]+)\b/i.test(text) && isBold);
+
+          const isShortBoldHeading =
+            text.length > 0 &&
+            text.length <= 95 &&
+            !/[.?!:]$/.test(text) &&
+            isBold &&
+            !/^\d+\.$/.test(fixedNum);
+
+          const isTableCaption =
+            /^Tabel\s+\d+/i.test(text) && text.length <= 140;
+
+          const isFigureCaption =
+            !inTable &&
+            !isTocOrLink &&
+            /^Gambar\s+\d+/i.test(text) &&
+            text.length <= 180;
+
+          const isHeading =
+            hasContent &&
+            !inTable &&
+            !isTocOrLink &&
+            (/^(H[1-4])$/i.test(block.tagName) ||
+              /heading\s*[1-4]/i.test(classAndStyle) ||
+              hasHeadingNumberPrefix ||
+              style.breakAfter === "avoid" ||
+              style.pageBreakAfter === "avoid" ||
+              isShortBoldHeading ||
+              isTableCaption);
+
+          const isSplittableParagraph =
+            block.tagName === "P" &&
+            hasContent &&
+            !inTable &&
+            !isImage &&
+            !hasMath &&
+            !isHeading &&
+            !isFigureCaption &&
+            !isTocOrLink;
+
+          return {
+            element: block,
+            top,
+            bottom,
+            text,
+            fixedNum,
+            hasContent,
+            isHeading,
+            isImage,
+            isFigureCaption,
+            isSplittableParagraph,
+            isTocOrLink,
+          };
+        })
+        .filter(
+          (bounds) =>
+            bounds.bottom - bounds.top >= 1 &&
+            bounds.bottom > 0 &&
+            bounds.top < fullCanvas.height
+        );
+
+      const forcedBreakYs = Array.from(
+        section.querySelectorAll("br, p, h1, h2, h3, h4")
+      )
+        .filter((el) => !(el.tagName === "P" && el.closest("td, th") !== null))
+        .map((element) => {
+          const rect = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const top = (rect.top - sectionRect.top) * scale;
+          const explicitBreakBefore =
+            element instanceof HTMLBRElement &&
+            (element.style.pageBreakBefore === "always" ||
+              element.style.breakBefore === "page" ||
+              element.style.pageBreakAfter === "always");
+          const computedBreakBefore =
+            !(element instanceof HTMLBRElement) &&
+            !isElementTocOrLink(element) &&
+            (style.breakBefore === "page" || style.pageBreakBefore === "always");
+          const text = (element.textContent ?? "").replace(/\s+/g, " ").trim();
+          const majorHeadingBreak =
+            !(element instanceof HTMLBRElement) &&
+            top > topMarginPx + 40 &&
+            isStandaloneMajorHeading(element, text);
+
+          return {
+            top,
+            forced: explicitBreakBefore || computedBreakBefore || majorHeadingBreak,
+          };
+        })
+        .filter((item) => item.forced && item.top > 0 && item.top < fullCanvas.height)
+        .map((item) => item.top)
+        .sort((a, b) => a - b);
+
+      const startsMainBodyInRange = (startY: number, endY: number) =>
+        blockBounds.some(
+          (block) =>
+            !block.isTocOrLink &&
+            block.top >= startY - 4 &&
+            block.top < endY &&
+            (/^BAB\s+(?:1|I)$/i.test(block.fixedNum) ||
+              block.text === "PENDAHULUAN" ||
+              block.text === "CHAPTER 1" ||
+              /^BAB\s+(?:1|I)(?:\s+PENDAHULUAN)?$/.test(block.text))
+        );
+
+      // Single-page fit check with guaranteed bottom clearance for footer page numbers
+      const willStampFooterOnSection = addPageNumbers && sectionIdx > 0;
+      const safeBottomReserveMm = willStampFooterOnSection ? 22 : 10;
+      const usableSinglePageHmm = pageH - safeBottomReserveMm;
+      const usableSinglePagePx = Math.floor(usableSinglePageHmm * pxPerMm);
+
+      if (forcedBreakYs.length === 0 && lastInkY <= fullPagePx * 1.18) {
+        if (lastInkY <= usableSinglePagePx) {
+          const pageCanvas = document.createElement("canvas");
+          pageCanvas.width = fullCanvas.width;
+          pageCanvas.height = usableSinglePagePx;
+          const context = pageCanvas.getContext("2d");
+          if (!context) {
+            throw new Error("Browser tidak dapat membuat halaman PDF dari dokumen.");
+          }
+          context.fillStyle = "#ffffff";
+          context.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+          context.drawImage(
+            fullCanvas,
+            0,
+            0,
+            fullCanvas.width,
+            Math.min(fullCanvas.height, usableSinglePagePx),
+            0,
+            0,
+            fullCanvas.width,
+            Math.min(fullCanvas.height, usableSinglePagePx)
+          );
+          if (!isCanvasBlank(pageCanvas)) {
+            pdfPages.push({
+              dataUrl: pageCanvas.toDataURL("image/jpeg", 0.95),
+              pageW,
+              pageH,
+              renderHmm: usableSinglePageHmm,
+              renderWmm: pageW,
+              destYmm: 0,
+              destXmm: 0,
+              orientation,
+              startsMainBody: startsMainBodyInRange(0, lastInkY),
+            });
+          }
+        } else {
+          const fitCanvas = document.createElement("canvas");
+          fitCanvas.width = fullCanvas.width;
+          fitCanvas.height = Math.min(lastInkY + 4, fullCanvas.height);
+          const fitContext = fitCanvas.getContext("2d");
+          if (!fitContext) {
+            throw new Error("Browser tidak dapat membuat halaman PDF dari dokumen.");
+          }
+          fitContext.fillStyle = "#ffffff";
+          fitContext.fillRect(0, 0, fitCanvas.width, fitCanvas.height);
+          fitContext.drawImage(
+            fullCanvas,
+            0,
+            0,
+            fullCanvas.width,
+            fitCanvas.height,
+            0,
+            0,
+            fullCanvas.width,
+            fitCanvas.height
+          );
+          if (!isCanvasBlank(fitCanvas)) {
+            const fitScale = usableSinglePagePx / fitCanvas.height;
+            const renderWmm = pageW * fitScale;
+            pdfPages.push({
+              dataUrl: fitCanvas.toDataURL("image/jpeg", 0.95),
+              pageW,
+              pageH,
+              renderHmm: usableSinglePageHmm,
+              renderWmm,
+              destYmm: 0,
+              destXmm: (pageW - renderWmm) / 2,
+              orientation,
+              startsMainBody: startsMainBodyInRange(0, lastInkY),
+            });
+          }
+        }
+        continue;
+      }
+
       const firstSliceMaxPx = Math.floor((pageH - bottomMarginMm) * pxPerMm);
       const contSliceMaxPx = Math.floor(
         (pageH - topMarginMm - bottomMarginMm) * pxPerMm
@@ -542,33 +928,122 @@ export async function exportDocxToPdfDownload(
       if (firstSliceMaxPx <= 0 || contSliceMaxPx <= 0) {
         throw new Error("Margin dokumen terlalu besar untuk ukuran halaman PDF.");
       }
-      const blockBounds = Array.from(
-        section.querySelectorAll("p, tr, h1, h2, h3, h4, li, img, table")
-      )
-        .map((block) => {
-          const rect = block.getBoundingClientRect();
-          return {
-            top: (rect.top - sectionRect.top) * scale,
-            bottom: (rect.bottom - sectionRect.top) * scale,
-          };
-        })
-        .filter((bounds) => bounds.bottom > 0 && bounds.top < fullCanvas.height);
 
       for (let y = 0; y < fullCanvas.height - 8; ) {
         const sliceMaxPx = y === 0 ? firstSliceMaxPx : contSliceMaxPx;
         let nextY = Math.min(y + sliceMaxPx, fullCanvas.height);
-        if (nextY < fullCanvas.height) {
-          const snapTop = blockBounds
+        let isForcedCut = false;
+
+        // 1. Respect explicit forced page breaks inside section
+        const forcedBreakY = forcedBreakYs.find(
+          (breakY) => breakY > y + 40 && breakY < nextY
+        );
+        if (forcedBreakY !== undefined) {
+          nextY = Math.floor(forcedBreakY);
+          isForcedCut = true;
+        }
+
+        // 2. Smart break: line-level split for long narrative paragraphs, block-level snap for images/rows/headings
+        if (!isForcedCut && nextY < fullCanvas.height) {
+          const straddling = blockBounds
             .filter(
               (block) =>
-                block.top < nextY &&
-                block.bottom > nextY &&
-                block.bottom - block.top < sliceMaxPx * 0.65 &&
-                block.top > y + sliceMaxPx * 0.35
+                block.hasContent && block.top < nextY && block.bottom > nextY
             )
-            .reduce((earliest, block) => Math.min(earliest, block.top), nextY);
-          if (snapTop < nextY && Math.floor(snapTop) > y + 8) {
-            nextY = Math.floor(snapTop);
+            .sort((a, b) => a.top - b.top);
+
+          if (straddling.length > 0) {
+            const target = straddling[0];
+            let resolvedByLines = false;
+
+            if (target.isSplittableParagraph) {
+              const allLines = getParagraphLineBounds(
+                target.element,
+                sectionRect.top,
+                scale
+              );
+              const visibleLines = allLines.filter((line) => line.bottom > y + 2);
+              const linesAbove = visibleLines.filter((line) => line.bottom <= nextY);
+              const linesBelow = visibleLines.length - linesAbove.length;
+
+              // Word widow/orphan control: keep at least 2 lines above and 2 lines below
+              if (linesAbove.length >= 2 && linesBelow >= 2) {
+                const lastAbove = linesAbove[linesAbove.length - 1];
+                const firstBelow = visibleLines[linesAbove.length];
+                const midY = Math.floor((lastAbove.bottom + firstBelow.top) / 2);
+                if (midY > y + 8 && midY <= nextY + 4) {
+                  nextY = midY;
+                  resolvedByLines = true;
+                }
+              }
+            }
+
+            if (
+              !resolvedByLines &&
+              target.bottom - target.top < sliceMaxPx * 0.78 &&
+              target.top > y + sliceMaxPx * 0.2
+            ) {
+              const snapped = Math.floor(target.top);
+              if (snapped > y + 8) {
+                nextY = snapped;
+              }
+            }
+          }
+        }
+
+        // 3. Prevent orphan headings & table captions (including stacked H2 + H3)
+        if (!isForcedCut && nextY < fullCanvas.height) {
+          const sliceBlocks = blockBounds
+            .filter(
+              (block) =>
+                block.hasContent &&
+                block.top >= y - 4 &&
+                block.top < nextY - 2
+            )
+            .sort((a, b) => a.top - b.top);
+
+          while (sliceBlocks.length > 0) {
+            const last = sliceBlocks[sliceBlocks.length - 1];
+            if (
+              last.isHeading &&
+              last.top > y + sliceMaxPx * 0.2 &&
+              Math.floor(last.top) > y + 8
+            ) {
+              nextY = Math.floor(last.top);
+              sliceBlocks.pop();
+            } else {
+              break;
+            }
+          }
+        }
+
+        // 4. Keep figure images attached to their immediately following "Gambar X.Y" caption
+        if (!isForcedCut && nextY < fullCanvas.height) {
+          const nextContentBlock = blockBounds.find(
+            (block) => block.hasContent && block.top >= nextY - 2
+          );
+          if (nextContentBlock?.isFigureCaption) {
+            const captionAllowancePx = Math.floor(8 * pxPerMm);
+            if (nextContentBlock.bottom <= y + sliceMaxPx + captionAllowancePx) {
+              nextY = Math.min(fullCanvas.height, Math.ceil(nextContentBlock.bottom) + 2);
+            } else {
+              const prevBlocks = blockBounds
+                .filter(
+                  (block) =>
+                    block.hasContent &&
+                    block.top >= y - 4 &&
+                    block.top < nextY - 2
+                )
+                .sort((a, b) => a.top - b.top);
+              const lastBeforeBreak = prevBlocks[prevBlocks.length - 1];
+              if (
+                lastBeforeBreak?.isImage &&
+                lastBeforeBreak.top > y + sliceMaxPx * 0.15 &&
+                Math.floor(lastBeforeBreak.top) > y + 8
+              ) {
+                nextY = Math.floor(lastBeforeBreak.top);
+              }
+            }
           }
         }
 
@@ -600,8 +1075,11 @@ export async function exportDocxToPdfDownload(
             pageW,
             pageH,
             renderHmm: sliceH / pxPerMm,
+            renderWmm: pageW,
             destYmm: y === 0 ? 0 : topMarginMm,
+            destXmm: 0,
             orientation,
+            startsMainBody: startsMainBodyInRange(y, y + sliceH),
           });
         }
         y += sliceH;
@@ -609,6 +1087,9 @@ export async function exportDocxToPdfDownload(
     }
 
     let pdf: InstanceType<typeof jsPDF> | null = null;
+    let mainBodyStarted = false;
+    let romanPageNumber = 0;
+    let arabicPageNumber = 0;
 
     for (let i = 0; i < pdfPages.length; i++) {
       const page = pdfPages[i];
@@ -624,13 +1105,31 @@ export async function exportDocxToPdfDownload(
       pdf?.addImage(
         page.dataUrl,
         "JPEG",
-        0,
+        page.destXmm,
         page.destYmm,
-        page.pageW,
+        page.renderWmm,
         page.renderHmm,
         undefined,
         "FAST"
       );
+
+      if (page.startsMainBody) mainBodyStarted = true;
+      if (addPageNumbers && i > 0) {
+        let pageNumber: string;
+        if (mainBodyStarted) {
+          arabicPageNumber++;
+          pageNumber = String(arabicPageNumber);
+        } else {
+          romanPageNumber++;
+          pageNumber = toLowerRoman(romanPageNumber);
+        }
+        pdf?.setFont("times", "normal");
+        pdf?.setFontSize(11);
+        pdf?.setTextColor(0, 0, 0);
+        pdf?.text(pageNumber, page.pageW / 2, page.pageH - 12, {
+          align: "center",
+        });
+      }
       onProgress?.(i + 1, pdfPages.length);
     }
 
@@ -700,6 +1199,7 @@ export async function exportDocxToVectorPdfPrint(
       iframeDocument.head,
       DOCX_RENDER_OPTIONS
     );
+    await fixDocxPreviewCounters(iframeDocument.body, docxBlob);
     await waitForImages(iframeDocument);
 
     await new Promise<void>((resolve, reject) => {
