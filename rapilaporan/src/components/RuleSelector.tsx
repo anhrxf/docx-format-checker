@@ -373,17 +373,23 @@ export function RuleSelector({
                     <span className="truncate text-xs font-bold text-slate-900">
                       {templateAnalysis.templateFileName}
                     </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        templateAnalysis.templateScore >= 90
-                          ? "bg-emerald-100 text-emerald-800"
-                          : templateAnalysis.templateScore >= 70
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-rose-100 text-rose-800"
-                      }`}
-                    >
-                      Konsistensi Template {templateAnalysis.templateScore}/100
-                    </span>
+                    {autoCorrectStructure ? (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          templateAnalysis.templateScore >= 90
+                            ? "bg-emerald-100 text-emerald-800"
+                            : templateAnalysis.templateScore >= 70
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-rose-100 text-rose-800"
+                        }`}
+                      >
+                        Konsistensi Template {templateAnalysis.templateScore}/100
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                        Mode Murni
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 text-[11px] text-slate-600">
                     {templateAnalysis.rule.customPaperTwip?.label ?? templateAnalysis.rule.paper} ·{" "}

@@ -39,6 +39,7 @@ import {
   hasParagraphMath,
   hasParagraphTab,
   isHiddenTocAnchor,
+  isHyperlinkRun,
   isParagraphBold,
   mergeParagraphInto,
   parseBulletNumKeys,
@@ -2883,7 +2884,8 @@ export async function auditDocx(
   const totalChecks = 9;
   let passedChecks = 0;
 
-  const auditAutoCorrect = rule.autoCorrectStructure ?? true;
+  const isStrictTemplateMode = rule.autoCorrectStructure === false;
+  const auditAutoCorrect = !isStrictTemplateMode;
   const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
   const lastSect = sectPrs.length > 0 ? sectPrs[sectPrs.length - 1] : null;
   const tol = rule.toleranceCm ?? 0.2;
@@ -2920,7 +2922,7 @@ export async function auditDocx(
       severity: "error",
       title: `Ukuran kertas bukan ${expectedPaperLabel}`,
       detail: `Terdeteksi ${detectedPaper}, standar preset membutuhkan ${expectedPaperLabel}.`,
-      autoFixable: secLayoutAutoFixable,
+      autoFixable: isStrictTemplateMode && sectPrs.length > 1 ? false : secLayoutAutoFixable,
     });
   }
 
@@ -2935,12 +2937,25 @@ export async function auditDocx(
       }
     : null;
 
+  const marginMatchesRule = (section: Element) => {
+    const sectionMargins = findDirectChild(section, "pgMar");
+    if (!sectionMargins) return false;
+    return (
+      Math.abs(twipToCm(Number(getWAttr(sectionMargins, "top") ?? 0)) - rule.marginsCm.top) <= tol &&
+      Math.abs(twipToCm(Number(getWAttr(sectionMargins, "bottom") ?? 0)) - rule.marginsCm.bottom) <= tol &&
+      Math.abs(twipToCm(Number(getWAttr(sectionMargins, "left") ?? 0)) - rule.marginsCm.left) <= tol &&
+      Math.abs(twipToCm(Number(getWAttr(sectionMargins, "right") ?? 0)) - rule.marginsCm.right) <= tol
+    );
+  };
   const marginOk =
-    detectedMarginsCm !== null &&
-    Math.abs(detectedMarginsCm.top - rule.marginsCm.top) <= tol &&
-    Math.abs(detectedMarginsCm.bottom - rule.marginsCm.bottom) <= tol &&
-    Math.abs(detectedMarginsCm.left - rule.marginsCm.left) <= tol &&
-    Math.abs(detectedMarginsCm.right - rule.marginsCm.right) <= tol;
+    (isStrictTemplateMode && sectPrs.length > 1) ||
+    (sectPrs.length > 1
+      ? Array.from(sectPrs).some(marginMatchesRule)
+      : detectedMarginsCm !== null &&
+        Math.abs(detectedMarginsCm.top - rule.marginsCm.top) <= tol &&
+        Math.abs(detectedMarginsCm.bottom - rule.marginsCm.bottom) <= tol &&
+        Math.abs(detectedMarginsCm.left - rule.marginsCm.left) <= tol &&
+        Math.abs(detectedMarginsCm.right - rule.marginsCm.right) <= tol);
 
   if (marginOk) {
     passedChecks++;
@@ -2989,11 +3004,15 @@ export async function auditDocx(
   for (const blk of blocks) {
     if (
       blk.role === "hidden-anchor" ||
+      blk.role === "cover" ||
+      blk.role === "cover-table" ||
       blk.role === "empty" ||
       blk.role === "protected-empty" ||
       blk.role === "pdf-page-artifact" ||
       blk.role === "code" ||
-      blk.role === "equation"
+      blk.role === "equation" ||
+      blk.role === "signature" ||
+      (isStrictTemplateMode && blk.role !== "body")
     ) {
       continue;
     }
@@ -3004,6 +3023,7 @@ export async function auditDocx(
       const pStyle = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? blk.pStyleVal;
       for (const r of getParagraphVisibleRuns(p)) {
         if (!getRunText(r).trim()) continue;
+        if (isHyperlinkRun(r)) continue;
         const eff = getEffectiveRunProps(r, pStyle, styleCtx, pPrRPr);
         fontCounts.set(eff.font, (fontCounts.get(eff.font) ?? 0) + 1);
         if (isBodyLike) {
@@ -3015,13 +3035,18 @@ export async function auditDocx(
         const upCol = eff.color.toUpperCase();
         const isBlackOrAuto = upCol === "000000" || upCol === "AUTO";
         const isExpectedH1Col = isH1 && upCol === allowedH1Color;
-        if (!isBlackOrAuto && !isExpectedH1Col && upCol !== "FFFFFF") {
+        if (
+          !isStrictTemplateMode &&
+          !isBlackOrAuto &&
+          !isExpectedH1Col &&
+          upCol !== "FFFFFF"
+        ) {
           nonBlackRuns++;
         }
       }
     };
 
-    if (blk.role === "table" || blk.role === "cover-table" || blk.role === "layout-table") {
+    if (blk.role === "table" || blk.role === "layout-table") {
       const ps = blk.el.getElementsByTagNameNS(W_NS, "p");
       for (let pi = 0; pi < ps.length; pi++) {
         inspectParagraphRuns(ps[pi], false, false);
@@ -3101,9 +3126,11 @@ export async function auditDocx(
 
   for (const blk of blocks) {
     if (blk.role === "empty") {
-      emptyStreak++;
-      if (emptyStreak >= 2) {
-        excessEmptyParagraphs++;
+      if (!isStrictTemplateMode) {
+        emptyStreak++;
+        if (emptyStreak >= 2) {
+          excessEmptyParagraphs++;
+        }
       }
       continue;
     }
@@ -3141,7 +3168,7 @@ export async function auditDocx(
       resolveStyleProp(styleCtx, blk.pStyleVal, "lineSpacing") ??
       styleCtx.defaultLineSpacing;
 
-    if (blk.role === "body" || blk.role === "list") {
+    if (blk.role === "body" || (!isStrictTemplateMode && blk.role === "list")) {
       spCounts.set(effSpacing, (spCounts.get(effSpacing) ?? 0) + 1);
     }
 
@@ -3171,7 +3198,11 @@ export async function auditDocx(
       else if (blk.role === "h4" || blk.role === "h5") headingCounts.h4++;
 
       // Cek lompatan level heading (docx-style-auditor: H1 -> H3)
-      if (lastHeadingLevel !== null && hNum - lastHeadingLevel >= 2) {
+      if (
+        !isStrictTemplateMode &&
+        lastHeadingLevel !== null &&
+        hNum - lastHeadingLevel >= 2
+      ) {
         headingJumps++;
         if (jumpExamples.length < 3) {
           jumpExamples.push(`H${lastHeadingLevel} → H${hNum}: "${blk.text.slice(0, 45)}"`);
@@ -3250,7 +3281,7 @@ export async function auditDocx(
         }
       }
 
-      if (hasHeadingProblem && (auditAutoCorrect || /^heading/i.test(blk.pStyleVal))) {
+      if (!isStrictTemplateMode && hasHeadingProblem) {
         headingIssues++;
         if (headingExamples.length < 3) {
           headingExamples.push(blk.text.slice(0, 50));
@@ -3270,7 +3301,7 @@ export async function auditDocx(
           const szVal = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val");
           return szVal && Math.abs(Number(szVal) / 2 - styleTargetPt) > 0.5;
         });
-        if (hasConflictingDirectSz) {
+        if (!isStrictTemplateMode && hasConflictingDirectSz) {
           directOverrideHeadings++;
           if (overrideExamples.length < 3) {
             overrideExamples.push(blk.text.slice(0, 45));
@@ -3329,7 +3360,7 @@ export async function auditDocx(
   // Hasil Cek 6: Spasi Baris
   const dominantSpacing =
     [...spCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
-    styleCtx.defaultLineSpacing;
+    (isStrictTemplateMode ? rule.lineSpacing : styleCtx.defaultLineSpacing);
   if (Math.abs(dominantSpacing - rule.lineSpacing) <= 0.1) {
     passedChecks++;
   } else {
@@ -3398,12 +3429,14 @@ export async function auditDocx(
 
   // Hasil Cek 9: Style Consistency (docx-style-auditor)
   const consistencyProblemCount =
-    headingJumps + directOverrideHeadings + excessEmptyParagraphs;
+    headingJumps +
+    directOverrideHeadings +
+    (isStrictTemplateMode ? 0 : excessEmptyParagraphs);
 
   if (consistencyProblemCount === 0) {
     passedChecks++;
   } else {
-    if (excessEmptyParagraphs > 0) {
+    if (!isStrictTemplateMode && excessEmptyParagraphs > 0) {
       issues.push({
         id: "excess-empty-paragraphs",
         category: "consistency",

@@ -169,9 +169,13 @@ export default function HomePage() {
           ? { autoCorrectStructure: autoCorrectTemplate }
           : undefined
       );
+      const outputBaseName = file.name
+        .replace(/\.docx$/i, "")
+        .replace(/(?:_rapi)?\s*\(\d+\)$/i, "")
+        .replace(/_rapi$/i, "");
       triggerDocxDownload(
         blob,
-        file.name.replace(/(_rapi)+\.docx$|\.docx$/i, "_rapi.docx")
+        `${outputBaseName}_rapi.docx`
       );
       setFixedDone(true);
     } catch (err) {

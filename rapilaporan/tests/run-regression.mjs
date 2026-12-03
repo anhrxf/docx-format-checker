@@ -1296,7 +1296,7 @@ async function verifyPtaTemplateAndModes() {
   );
   z.file(
     "word/_rels/document.xml.rels",
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>`
   );
   z.file(
     "word/numbering.xml",
@@ -1342,6 +1342,7 @@ async function verifyPtaTemplateAndModes() {
     cleanBodyP("Pengujian dilakukan terhadap konsistensi pemodelan proses bisnis, integrasi basis data relasional, serta kehandalan layanan aplikasi selama simulasi operasional."),
     cleanBodyP("Hasil evaluasi menunjukkan bahwa standarisasi antarmuka antar modul mampu menekan tingkat kesalahan input pengguna serta mempercepat waktu respons sistem."),
     dirtyBodyP,
+    `<w:p><w:r><w:t>Informasi rujukan dapat dibaca pada </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr><w:t>tautan eksternal</w:t></w:r></w:hyperlink><w:r><w:t> untuk detail lanjutan penelitian.</w:t></w:r></w:p>`,
     `<w:p/>`,
     `<w:p><m:oMathPara><m:oMath><m:r><m:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>E=mc^2</m:t></w:r></m:oMath></m:oMathPara></w:p>`,
     `<w:p><m:oMath><m:r><m:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>a+b=c</m:t></w:r></m:oMath><w:r><w:t> (1)</w:t></w:r></w:p>`,
@@ -1483,6 +1484,23 @@ async function verifyPtaTemplateAndModes() {
     "ascii"
   );
   assert.equal(cleanedDirtyFont, "Times New Roman", "pta-mode-off: Dirty body narrative font fixed to template Times New Roman");
+
+  const strictAuditAfterFix = await auditDocx(
+    new File([await strictFixedBlob.arrayBuffer()], "pta-strict-fixed.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    strictAnalysis.rule
+  );
+  assert.equal(
+    strictAuditAfterFix.score,
+    100,
+    `pta-mode-off: strict-mode auto-fix output must audit at 100%; issues: ${JSON.stringify(strictAuditAfterFix.issues)}`
+  );
+  assert.equal(
+    strictAuditAfterFix.issues.filter((issue) => issue.autoFixable).length,
+    0,
+    "pta-mode-off: strict-mode re-audit must have no remaining Auto-Fix findings"
+  );
 
   // C. Mode ON (Auto-Correct): protections still hold when full Auto-Correct runs
   const autoAnalysis = await extractRuleFromTemplate(ptaFile, { autoCorrectStructure: true });
