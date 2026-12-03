@@ -1110,6 +1110,7 @@ export interface StyleEntry {
   spaceAfterPt?: number;
   firstLineCm?: number;
   leftIndTwip?: number;
+  hangingIndTwip?: number;
   outlineLvl?: string;
   hasNumPr?: boolean;
 }
@@ -1272,6 +1273,11 @@ export function parseStylesContext(
       leftAttr !== null && !Number.isNaN(Number(leftAttr))
         ? Number(leftAttr)
         : undefined;
+    const hangingAttr = getWAttr(indEl, "hanging");
+    const hangingIndTwip =
+      hangingAttr !== null && !Number.isNaN(Number(hangingAttr))
+        ? Number(hangingAttr)
+        : undefined;
     const outlineLvl =
       getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val") ?? undefined;
     const hasNumPr = getActiveNumPrInfo(pPr) !== null;
@@ -1291,6 +1297,7 @@ export function parseStylesContext(
       spaceAfterPt,
       firstLineCm,
       leftIndTwip,
+      hangingIndTwip,
       outlineLvl,
       hasNumPr,
     });

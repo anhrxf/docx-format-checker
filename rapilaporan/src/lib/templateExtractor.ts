@@ -536,7 +536,13 @@ export async function extractRuleFromTemplate(
     },
   };
 
-  const blocks = classifyDocumentBlocks(bodyChildren, probeRule, styleCtx, bulletNumKeys);
+  const blocks = classifyDocumentBlocks(
+    bodyChildren,
+    probeRule,
+    styleCtx,
+    bulletNumKeys,
+    numberingDoc
+  );
 
   const hasCoverPage = blocks.some((b) => b.role === "cover");
   const hasTableOfContents = blocks.some((b) => b.role === "toc");

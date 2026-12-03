@@ -63,8 +63,10 @@ import {
   ClassifiedBlock,
   TEMPLATE_NOTE_RE,
   TEMPLATE_PLACEHOLDER_RE,
+  NumberingLevelSpec,
   classifyDocumentBlocks,
   isManualListText,
+  parseNumberingMap,
 } from "./docxClassifier";
 
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -237,13 +239,73 @@ function getClassifiedBlocks(
   body: Element,
   rule: FormatRule,
   styleCtx: ResolvedStyleContext,
-  bulletNumKeys: Set<string> = new Set()
+  bulletNumKeys: Set<string> = new Set(),
+  numberingDoc?: Document | null
 ): ClassifiedBlock[] {
   return refineClassifiedBlocks(
-    classifyDocumentBlocks(getBodyChildren(body), rule, styleCtx, bulletNumKeys),
+    classifyDocumentBlocks(
+      getBodyChildren(body),
+      rule,
+      styleCtx,
+      bulletNumKeys,
+      numberingDoc
+    ),
     rule,
     styleCtx
   );
+}
+
+function getHeadingIndentTwips(
+  blk: ClassifiedBlock,
+  styleCtx: ResolvedStyleContext,
+  numberingMap: Map<string, NumberingLevelSpec>
+): { leftTwip: number; visualLeftTwip: number } {
+  const pPr = findDirectChild(blk.el, "pPr");
+  const ind = pPr ? findDirectChild(pPr, "ind") : null;
+  const numInfo = getActiveNumPrInfo(pPr);
+  const numberingIndent = numInfo
+    ? numberingMap.get(`${numInfo.numId}:${numInfo.ilvl}`)
+    : undefined;
+  const resolveStyleIndent = (
+    prop: "leftIndTwip" | "hangingIndTwip"
+  ): number | undefined => {
+    if (!numInfo) return resolveStyleProp(styleCtx, blk.pStyleVal, prop);
+    let styleId = blk.pStyleVal.trim() || styleCtx.defaultParagraphStyleId;
+    const visited = new Set<string>();
+    while (
+      styleId &&
+      styleId !== "Normal" &&
+      styleId !== styleCtx.defaultParagraphStyleId &&
+      !visited.has(styleId)
+    ) {
+      visited.add(styleId);
+      const style = styleCtx.styles.get(styleId);
+      if (!style) return undefined;
+      if (style[prop] !== undefined) return style[prop];
+      styleId = style.basedOn ?? "";
+    }
+    return undefined;
+  };
+  const rawLeft = getWAttr(ind, "left");
+  const rawHanging = getWAttr(ind, "hanging");
+  const leftTwip =
+    rawLeft !== null && Number.isFinite(Number(rawLeft))
+      ? Number(rawLeft)
+      : resolveStyleIndent("leftIndTwip") ??
+        numberingIndent?.leftTwip ??
+        resolveStyleProp(styleCtx, blk.pStyleVal, "leftIndTwip") ??
+        0;
+  const hangingTwip =
+    rawHanging !== null && Number.isFinite(Number(rawHanging))
+      ? Number(rawHanging)
+      : resolveStyleIndent("hangingIndTwip") ??
+        numberingIndent?.hangingTwip ??
+        resolveStyleProp(styleCtx, blk.pStyleVal, "hangingIndTwip") ??
+        0;
+  return {
+    leftTwip,
+    visualLeftTwip: Math.max(0, leftTwip - hangingTwip),
+  };
 }
 
 function isColonLabelText(txt: string): boolean {
@@ -2323,6 +2385,7 @@ async function setupSectionsAndPageNumbering(
   rule: FormatRule,
   styleCtx: ResolvedStyleContext,
   bulletNumKeys: Set<string>,
+  numberingDoc: Document | null,
   autoCorrect = true
 ): Promise<{
   blocks: ClassifiedBlock[];
@@ -2330,7 +2393,7 @@ async function setupSectionsAndPageNumbering(
   sectionPrintableTwip: number[];
 }> {
   if (!autoCorrect) {
-    const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+    const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
     const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
     const targetPaper = getEffectivePaperDims(rule);
     const sectionMaxWidthEmu: number[] = [];
@@ -2394,7 +2457,7 @@ async function setupSectionsAndPageNumbering(
 
   const pnCfg = resolvePageNumberingMode(rule);
   const initialPageSummary = await inspectDocumentPageNumbers(zip, doc, parser);
-  const initialBlocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  const initialBlocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
 
   // Tentukan titik batas Cover, Bagian Awal -> Bagian Isi (BAB I), dan 2-Kolom Continuous
   let lastCoverIdx = -1;
@@ -2618,7 +2681,7 @@ async function setupSectionsAndPageNumbering(
     );
   }
 
-  const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
   const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
   const targetPaper = getEffectivePaperDims(rule);
   const isTwoColumn = rule.columns === 2;
@@ -2874,6 +2937,7 @@ export async function auditDocx(
     ? parser.parseFromString(await numberingFile.async("text"), "application/xml")
     : null;
   const bulletNumKeys = parseBulletNumKeys(numberingDoc);
+  const numberingMap = parseNumberingMap(numberingDoc);
 
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) {
@@ -2990,7 +3054,7 @@ export async function auditDocx(
   }
 
   // Klasifikasi seluruh blok dokumen menggunakan classifier yang sama dengan autoFixDocx
-  const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
   const pageNumberAudit = await inspectDocumentPageNumbers(zip, doc, parser);
 
   // 4 & 5. Font Family, Ukuran Font Isi, & Warna Teks
@@ -3113,6 +3177,7 @@ export async function auditDocx(
   let badIndentCount = 0;
   const indentExamples: string[] = [];
   let auditPrevWasHeading = false;
+  let auditCurrentSectionLeftIndent = 0;
 
   // Style-consistency tracking (vendor-neutral seperti docx_style_auditor.py)
   let lastHeadingLevel: number | null = null;
@@ -3150,6 +3215,8 @@ export async function auditDocx(
       blk.role === "media"
     ) {
       if (blk.role !== "hidden-anchor" && blk.role !== "protected-empty") {
+        auditPrevWasHeading = false;
+      } else if (blk.role === "protected-empty" && hasParagraphMath(blk.el)) {
         auditPrevWasHeading = false;
       }
       continue;
@@ -3191,6 +3258,16 @@ export async function auditDocx(
           : blk.role === "h5"
           ? 5
           : 1;
+      const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+      if (blk.role === "h1" || blk.role === "toc-heading") {
+        auditCurrentSectionLeftIndent = 0;
+      } else if (blk.role === "h2") {
+        auditCurrentSectionLeftIndent = headingIndent.visualLeftTwip;
+      } else if (blk.role === "h3" || blk.role === "h4" || blk.role === "h5") {
+        auditCurrentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
+          ? headingIndent.leftTwip
+          : headingIndent.visualLeftTwip;
+      }
 
       if (blk.role === "h1" || blk.role === "toc-heading") headingCounts.h1++;
       else if (blk.role === "h2") headingCounts.h2++;
@@ -3345,7 +3422,16 @@ export async function auditDocx(
         const targetIndentTwip = spec.useFirstLineIndent
           ? cmToTwip(rule.firstLineIndentCm)
           : 0;
-        if (hasRawTab || Math.abs(actualFirstLine - targetIndentTwip) > 160) {
+        const rawLeft = getWAttr(indEl, "left");
+        const actualLeftTwip =
+          rawLeft !== null && Number.isFinite(Number(rawLeft))
+            ? Number(rawLeft)
+            : resolveStyleProp(styleCtx, blk.pStyleVal, "leftIndTwip") ?? 0;
+        if (
+          hasRawTab ||
+          Math.abs(actualFirstLine - targetIndentTwip) > 160 ||
+          Math.abs(actualLeftTwip - auditCurrentSectionLeftIndent) > 85
+        ) {
           badIndentCount++;
           if (indentExamples.length < 3) {
             indentExamples.push(blk.text.slice(0, 45));
@@ -3712,9 +3798,16 @@ function healPdfLayoutArtifacts(
   body: Element,
   rule: FormatRule,
   styleCtx: ResolvedStyleContext,
-  bulletNumKeys: Set<string> = new Set()
+  bulletNumKeys: Set<string> = new Set(),
+  numberingDoc?: Document | null
 ): void {
-  const initialBlocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  const initialBlocks = getClassifiedBlocks(
+    body,
+    rule,
+    styleCtx,
+    bulletNumKeys,
+    numberingDoc
+  );
 
   // 1. Pisahkan sub-bab bold yang menempel di ujung paragraf isi, serta paragraf/label yang sempat menempel di ujung caption
   for (const blk of initialBlocks) {
@@ -3726,7 +3819,7 @@ function healPdfLayoutArtifacts(
   }
 
   // 2. Hapus artefak nomor halaman PDF yang tertanam di body (1, 23, 24, 2735, 2836, dst.)
-  let blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  let blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
   for (const blk of blocks) {
     if (blk.role === "pdf-page-artifact" && blk.el.parentNode === body) {
       body.removeChild(blk.el);
@@ -3734,7 +3827,7 @@ function healPdfLayoutArtifacts(
   }
 
   // 3. Gabungkan caption multi-baris ("Gambar 5... CV" + "Garuda Sriwijaya Cutting") dan kalimat body terpotong PDF wrap
-  blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys);
+  blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
   const toRemove: Element[] = [];
   let activeMergeTarget: ClassifiedBlock | null = null;
 
@@ -3914,6 +4007,7 @@ export async function autoFixDocx(
     ? parser.parseFromString(await numberingFile.async("text"), "application/xml")
     : null;
   const bulletNumKeys = parseBulletNumKeys(numberingDoc);
+  const numberingMap = parseNumberingMap(numberingDoc);
 
   const isTwoColumn = rule.columns === 2;
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
@@ -3921,7 +4015,7 @@ export async function autoFixDocx(
 
   // 1. Pulihkan struktur yang terbelah akibat konversi PDF / proses lama (hanya mode Auto-Correct ON)
   if (autoCorrect) {
-    healPdfLayoutArtifacts(doc, body, rule, styleCtx, bulletNumKeys);
+    healPdfLayoutArtifacts(doc, body, rule, styleCtx, bulletNumKeys, numberingDoc);
   }
 
   // 2. Konfigurasi multi-section (<w:sectPr>), nomor halaman otomatis (PAGE), kertas, margin & kolom
@@ -3935,6 +4029,7 @@ export async function autoFixDocx(
       rule,
       styleCtx,
       bulletNumKeys,
+      numberingDoc,
       autoCorrect
     );
 
@@ -3989,7 +4084,7 @@ export async function autoFixDocx(
         );
         setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
         setIndent(doc, pPr, {
-          left: 0,
+          left: currentSectionLeftIndent,
           firstLine: bodySpec.useFirstLineIndent ? firstLineTwip : 0,
         });
         setAlignment(doc, pPr, bodySpec.align);
@@ -3998,8 +4093,22 @@ export async function autoFixDocx(
           sizeHalfPt: bodyHalfPt,
         });
         fixPrevWasHeading = false;
+      } else if (isHeading) {
+        const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+        if (blk.role === "h1" || blk.role === "toc-heading") {
+          currentSectionLeftIndent = 0;
+        } else if (blk.role === "h2") {
+          currentSectionLeftIndent = headingIndent.visualLeftTwip;
+        } else if (blk.role === "h3" || blk.role === "h4" || blk.role === "h5") {
+          currentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
+            ? headingIndent.leftTwip
+            : headingIndent.visualLeftTwip;
+        }
+        fixPrevWasHeading = blk.role !== "toc-heading";
+      } else if (blk.role !== "empty" && blk.role !== "protected-empty") {
+        fixPrevWasHeading = false;
       } else {
-        fixPrevWasHeading = isHeading;
+        // Empty paragraphs do not break the "first paragraph after heading" relationship.
       }
       continue;
     }
@@ -4043,6 +4152,9 @@ export async function autoFixDocx(
 
     if (el.localName !== "p") continue;
     if (blk.role === "hidden-anchor" || blk.role === "protected-empty") {
+      if (blk.role === "protected-empty" && hasParagraphMath(el)) {
+        fixPrevWasHeading = false;
+      }
       prevWasBabOnly = false;
       continue;
     }
@@ -4399,7 +4511,7 @@ export async function autoFixDocx(
           applyRunFormatting(doc, el, { font });
         }
         prevWasBabOnly = BAB_ONLY_RE.test(txt);
-        fixPrevWasHeading = hasRealH1;
+        fixPrevWasHeading = blk.role !== "toc-heading";
         continue;
       }
 
@@ -4507,13 +4619,21 @@ export async function autoFixDocx(
     if (blk.role === "h2" || blk.role === "h3" || blk.role === "h4" || blk.role === "h5") {
       const hNum = blk.role === "h2" ? 2 : blk.role === "h3" ? 3 : blk.role === "h4" ? 4 : 5;
       if (!autoCorrect) {
-        const hasRealHeading =
+        if (
           /^heading\s*[1-9]/i.test(blk.pStyleVal) ||
-          getWAttr(findDirectChild(pPr, "outlineLvl"), "val") !== null;
-        if (hasRealHeading) {
+          getWAttr(findDirectChild(pPr, "outlineLvl"), "val") !== null
+        ) {
           applyRunFormatting(doc, el, { font });
         }
-        fixPrevWasHeading = hasRealHeading;
+        const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+        if (blk.role === "h2") {
+          currentSectionLeftIndent = headingIndent.visualLeftTwip;
+        } else {
+          currentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
+            ? headingIndent.leftTwip
+            : headingIndent.visualLeftTwip;
+        }
+        fixPrevWasHeading = true;
         continue;
       }
 
@@ -4533,10 +4653,6 @@ export async function autoFixDocx(
           : rule.headings.indentSubheadings
           ? 680
           : 0;
-
-      currentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
-        ? leftIndent
-        : 0;
 
       const isBold = !isApaHierarchy && hNum === 4 && rule.headings.indentSubheadings ? false : true;
       const isItalic = (isH3Italic && hNum === 3) || (isApaHierarchy && hNum === 5);
@@ -4560,6 +4676,13 @@ export async function autoFixDocx(
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
       setAlignment(doc, pPr, "left");
+      const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+      currentSectionLeftIndent =
+        hNum === 2
+          ? headingIndent.visualLeftTwip
+          : rule.headings.indentBodyUnderSubheadings
+            ? headingIndent.leftTwip
+            : headingIndent.visualLeftTwip;
 
       const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", String(hNum - 1));

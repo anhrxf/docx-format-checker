@@ -1,6 +1,7 @@
 import { FormatRule } from "@/types/format";
 import {
   ResolvedStyleContext,
+  W_NS,
   findDirectChild,
   findDirectChildren,
   getActiveNumPrInfo,
@@ -92,6 +93,104 @@ const DATE_LINE_RE =
 const H4_TEXT_RE = /^\d+\.\d+\.\d+\.\d+\.?\s+\S/;
 const H3_TEXT_RE = /^(?:\d+|[A-Z])\.\d+\.\d+\.?\s+\S/;
 const H2_TEXT_RE = /^(?:\d+\.\d+\.?\s+[A-Z0-9(\[]|[A-Z]\.\d+\.?\s+\S)/;
+
+export interface NumberingLevelSpec {
+  lvlText: string;
+  leftTwip?: number;
+  hangingTwip?: number;
+}
+
+export function parseNumberingMap(
+  numberingDoc?: Document | null
+): Map<string, NumberingLevelSpec> {
+  const numberingMap = new Map<string, NumberingLevelSpec>();
+  if (!numberingDoc) return numberingMap;
+
+  const readLevel = (lvl: Element): NumberingLevelSpec => {
+    const pPr = findDirectChild(lvl, "pPr");
+    const ind = pPr ? findDirectChild(pPr, "ind") : null;
+    const left = getWAttr(ind, "left");
+    const hanging = getWAttr(ind, "hanging");
+    const spec: NumberingLevelSpec = {
+      lvlText: getWAttr(findDirectChild(lvl, "lvlText"), "val") ?? "",
+    };
+    if (left !== null && Number.isFinite(Number(left))) {
+      spec.leftTwip = Number(left);
+    }
+    if (hanging !== null && Number.isFinite(Number(hanging))) {
+      spec.hangingTwip = Number(hanging);
+    }
+    return spec;
+  };
+
+  const abstractLevels = new Map<string, Map<number, NumberingLevelSpec>>();
+  for (const abstractNum of Array.from(
+    numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum")
+  )) {
+    const abstractId = getWAttr(abstractNum, "abstractNumId");
+    if (abstractId === null) continue;
+    const levels = new Map<number, NumberingLevelSpec>();
+    for (const lvl of findDirectChildren(abstractNum, "lvl")) {
+      const ilvl = Number(getWAttr(lvl, "ilvl") ?? 0);
+      if (Number.isInteger(ilvl) && ilvl >= 0) levels.set(ilvl, readLevel(lvl));
+    }
+    abstractLevels.set(abstractId, levels);
+  }
+
+  for (const num of Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "num"))) {
+    const numId = getWAttr(num, "numId");
+    const abstractId = getWAttr(findDirectChild(num, "abstractNumId"), "val");
+    if (!numId || numId === "0" || !abstractId) continue;
+
+    const levels = new Map(abstractLevels.get(abstractId) ?? []);
+    for (const override of findDirectChildren(num, "lvlOverride")) {
+      const ilvl = Number(getWAttr(override, "ilvl") ?? 0);
+      if (!Number.isInteger(ilvl) || ilvl < 0) continue;
+      const overrideLvl = findDirectChild(override, "lvl");
+      if (!overrideLvl) continue;
+      const base = levels.get(ilvl) ?? { lvlText: "" };
+      const overrideSpec = readLevel(overrideLvl);
+      levels.set(ilvl, {
+        lvlText: overrideSpec.lvlText || base.lvlText,
+        leftTwip: overrideSpec.leftTwip ?? base.leftTwip,
+        hangingTwip: overrideSpec.hangingTwip ?? base.hangingTwip,
+      });
+    }
+
+    for (const [ilvl, spec] of levels) {
+      numberingMap.set(`${numId}:${ilvl}`, spec);
+    }
+  }
+
+  return numberingMap;
+}
+
+function getCustomNumberedHeadingLevel(
+  txt: string,
+  numId: string,
+  ilvl: number,
+  pStyleVal: string,
+  isBold: boolean,
+  numberingMap: Map<string, NumberingLevelSpec>
+): 0 | 1 | 2 | 3 | 4 {
+  if (
+    txt.length > 120 ||
+    !isBold ||
+    /^heading\s*[1-9]\b/i.test(pStyleVal) ||
+    /\.$/.test(txt) && !/\b(?:No|Dr|Prof|St|Jr|Sr|vs|etc|dkk|dsb)\.$/i.test(txt)
+  ) {
+    return 0;
+  }
+
+  const lvlText = numberingMap.get(`${numId}:${ilvl}`)?.lvlText ?? "";
+  if (/^BAB\s+%\d+/i.test(lvlText)) return 1;
+  if (/(?:%\d+|\d+)\.(?:%\d+|\d+)\.(?:%\d+|\d+)\.(?:%\d+|\d+)/.test(lvlText)) {
+    return 4;
+  }
+  if (/(?:%\d+|\d+)\.(?:%\d+|\d+)\.(?:%\d+|\d+)/.test(lvlText)) return 3;
+  if (/(?:%\d+|\d+)\.(?:%\d+)/.test(lvlText)) return 2;
+  return 0;
+}
 
 const MONOSPACE_FONT_RE =
   /consolas|courier|menlo|monaco|fira\s*code|jetbrains\s*mono|lucida\s*console|dejavu\s*sans\s*mono|source\s*code/i;
@@ -624,8 +723,10 @@ export function classifyDocumentBlocks(
   bodyChildren: Element[],
   rule: FormatRule,
   styleCtx: ResolvedStyleContext,
-  bulletNumKeys: Set<string> = new Set()
+  bulletNumKeys: Set<string> = new Set(),
+  numberingDoc?: Document | null
 ): ClassifiedBlock[] {
+  const numberingMap = parseNumberingMap(numberingDoc);
   const coverEndIdx = findCoverEndIndex(bodyChildren, rule, styleCtx);
   const pdfArtifactIndices = findPdfPageArtifactIndices(bodyChildren, coverEndIdx);
   const boldLeadInIndices = findBoldLeadInGroupIndices(
@@ -837,7 +938,20 @@ export function classifyDocumentBlocks(
     const isBold = isParagraphBold(el, inheritedBold);
     const explicitBoldOff = hasParagraphExplicitBoldOff(el);
     const isCode = isCodeParagraph(el, pPr, pStyleVal, txt, styleCtx, prevWasCode);
-
+    const customNumberedHeadingLvl =
+      !inApprovalPage &&
+      !isCode &&
+      numInfo !== null &&
+      !isBulletNum
+        ? getCustomNumberedHeadingLevel(
+            txt,
+            numInfo.numId,
+            numInfo.ilvl,
+            pStyleVal,
+            isBold,
+            numberingMap
+          )
+        : 0;
     // Paper header (untuk artikel/paper/MLA tanpa cover terpisah)
     if (inPaperHeader) {
       if (INLINE_ABSTRACT_RE.test(txt)) {
@@ -854,6 +968,7 @@ export function classifyDocumentBlocks(
       }
       const isPaperSectionStart =
         explicitLvl >= 1 ||
+        customNumberedHeadingLvl > 0 ||
         KNOWN_H1_RE.test(txt) ||
         ROMAN_H1_RE.test(txt) ||
         (NUMBERED_H1_RE.test(txt) &&
@@ -885,6 +1000,7 @@ export function classifyDocumentBlocks(
       }
       const isNextHeading =
         explicitLvl >= 1 ||
+        customNumberedHeadingLvl > 0 ||
         KNOWN_H1_RE.test(txt) ||
         ROMAN_H1_RE.test(txt) ||
         (NUMBERED_H1_RE.test(txt) && txt.length < 90 && !/[.?]$/.test(txt));
@@ -1055,8 +1171,21 @@ export function classifyDocumentBlocks(
       explicitLvl >= 1 && (isBulletSymbol || isBulletNum || /list/i.test(pStyleVal));
     const isNativeList =
       explicitLvl === 0 && (numInfo !== null || /list/i.test(pStyleVal));
-    if (isListAnnotatedHeading || isNativeList || isBulletSymbol) {
+    if (
+      isListAnnotatedHeading ||
+      (isNativeList && customNumberedHeadingLvl === 0) ||
+      isBulletSymbol
+    ) {
       push("list");
+      seenFirstBodyOrHeading = true;
+      prevWasBabOnly = false;
+      prevWasLeadIn = false;
+      inTocBlock = false;
+      continue;
+    }
+
+    if (customNumberedHeadingLvl > 0) {
+      push(`h${customNumberedHeadingLvl}` as BlockRole);
       seenFirstBodyOrHeading = true;
       prevWasBabOnly = false;
       prevWasLeadIn = false;

@@ -4,7 +4,11 @@ import Module, { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NodeDOMParser, NodeXMLSerializer } from "./node-dom.mjs";
-import { createSyntheticMeidaDocx, createSyntheticPaperDocx } from "./synthetic-fixtures.mjs";
+import {
+  createSyntheticCustomNumberedHeadingDocx,
+  createSyntheticMeidaDocx,
+  createSyntheticPaperDocx,
+} from "./synthetic-fixtures.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -48,7 +52,7 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
 const { auditDocx, autoFixDocx } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
-const { classifyDocumentBlocks } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
+const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -1511,9 +1515,108 @@ async function verifyPtaTemplateAndModes() {
   await assertCommonPtaPreservation(autoZip, "pta-mode-on");
 }
 
+async function verifyCustomNumberedHeadingIndent(buf) {
+  const baseRule = FORMAT_PRESETS.find((r) => r.id === "apa-standar");
+  assert.ok(baseRule, "apa-standar preset must exist for custom numbering regression");
+  const rule = {
+    ...baseRule,
+    hasCoverPage: false,
+    noFirstLineIndentAfterHeading: true,
+    headings: {
+      ...baseRule.headings,
+      indentBodyUnderSubheadings: false,
+    },
+  };
+  const inputZip = await JSZip.loadAsync(buf);
+  const inputDoc = parser.parseFromString(
+    await inputZip.file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const stylesDoc = parser.parseFromString(
+    await inputZip.file("word/styles.xml").async("text"),
+    "application/xml"
+  );
+  const numberingDoc = parser.parseFromString(
+    await inputZip.file("word/numbering.xml").async("text"),
+    "application/xml"
+  );
+  const numberingMap = parseNumberingMap(numberingDoc);
+  assert.equal(numberingMap.get("9:0")?.lvlText, "%1.4.1");
+  assert.equal(numberingMap.get("9:0")?.leftTwip, 720);
+  assert.equal(numberingMap.get("9:0")?.hangingTwip, 360);
+  const styleCtx = parseStylesContext(stylesDoc);
+  const body = inputDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const blocks = classifyDocumentBlocks(
+    body.childNodes.filter((node) => node.nodeType === 1),
+    rule,
+    styleCtx,
+    parseBulletNumKeys(numberingDoc),
+    numberingDoc
+  );
+  assert.equal(
+    blocks.find((block) => block.text.trim() === "Tujuan")?.role,
+    "h3",
+    "Bold custom-numbered %1.4.1 heading should classify as h3"
+  );
+  for (const listText of [
+    "Poin utama",
+    "Item non-bold",
+    "Penjelasan ini merupakan uraian panjang bernomor",
+  ]) {
+    assert.equal(
+      blocks.find((block) => block.text.startsWith(listText))?.role,
+      "list",
+      `${listText} should remain a numbered list, not a heading`
+    );
+  }
+
+  for (const autoCorrectStructure of [false, true]) {
+    const modeRule = { ...rule, autoCorrectStructure };
+    const fixedBlob = await autoFixDocx(
+      new File([buf], `custom-numbered-${autoCorrectStructure}.docx`, {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      }),
+      modeRule
+    );
+    const fixedBuf = Buffer.from(await fixedBlob.arrayBuffer());
+    const fixedFile = new File([fixedBuf], "custom-numbered-fixed.docx", {
+      type: fixedBlob.type,
+    });
+    const fixedZip = await JSZip.loadAsync(fixedBuf);
+    const fixedDoc = parser.parseFromString(
+      await fixedZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixedBody = fixedDoc.getElementsByTagNameNS(W_NS, "body")[0];
+    const bodyPara = directChildren(fixedBody, "p").find((p) =>
+      getParaText(p).startsWith("Penelitian ini bertujuan")
+    );
+    assert.ok(bodyPara, `Body paragraph missing in autoCorrectStructure=${autoCorrectStructure}`);
+    const bodyInd = directChild(directChild(bodyPara, "pPr"), "ind");
+    assert.equal(
+      Number(attrW(bodyInd, "left")),
+      360,
+      `Body paragraph must align with custom H3 number in autoCorrectStructure=${autoCorrectStructure}`
+    );
+    assert.equal(
+      Number(attrW(bodyInd, "firstLine") ?? 0),
+      0,
+      `First body paragraph after custom H3 must not indent in autoCorrectStructure=${autoCorrectStructure}`
+    );
+
+    const audit = await auditDocx(fixedFile, modeRule);
+    assert.equal(
+      audit.issues.some((issue) => issue.id === "alignment"),
+      false,
+      `Re-audit should not report an alignment false positive in autoCorrectStructure=${autoCorrectStructure}: ${JSON.stringify(audit.issues.filter((issue) => issue.id === "alignment"))}`
+    );
+  }
+}
+
 async function main() {
   const synthMeidaBuf = await createSyntheticMeidaDocx(JSZip);
   const synthPaperBuf = await createSyntheticPaperDocx(JSZip);
+  const customNumberedBuf = await createSyntheticCustomNumberedHeadingDocx(JSZip);
 
   const outDir = path.join(PROJECT_ROOT, "tests/.out");
   fs.mkdirSync(outDir, { recursive: true });
@@ -1619,7 +1722,10 @@ async function main() {
   console.log("8. Verifying PTA template Mode Murni (OFF) vs Auto-Correct (ON), oMath, Cover hidden anchor & Heading numPr...");
   await verifyPtaTemplateAndModes();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA Mode Murni/Auto-Correct).");
+  console.log("9. Verifying custom-numbered Heading 3 detection and body indentation in both modes...");
+  await verifyCustomNumberedHeadingIndent(customNumberedBuf);
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + custom-numbered H3 indentation).");
 }
 
 main().catch((err) => {

@@ -303,3 +303,61 @@ export async function createSyntheticPaperDocx(JSZip) {
   const zip = buildPackageZip(JSZip, parts.join("\n"), false);
   return await zip.generateAsync({ type: "nodebuffer" });
 }
+
+export async function createSyntheticCustomNumberedHeadingDocx(JSZip) {
+  const heading = `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="9"/></w:numPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Tujuan</w:t></w:r></w:p>`;
+  const numberedPara = (numId, text, bold = false) =>
+    `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${numId}"/></w:numPr></w:pPr><w:r><w:rPr>${bold ? "<w:b/>" : ""}</w:rPr><w:t>${esc(text)}</w:t></w:r></w:p>`;
+  const longNumberedItem =
+    "Penjelasan ini merupakan uraian panjang bernomor yang harus tetap menjadi item daftar biasa, bukan heading, meskipun nomor levelnya menyerupai penomoran subbab.";
+  const body =
+    pXml("BAB I PENDAHULUAN", { pStyle: "Heading1", bold: true }) +
+    heading +
+    pXml(
+      "Penelitian ini bertujuan untuk mengembangkan sistem informasi yang mampu mendukung proses pengelolaan data secara lebih terstruktur dan konsisten."
+    ) +
+    numberedPara("10", "Poin utama", true) +
+    numberedPara("9", "Item non-bold") +
+    numberedPara("9", longNumberedItem, true);
+  const zip = buildPackageZip(JSZip, body, false);
+  const contentTypes = await zip.file("[Content_Types].xml").async("text");
+  zip.file(
+    "[Content_Types].xml",
+    contentTypes.replace(
+      "</Types>",
+      '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>'
+    )
+  );
+  const documentRels = await zip.file("word/_rels/document.xml.rels").async("text");
+  zip.file(
+    "word/_rels/document.xml.rels",
+    documentRels.replace(
+      "</Relationships>",
+      '<Relationship Id="rIdNumbering" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>'
+    )
+  );
+  zip.file(
+    "word/numbering.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="7">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1.4.1"/>
+      <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:abstractNum w:abstractNumId="8">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="9"><w:abstractNumId w:val="7"/></w:num>
+  <w:num w:numId="10"><w:abstractNumId w:val="8"/></w:num>
+</w:numbering>`
+  );
+  return await zip.generateAsync({ type: "nodebuffer" });
+}

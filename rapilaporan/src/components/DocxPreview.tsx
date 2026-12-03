@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Maximize2 } from "lucide-react";
+import { fixDocxPreviewCounters } from "@/lib/pdfExporter";
 
 interface DocxPreviewProps {
   fixedBlob: Blob | null;
@@ -101,6 +102,10 @@ export function DocxPreview({
           renderFootnotes: true,
         });
 
+        if (cancelled) return;
+        if (viewportRef.current) {
+          await fixDocxPreviewCounters(viewportRef.current, activeBlob);
+        }
         if (cancelled) return;
         const wrapper = renderHost.querySelector(".docx-wrapper");
         const sections = wrapper?.querySelectorAll("section");
