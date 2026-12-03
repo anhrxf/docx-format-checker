@@ -131,14 +131,14 @@ export function AuditResultCard({
             <div className="text-xs text-indigo-950">
               <p className="font-semibold">Perbaiki otomatis dalam 1 klik</p>
               <p className="text-indigo-700">
-                File asli aman—hasil perbaikan diunduh sebagai file .docx baru.
+                File asli tetap aman. Hasilnya bisa ditinjau sebelum diunduh.
               </p>
             </div>
             <button
               type="button"
               disabled={fixing}
               onClick={onAutoFix}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl bg-indigo-700 px-4 text-base font-semibold text-white transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {fixing ? (
                 <>
@@ -148,7 +148,7 @@ export function AuditResultCard({
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  Auto-Rapikan & Unduh
+                  Auto-Rapikan
                 </>
               )}
             </button>
@@ -158,7 +158,7 @@ export function AuditResultCard({
         {fixedDone && (
           <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
             <Download className="h-4 w-4 shrink-0" />
-            File hasil perbaikan berhasil diunduh! Coba buka di Word untuk pengecekan akhir.
+            Hasil perapihan siap ditinjau di tab Preview Dokumen dan diunduh.
           </div>
         )}
       </div>

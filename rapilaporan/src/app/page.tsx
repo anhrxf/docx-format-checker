@@ -1,13 +1,38 @@
 "use client";
 
-import { useState, useRef } from "react";
-import { Upload, ShieldCheck, RotateCcw, Loader2, FileCheck2, Lock } from "lucide-react";
+import { useState, useRef, useEffect } from "react";
+import {
+  Upload,
+  ShieldCheck,
+  RotateCcw,
+  Loader2,
+  FileCheck2,
+  Lock,
+  X,
+  Download,
+  FileDown,
+  Printer,
+} from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
+import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
 import { AuditResultCard } from "@/components/AuditResultCard";
+import { DocxPreview } from "@/components/DocxPreview";
+
+type ResultTab = "audit" | "preview";
+
+function getCleanDocxBaseName(fileName: string): string {
+  let baseName = fileName.replace(/\.docx$/i, "").trim();
+  let previousBaseName: string;
+  do {
+    previousBaseName = baseName;
+    baseName = baseName.replace(/\s*\(\d+\)$/i, "").replace(/_rapi$/i, "").trim();
+  } while (baseName !== previousBaseName);
+  return baseName || "dokumen";
+}
 
 export default function HomePage() {
   const [ruleSourceTab, setRuleSourceTab] = useState<"preset" | "template">("preset");
@@ -20,17 +45,38 @@ export default function HomePage() {
   const [fixingTemplate, setFixingTemplate] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [report, setReport] = useState<AuditReport | null>(null);
+  const [fixedBlob, setFixedBlob] = useState<Blob | null>(null);
+  const [resultTab, setResultTab] = useState<ResultTab>("audit");
+  const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [fixing, setFixing] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
+  const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
   const [fixedDone, setFixedDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!previewFullscreen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPreviewFullscreen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [previewFullscreen]);
+
+  const clearFixedPreview = () => {
+    setFixedBlob(null);
+    setFixedDone(false);
+    setPdfProgress(null);
+    setResultTab("audit");
+    setPreviewFullscreen(false);
+  };
+
   const runAudit = async (targetFile: File, targetRule: FormatRule) => {
     setLoading(true);
     setError(null);
-    setFixedDone(false);
     try {
       const res = await auditDocx(targetFile, targetRule);
       setReport(res);
@@ -43,6 +89,7 @@ export default function HomePage() {
   };
 
   const handleRuleChange = (nextRule: FormatRule) => {
+    clearFixedPreview();
     setRule(nextRule);
     if (file) {
       runAudit(file, nextRule);
@@ -55,6 +102,7 @@ export default function HomePage() {
       setTemplateError("File template contoh harus berformat .docx (Microsoft Word).");
       return;
     }
+    clearFixedPreview();
     setTemplateLoading(true);
     setTemplateError(null);
     try {
@@ -77,6 +125,7 @@ export default function HomePage() {
   };
 
   const handleToggleAutoCorrectTemplate = async (next: boolean) => {
+    clearFixedPreview();
     setAutoCorrectTemplate(next);
     if (templateFile) {
       setTemplateLoading(true);
@@ -103,6 +152,7 @@ export default function HomePage() {
   };
 
   const handleClearTemplate = () => {
+    clearFixedPreview();
     setTemplateFile(null);
     setTemplateAnalysis(null);
     setTemplateError(null);
@@ -153,12 +203,51 @@ export default function HomePage() {
       setError("Format file harus .docx (Microsoft Word).");
       return;
     }
+    clearFixedPreview();
     setFile(picked);
+    setReport(null);
     runAudit(picked, rule);
+  };
+
+  const handleDownloadFixedDocx = () => {
+    if (!fixedBlob || !file) return;
+    triggerDocxDownload(fixedBlob, `${getCleanDocxBaseName(file.name)}_rapi.docx`);
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!fixedBlob || !file) return;
+    setError(null);
+    setPdfProgress({ current: 0, total: 0 });
+    try {
+      await exportDocxToPdfDownload(
+        fixedBlob,
+        rule,
+        file.name,
+        (current, total) => setPdfProgress({ current, total })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal mengekspor dokumen ke PDF.");
+    } finally {
+      setPdfProgress(null);
+    }
+  };
+
+  const handleVectorPdfPrint = async () => {
+    if (!fixedBlob || !file) return;
+    setError(null);
+    setExportingVectorPdf(true);
+    try {
+      await exportDocxToVectorPdfPrint(fixedBlob, rule, file.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menyiapkan cetak PDF vektor.");
+    } finally {
+      setExportingVectorPdf(false);
+    }
   };
 
   const handleAutoFix = async () => {
     if (!file) return;
+    clearFixedPreview();
     setFixing(true);
     setError(null);
     try {
@@ -169,15 +258,9 @@ export default function HomePage() {
           ? { autoCorrectStructure: autoCorrectTemplate }
           : undefined
       );
-      const outputBaseName = file.name
-        .replace(/\.docx$/i, "")
-        .replace(/(?:_rapi)?\s*\(\d+\)$/i, "")
-        .replace(/_rapi$/i, "");
-      triggerDocxDownload(
-        blob,
-        `${outputBaseName}_rapi.docx`
-      );
+      setFixedBlob(blob);
       setFixedDone(true);
+      setResultTab("preview");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
     } finally {
@@ -186,6 +269,7 @@ export default function HomePage() {
   };
 
   const handleReset = () => {
+    clearFixedPreview();
     setFile(null);
     setReport(null);
     setError(null);
@@ -339,22 +423,112 @@ export default function HomePage() {
                 <p className="mt-3 text-sm font-medium">Menganalisis struktur dokumen...</p>
               </div>
             ) : report ? (
-              <AuditResultCard
-                report={report}
-                fixing={fixing}
-                fixedDone={fixedDone}
-                onAutoFix={handleAutoFix}
-                modeLabel={
-                  (ruleSourceTab === "template" && templateAnalysis) ||
-                  rule.badge === "Dari Template"
-                    ? (ruleSourceTab === "template"
-                        ? autoCorrectTemplate
-                        : rule.autoCorrectStructure ?? false)
-                      ? "Ikuti Template · Auto-Correct"
-                      : "Ikuti Template · Murni"
-                    : undefined
-                }
-              />
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+                  <button
+                    type="button"
+                    aria-pressed={resultTab === "audit"}
+                    onClick={() => setResultTab("audit")}
+                    className={`min-h-11 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                      resultTab === "audit"
+                        ? "bg-slate-800 text-white"
+                        : "text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    Hasil Audit
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={resultTab === "preview"}
+                    onClick={() => setResultTab("preview")}
+                    className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                      resultTab === "preview"
+                        ? "bg-slate-800 text-white"
+                        : "text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    Preview Dokumen
+                    {fixedBlob && (
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                        Siap
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {resultTab === "audit" ? (
+                  <AuditResultCard
+                    report={report}
+                    fixing={fixing}
+                    fixedDone={fixedDone}
+                    onAutoFix={handleAutoFix}
+                    modeLabel={
+                      (ruleSourceTab === "template" && templateAnalysis) ||
+                      rule.badge === "Dari Template"
+                        ? (ruleSourceTab === "template"
+                            ? autoCorrectTemplate
+                            : rule.autoCorrectStructure ?? false)
+                          ? "Ikuti Template · Auto-Correct"
+                          : "Ikuti Template · Murni"
+                        : undefined
+                    }
+                  />
+                ) : (
+                  <div className="space-y-3">
+                    {fixedBlob && (
+                      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDownloadFixedDocx}
+                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700 focus-visible:ring-offset-2"
+                          >
+                            <Download className="h-4 w-4" aria-hidden="true" />
+                            Unduh .docx
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pdfProgress !== null}
+                            onClick={handleDownloadPdf}
+                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                          >
+                            <FileDown className="h-4 w-4" aria-hidden="true" />
+                            {pdfProgress
+                              ? pdfProgress.total > 0
+                                ? `Membuat PDF ${pdfProgress.current}/${pdfProgress.total}...`
+                                : "Menyiapkan PDF..."
+                              : "Unduh PDF"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={exportingVectorPdf}
+                            onClick={handleVectorPdfPrint}
+                            title="Disarankan untuk dokumen panjang 50+ halaman agar teks tetap dapat dipilih."
+                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-4 text-base font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                          >
+                            <Printer className="h-4 w-4" aria-hidden="true" />
+                            {exportingVectorPdf ? "Menyiapkan cetak..." : "PDF Vektor (Cetak)"}
+                          </button>
+                        </div>
+                        <p className="mt-2 text-sm text-slate-600">
+                          PDF vektor disarankan untuk skripsi atau dokumen 50+ halaman yang
+                          membutuhkan teks tetap dapat dipilih.
+                        </p>
+                      </div>
+                    )}
+                    <DocxPreview
+                      fixedBlob={fixedBlob ?? file}
+                      originalBlob={fixedBlob ? file : null}
+                      fileName={
+                        fixedBlob && file
+                          ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
+                          : file?.name
+                      }
+                      onOpenFullscreen={() => setPreviewFullscreen(true)}
+                    />
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="flex h-full min-h-70 flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white/70 p-8 text-center">
                 <FileCheck2 className="h-10 w-10 text-slate-300" />
@@ -370,6 +544,43 @@ export default function HomePage() {
           </div>
         </div>
       </div>
+
+      {previewFullscreen && file && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Preview dokumen layar penuh"
+          className="fixed inset-0 z-50 flex flex-col bg-white p-2 sm:p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setPreviewFullscreen(false);
+          }}
+        >
+          <div className="mb-2 flex items-center justify-between gap-3">
+            <h2 className="min-w-0 truncate text-base font-semibold text-slate-900">
+              Preview Dokumen
+            </h2>
+            <button
+              type="button"
+              onClick={() => setPreviewFullscreen(false)}
+              className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+              Tutup
+            </button>
+          </div>
+          <DocxPreview
+            fixedBlob={fixedBlob ?? file}
+            originalBlob={fixedBlob ? file : null}
+            fileName={
+              fixedBlob
+                ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
+                : file.name
+            }
+            onOpenFullscreen={() => setPreviewFullscreen(false)}
+            isFullscreen
+          />
+        </div>
+      )}
     </main>
   );
 }
