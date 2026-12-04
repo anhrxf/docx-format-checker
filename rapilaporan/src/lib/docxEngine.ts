@@ -124,6 +124,14 @@ function isLikelyTocTable(tbl: Element, prevNonEmptyRole?: BlockRole): boolean {
   return tocRowMatches >= 3;
 }
 
+function isStrictDataTable(tbl: Element): boolean {
+  const rows = findDirectChildren(tbl, "tr");
+  return (
+    rows.length >= 2 &&
+    rows.some((row) => findDirectChildren(row, "tc").length >= 2)
+  );
+}
+
 function refineClassifiedBlocks(
   blocks: ClassifiedBlock[],
   rule: FormatRule,
@@ -1528,26 +1536,36 @@ function syncStylesXml(
   const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
   const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
   const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
+  const h4HalfPt = Math.round((rule.headings.h4Pt ?? rule.headings.h3Pt) * 2);
   const lineTwip = Math.round(rule.lineSpacing * 240);
   const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
-  const h1Color = rule.headings.h1Color ?? "000000";
   const isH3Italic = hasH3Italic(rule);
   const isApaCap = hasApaCaption(rule);
   const isApaHierarchy = rule.id === "apa-standar" || isApaCap;
   const apaIndentTwip = cmToTwip(rule.firstLineIndentCm || 1.27);
 
   // 1. Bersihkan docDefaults dari font/warna tema bawaan Word
-  const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
-  if (docDefaults && autoCorrect) {
-    const rPrDef = findDirectChild(docDefaults, "rPrDefault");
-    const defRPr = rPrDef ? findDirectChild(rPrDef, "rPr") : null;
+  let docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0] ?? null;
+  if (!docDefaults) {
+    const root = stylesDoc.getElementsByTagNameNS(W_NS, "styles")[0];
+    if (root) {
+      docDefaults = stylesDoc.createElementNS(W_NS, "w:docDefaults");
+      root.insertBefore(docDefaults, root.firstChild);
+    }
+  }
+  if (docDefaults) {
+    let rPrDef = findDirectChild(docDefaults, "rPrDefault");
+    if (!rPrDef) {
+      rPrDef = stylesDoc.createElementNS(W_NS, "w:rPrDefault");
+      const pPrDefault = findDirectChild(docDefaults, "pPrDefault");
+      if (pPrDefault) docDefaults.insertBefore(rPrDef, pPrDefault);
+      else docDefaults.appendChild(rPrDef);
+    }
+    const defRPr = rPrDef
+      ? getOrCreateOrderedChild(stylesDoc, rPrDef, "rPr", RPR_SEQUENCE)
+      : null;
     if (defRPr) {
-      const rFonts = getOrCreateOrderedChild(
-        stylesDoc,
-        defRPr,
-        "rFonts",
-        RPR_SEQUENCE
-      );
+      const rFonts = getOrCreateOrderedChild(stylesDoc, defRPr, "rFonts", RPR_SEQUENCE);
       clearThemeFontAttrs(rFonts);
       setWAttr(rFonts, "ascii", font);
       setWAttr(rFonts, "hAnsi", font);
@@ -1558,6 +1576,7 @@ function syncStylesXml(
       setWAttr(sz, "val", String(bodyHalfPt));
       const szCs = getOrCreateOrderedChild(stylesDoc, defRPr, "szCs", RPR_SEQUENCE);
       setWAttr(szCs, "val", String(bodyHalfPt));
+      sortChildrenBySequence(defRPr, RPR_SEQUENCE);
     }
   }
 
@@ -1575,6 +1594,7 @@ function syncStylesXml(
     "Heading2",
     "Heading3",
     "Heading4",
+    "ListParagraph",
     ...(isApaHierarchy ? ["Heading5"] : []),
     "Caption",
   ];
@@ -1659,6 +1679,7 @@ function syncStylesXml(
       styleId !== "Heading3" &&
       styleId !== "Heading4" &&
       styleId !== "Heading5" &&
+      styleId !== "ListParagraph" &&
       styleId !== "Caption"
     ) {
       continue;
@@ -1679,11 +1700,6 @@ function syncStylesXml(
     setWAttr(rFonts, "cs", font);
     setWAttr(rFonts, "eastAsia", font);
 
-    if (!autoCorrect) {
-      continue;
-    }
-
-    const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
     const color = getOrCreateOrderedChild(
       stylesDoc,
       rPr,
@@ -1691,17 +1707,19 @@ function syncStylesXml(
       RPR_SEQUENCE
     );
     clearThemeColorAttrs(color);
-    setWAttr(color, "val", styleId === "Heading1" ? h1Color : "000000");
+    setWAttr(color, "val", "000000");
 
     const szVal =
       styleId === "Heading1"
         ? h1HalfPt
         : styleId === "Heading2"
         ? h2HalfPt
-        : styleId === "Heading3" || styleId === "Heading4" || styleId === "Heading5"
+        : styleId === "Heading3" || styleId === "Heading5"
         ? h3HalfPt
+        : styleId === "Heading4"
+        ? h4HalfPt
         : styleId === "Caption"
-        ? Math.round((rule.caption?.fontSizePt ?? Math.max(8, rule.fontSizePt - 1)) * 2)
+        ? bodyHalfPt
         : bodyHalfPt;
 
     const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
@@ -1709,6 +1727,13 @@ function syncStylesXml(
     const szCs = getOrCreateOrderedChild(stylesDoc, rPr, "szCs", RPR_SEQUENCE);
     setWAttr(szCs, "val", String(szVal));
 
+    if (!autoCorrect) {
+      sortChildrenBySequence(rPr, RPR_SEQUENCE);
+      sortChildrenBySequence(st, STYLE_SEQUENCE);
+      continue;
+    }
+
+    const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
     if (styleId === "Normal") {
       setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
@@ -2482,6 +2507,7 @@ async function setupSectionsAndPageNumbering(
       if (
         b.role === "toc-heading" ||
         b.role === "toc" ||
+        b.role === "toc-entry" ||
         (b.role === "h1" &&
           /^(?:KATA\s+PENGANTAR|ABSTRAK|ABSTRACT|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|DAFTAR\b)/i.test(
             b.text
@@ -2743,6 +2769,7 @@ async function setupSectionsAndPageNumbering(
         secBlocks.some(
           (b) =>
             b.role === "toc" ||
+            b.role === "toc-entry" ||
             b.role === "toc-heading" ||
             /^(?:LEMBAR|HALAMAN|SURAT|KATA\s+PENGANTAR|ABSTRAK|ABSTRACT|DAFTAR)\b/i.test(
               b.text
@@ -3066,6 +3093,23 @@ export async function auditDocx(
   const allowedH1Color = (rule.headings.h1Color ?? "000000").toUpperCase();
 
   for (const blk of blocks) {
+    const strictTypographyRole =
+      blk.role === "body" ||
+      blk.role === "list" ||
+      blk.role === "h1" ||
+      blk.role === "h2" ||
+      blk.role === "h3" ||
+      blk.role === "h4" ||
+      blk.role === "caption" ||
+      blk.role === "caption-cont" ||
+      (blk.role === "table" && isStrictDataTable(blk.el));
+    if (
+      isStrictTemplateMode &&
+      blk.role === "table" &&
+      !isStrictDataTable(blk.el)
+    ) {
+      continue;
+    }
     if (
       blk.role === "hidden-anchor" ||
       blk.role === "cover" ||
@@ -3076,12 +3120,17 @@ export async function auditDocx(
       blk.role === "code" ||
       blk.role === "equation" ||
       blk.role === "signature" ||
-      (isStrictTemplateMode && blk.role !== "body")
+      (isStrictTemplateMode && !strictTypographyRole)
     ) {
       continue;
     }
 
-    const inspectParagraphRuns = (p: Element, isH1: boolean, isBodyLike: boolean) => {
+    const inspectParagraphRuns = (
+      p: Element,
+      isH1: boolean,
+      isBodyLike: boolean,
+      auditNonBlackColor: boolean
+    ) => {
       const pPr = findDirectChild(p, "pPr");
       const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
       const pStyle = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? blk.pStyleVal;
@@ -3098,9 +3147,10 @@ export async function auditDocx(
         }
         const upCol = eff.color.toUpperCase();
         const isBlackOrAuto = upCol === "000000" || upCol === "AUTO";
-        const isExpectedH1Col = isH1 && upCol === allowedH1Color;
+        const isExpectedH1Col =
+          !isStrictTemplateMode && isH1 && upCol === allowedH1Color;
         if (
-          !isStrictTemplateMode &&
+          auditNonBlackColor &&
           !isBlackOrAuto &&
           !isExpectedH1Col &&
           upCol !== "FFFFFF"
@@ -3113,13 +3163,22 @@ export async function auditDocx(
     if (blk.role === "table" || blk.role === "layout-table") {
       const ps = blk.el.getElementsByTagNameNS(W_NS, "p");
       for (let pi = 0; pi < ps.length; pi++) {
-        inspectParagraphRuns(ps[pi], false, false);
+        inspectParagraphRuns(ps[pi], false, false, true);
       }
     } else if (blk.el.localName === "p") {
+      const strictBlackColorRole =
+        blk.role === "list" ||
+        blk.role === "h1" ||
+        blk.role === "h2" ||
+        blk.role === "h3" ||
+        blk.role === "h4" ||
+        blk.role === "caption" ||
+        blk.role === "caption-cont";
       inspectParagraphRuns(
         blk.el,
         blk.role === "h1" || blk.role === "toc-heading" || blk.role === "paper-header",
-        blk.role === "body" || blk.role === "list"
+        blk.role === "body" || blk.role === "list",
+        !isStrictTemplateMode || strictBlackColorRole
       );
     }
   }
@@ -3562,7 +3621,9 @@ export async function auditDocx(
   const hasCoverPage = blocks.some(
     (b) => b.role === "cover" || b.role === "cover-table"
   );
-  const tocParagraphCount = blocks.filter((b) => b.role === "toc").length;
+  const tocParagraphCount = blocks.filter(
+    (b) => b.role === "toc" || b.role === "toc-entry"
+  ).length;
   const tocTableRowCount = blocks.reduce((acc, b, idx) => {
     if (
       (b.role === "table" || b.role === "layout-table") &&
@@ -4040,6 +4101,7 @@ export async function autoFixDocx(
   const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
   const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
   const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
+  const h4HalfPt = Math.round((rule.headings.h4Pt ?? rule.headings.h3Pt) * 2);
   const captionHalfPt = Math.round(
     (rule.caption?.fontSizePt ?? Math.max(8, rule.fontSizePt - 1)) * 2
   );
@@ -4060,12 +4122,19 @@ export async function autoFixDocx(
   let currentSectionLeftIndent = 0;
   const emptyToRemove: Element[] = [];
   const removedSet = new Set<Element>();
+  let strictProtectedListZone = false;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
     const el = blk.el;
 
     if (!autoCorrect) {
+      if (blk.role === "h1" || blk.role === "toc-heading") {
+        strictProtectedListZone =
+          /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS)\b/i.test(
+            blk.text
+          );
+      }
       const isHeading =
         blk.role === "h1" ||
         blk.role === "h2" ||
@@ -4073,7 +4142,23 @@ export async function autoFixDocx(
         blk.role === "h4" ||
         blk.role === "h5" ||
         blk.role === "toc-heading";
-      if (blk.role === "body" && el.localName === "p") {
+      if (blk.role === "table" && isStrictDataTable(el)) {
+        const tableFontHalfPt = Math.round(
+          (rule.table?.fontSizePt ?? Math.min(rule.fontSizePt, 11)) * 2
+        );
+        for (const cell of findDirectChildren(el, "tr").flatMap((row) =>
+          findDirectChildren(row, "tc")
+        )) {
+          for (const paragraph of findDirectChildren(cell, "p")) {
+            applyRunFormatting(doc, paragraph, {
+              font,
+              sizeHalfPt: tableFontHalfPt,
+              color: "000000",
+            });
+          }
+        }
+        fixPrevWasHeading = false;
+      } else if (blk.role === "body" && el.localName === "p") {
         const pPr = getOrCreateFirstChild(doc, el, "pPr");
         const txt = getParagraphText(el);
         const bodySpec = getBodyParagraphLayoutSpec(
@@ -4094,6 +4179,23 @@ export async function autoFixDocx(
         });
         fixPrevWasHeading = false;
       } else if (isHeading) {
+        if (el.localName === "p" && blk.role !== "toc-heading") {
+          const headingSize =
+            blk.role === "h1"
+              ? h1HalfPt
+              : blk.role === "h2"
+                ? h2HalfPt
+                  : blk.role === "h3"
+                  ? h3HalfPt
+                    : blk.role === "h4"
+                      ? h4HalfPt
+                  : undefined;
+          applyRunFormatting(doc, el, {
+            font,
+            ...(headingSize !== undefined ? { sizeHalfPt: headingSize } : {}),
+            color: "000000",
+          });
+        }
         const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
         if (blk.role === "h1" || blk.role === "toc-heading") {
           currentSectionLeftIndent = 0;
@@ -4105,6 +4207,19 @@ export async function autoFixDocx(
             : headingIndent.visualLeftTwip;
         }
         fixPrevWasHeading = blk.role !== "toc-heading";
+      } else if (
+        (blk.role === "list" && !strictProtectedListZone) ||
+        blk.role === "caption" ||
+        blk.role === "caption-cont"
+      ) {
+        if (el.localName === "p") {
+          applyRunFormatting(doc, el, {
+            font,
+            sizeHalfPt: blk.role === "list" ? bodyHalfPt : captionHalfPt,
+            color: "000000",
+          });
+        }
+        fixPrevWasHeading = false;
       } else if (blk.role !== "empty" && blk.role !== "protected-empty") {
         fixPrevWasHeading = false;
       } else {
@@ -4370,7 +4485,7 @@ export async function autoFixDocx(
     }
 
     // D. Daftar Isi (TOC)
-    if (blk.role === "toc") {
+    if (blk.role === "toc" || blk.role === "toc-entry") {
       if (!autoCorrect) continue;
       const tocLeftTwip = computeTocLeftTwip(rawTxtBeforeTrim, preTrimLeftTwip);
       const tocRightTabTwip =
@@ -4656,7 +4771,8 @@ export async function autoFixDocx(
 
       const isBold = !isApaHierarchy && hNum === 4 && rule.headings.indentSubheadings ? false : true;
       const isItalic = (isH3Italic && hNum === 3) || (isApaHierarchy && hNum === 5);
-      const headingSize = hNum === 2 ? h2HalfPt : h3HalfPt;
+      const headingSize =
+        hNum === 2 ? h2HalfPt : hNum === 4 ? h4HalfPt : h3HalfPt;
 
       const beforeTwip =
         rule.spaceAfterPt === 0 ? 0 : hNum === 2 ? 200 : hNum === 3 ? 160 : 120;

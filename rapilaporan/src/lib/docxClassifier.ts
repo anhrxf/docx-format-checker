@@ -29,6 +29,7 @@ export type BlockRole =
   | "abstract-heading"
   | "abstract-body"
   | "toc-heading"
+  | "toc-entry"
   | "toc"
   | "hidden-anchor"
   | "pdf-page-artifact"
@@ -749,6 +750,7 @@ export function classifyDocumentBlocks(
   let inApprovalPage = false;
   let inSistematikaBlock = false;
   let inTocBlock = false;
+  let inMainBody = false;
   let inAbstractBlock = false;
   let inPaperHeader = rule.hasCoverPage === false;
   let prevWasBabOnly = false;
@@ -919,6 +921,29 @@ export function classifyDocumentBlocks(
     }
 
     // TOC line check
+    const tocEntryLines = getParagraphText(el, {
+      preserveTab: true,
+      preserveBr: true,
+    });
+    if (
+      !inMainBody &&
+      (inTocBlock || inFrontMatter) &&
+      (/\t\s*(?:\d+|[ivxlcdm]+)\b/i.test(tabText) ||
+        tocEntryLines
+          .split(/[\r\n\u2028]+/)
+          .map((line) => line.trim())
+          .filter((line) =>
+            /^(?:Tabel\s+\d+(?:\.\d+)*|Gambar\s+\d+(?:\.\d+)*|BAB\s+[IVXLCDM0-9]+|(?:\d+(?:\.\d+)*)\b)/i.test(
+              line
+            )
+          ).length >= 2)
+    ) {
+      push("toc-entry");
+      inPaperHeader = false;
+      prevWasCode = false;
+      prevWasLeadIn = false;
+      continue;
+    }
     if (isTocLine(el, pStyleVal, tabText, inTocBlock)) {
       push("toc");
       inPaperHeader = false;
@@ -1312,6 +1337,10 @@ export function classifyDocumentBlocks(
     }
 
     if (hLvl === 1) {
+      if (/^(BAB\s+[IVXLCDM0-9]+\b|PENDAHULUAN)\b/i.test(txt)) {
+        inMainBody = true;
+        inFrontMatter = false;
+      }
       inTocBlock = TOC_HEADING_RE.test(txt);
       inBibliography = BIB_HEADING_RE.test(txt);
       inFrontMatter = FRONT_MATTER_H1_RE.test(txt);

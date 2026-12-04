@@ -156,6 +156,54 @@ function assertNoEmptyPageBreakBefore(bodyChildren, h1TextFragment) {
   }
 }
 
+function createKpTypographyDocx(font, { target = false } = {}) {
+  const runStyle = (size, color = null, bold = false) =>
+    `<w:rPr><w:rFonts w:ascii="${font}" w:hAnsi="${font}" w:cs="${font}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/>${color ? `<w:color w:val="${color}"/>` : ""}${bold ? "<w:b/>" : ""}</w:rPr>`;
+  const paragraph = (text, { style = "", size = 24, firstLine = null, line = 360, bold = false, color = null } = {}) =>
+    `<w:p><w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${firstLine !== null ? `<w:ind w:firstLine="${firstLine}"/>` : ""}${line !== null ? `<w:spacing w:line="${line}" w:lineRule="auto"/>` : ""}</w:pPr><w:r>${runStyle(size, color, bold)}<w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+  const longText = (subject) =>
+    `Paragraf ${subject} menjelaskan pelaksanaan kegiatan dan hasil pengamatan secara terperinci untuk mendukung laporan kerja praktik mahasiswa.`;
+  const tableParagraph = (text, size) =>
+    `<w:p><w:r>${runStyle(size)}<w:t>${text}</w:t></w:r></w:p>`;
+  const table = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>${tableParagraph("Komponen", target ? 19 : 22)}</w:tc><w:tc>${tableParagraph("Keterangan", target ? 19 : 22)}</w:tc></w:tr><w:tr><w:tc>${tableParagraph("Data 1", target ? 19 : 22)}</w:tc><w:tc>${tableParagraph("Data 2", target ? 19 : 22)}</w:tc></w:tr></w:tbl>`;
+  const body = [
+    paragraph("DAFTAR TABEL", { style: "Heading1", size: target ? 28 : 24, color: target ? "365F91" : null, bold: true }),
+    `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r>${runStyle(target ? 19 : 24)}<w:t>Tabel 1.1 Ringkasan Data</w:t><w:tab/><w:t>1</w:t><w:br/><w:t>Tabel 1.2 Hasil Pengamatan</w:t><w:tab/><w:t>2</w:t></w:r></w:p>`,
+    paragraph("BAB I", { style: "Heading1", size: target ? 28 : 24, color: target ? "365F91" : null, bold: true }),
+    paragraph(longText("bagian satu"), { size: target ? 19 : 24, jc: "both" }),
+    paragraph("Gambar 1.1 Ringkasan et al. dari pengamatan", { style: "Caption", size: target ? 18 : 22, color: target ? "4F81BD" : null }),
+    paragraph("BAB II", { style: "Heading1", size: target ? 28 : 24, color: target ? "365F91" : null, bold: true }),
+    paragraph(longText("bagian dua"), { size: target ? 19 : 24, jc: "both" }),
+    paragraph("BAB III", { style: "Heading1", size: target ? 28 : 24, color: target ? "365F91" : null, bold: true }),
+    paragraph(longText("paragraf pertama"), { size: target ? 19 : 24, jc: "both" }),
+    paragraph(longText("paragraf lanjutan"), { size: target ? 19 : 24, firstLine: 850, jc: "both" }),
+    table,
+  ].join("");
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`);
+  zip.file(
+    "word/document.xml",
+    `<w:document xmlns:w="${W_NS}"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:space="720"/></w:sectPr></w:body></w:document>`
+  );
+  const defaultFonts = target
+    ? `<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri" w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:csTheme="minorBidi" w:eastAsiaTheme="minorEastAsia"/>`
+    : `<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman" w:eastAsia="Times New Roman"/>`;
+  const headingStyles = ["Heading1", "Heading2", "Heading3", "Heading4"]
+    .map((id, index) => {
+      const color = target ? `<w:color w:val="${index === 0 ? "365F91" : "4F81BD"}"/>` : "";
+      const size = target ? (id === "Heading1" ? 28 : 26) : 24;
+      const pPr =
+        id === "Heading1"
+          ? `<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:ind w:left="720" w:hanging="360"/><w:spacing w:before="240" w:after="120"/></w:pPr>`
+          : `<w:pPr><w:ind w:left="480" w:hanging="240"/><w:spacing w:before="120" w:after="80"/></w:pPr>`;
+      return `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/>${pPr}<w:rPr><w:rFonts/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/>${color}</w:rPr></w:style>`;
+    })
+    .join("");
+  const styles = `<w:styles xmlns:w="${W_NS}"><w:docDefaults><w:rPrDefault><w:rPr>${defaultFonts}<w:sz w:val="${target ? 22 : 24}"/><w:szCs w:val="${target ? 22 : 24}"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts/></w:rPr><w:pPr><w:ind w:firstLine="850"/><w:spacing w:line="360" w:lineRule="auto"/></w:pPr></w:style>${headingStyles}<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr><w:rFonts/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="Caption"/><w:rPr><w:rFonts/><w:sz w:val="${target ? 18 : 22}"/><w:color w:val="${target ? "4F81BD" : "000000"}"/></w:rPr></w:style></w:styles>`;
+  zip.file("word/styles.xml", styles);
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
 async function verifyReportAssertions(buf, label) {
   const rule = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
   assert.ok(rule, "Preset skripsi-4433 must exist");
@@ -1445,7 +1493,11 @@ async function verifyPtaTemplateAndModes() {
   const strictNormalRPr = directChild(strictNormal, "rPr");
   const strictNormalPPr = directChild(strictNormal, "pPr");
   assert.equal(attrW(directChild(strictNormalRPr, "rFonts"), "ascii"), "Times New Roman", "pta-mode-off: Normal style font is normalized");
-  assert.equal(attrW(directChild(strictNormalRPr, "sz"), "val"), "20", "pta-mode-off: Normal style size remains unchanged");
+  assert.equal(
+    attrW(directChild(strictNormalRPr, "sz"), "val"),
+    String(Math.round(strictAnalysis.rule.fontSizePt * 2)),
+    "pta-mode-off: Normal style size follows the extracted template font size"
+  );
   assert.equal(attrW(directChild(strictNormalPPr, "spacing"), "line"), "360", "pta-mode-off: Normal style spacing remains unchanged");
   assert.equal(attrW(directChild(strictNormalPPr, "ind"), "firstLine"), "567", "pta-mode-off: Normal style indent remains unchanged");
   const strictMathParagraph = strictParas.find((p) => p.getElementsByTagNameNS(M_NS, "oMath").length > 0);
@@ -1513,6 +1565,141 @@ async function verifyPtaTemplateAndModes() {
   const autoFixedBlob = await autoFixDocx(ptaFile, autoAnalysis.rule, { autoCorrectStructure: true });
   const autoZip = await JSZip.loadAsync(Buffer.from(await autoFixedBlob.arrayBuffer()));
   await assertCommonPtaPreservation(autoZip, "pta-mode-on");
+}
+
+async function verifyKpStrictTypography() {
+  const templateBuf = await createKpTypographyDocx("Times New Roman");
+  const targetBuf = await createKpTypographyDocx("Calibri", { target: true });
+  const templateFile = new File([templateBuf], "Template_KP.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  const analysis = await extractRuleFromTemplate(templateFile, {
+    autoCorrectStructure: false,
+  });
+  assert.equal(analysis.rule.fontFamily, "Times New Roman");
+  assert.equal(analysis.rule.firstLineIndentCm, 1.5);
+  assert.equal(analysis.rule.table?.fontSizePt, 11);
+
+  const strictRule = { ...analysis.rule, autoCorrectStructure: false };
+  const targetFile = new File([targetBuf], "target-kp.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  const initialZip = await JSZip.loadAsync(targetBuf);
+  const initialDoc = parser.parseFromString(
+    await initialZip.file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const initialStyles = parser.parseFromString(
+    await initialZip.file("word/styles.xml").async("text"),
+    "application/xml"
+  );
+  const initialBody = initialDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const classifiedBefore = classifyDocumentBlocks(
+    initialBody.childNodes.filter((node) => node.nodeType === 1),
+    strictRule,
+    parseStylesContext(initialStyles)
+  );
+  assert.equal(
+    classifiedBefore.find((block) => block.text.includes("Tabel 1.1"))?.role,
+    "toc-entry",
+    "KP multi-line Daftar Tabel must classify as toc-entry"
+  );
+
+  const fixedBlob = await autoFixDocx(targetFile, strictRule, {
+    autoCorrectStructure: false,
+  });
+  const fixedBuf = Buffer.from(await fixedBlob.arrayBuffer());
+  const fixedZip = await JSZip.loadAsync(fixedBuf);
+  const fixedDoc = parser.parseFromString(
+    await fixedZip.file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const fixedStyles = parser.parseFromString(
+    await fixedZip.file("word/styles.xml").async("text"),
+    "application/xml"
+  );
+  const defaults = fixedStyles.getElementsByTagNameNS(W_NS, "docDefaults")[0];
+  const defaultsRPr = directChild(directChild(defaults, "rPrDefault"), "rPr");
+  const defaultsFonts = directChild(defaultsRPr, "rFonts");
+  assert.equal(attrW(defaultsFonts, "ascii"), "Times New Roman");
+  for (const attr of ["asciiTheme", "hAnsiTheme", "csTheme", "eastAsiaTheme"]) {
+    assert.equal(attrW(defaultsFonts, attr), null, `docDefaults ${attr} must be removed`);
+  }
+  assert.equal(attrW(directChild(defaultsRPr, "sz"), "val"), "24");
+  assert.equal(attrW(directChild(defaultsRPr, "szCs"), "val"), "24");
+
+  const styleList = Array.from(fixedStyles.getElementsByTagNameNS(W_NS, "style"));
+  for (const id of ["Normal", "Heading1", "Heading2", "Heading3", "Heading4", "ListParagraph", "Caption"]) {
+    const style = styleList.find((item) => attrW(item, "styleId") === id);
+    assert.ok(style, `${id} style must exist`);
+    const rPr = directChild(style, "rPr");
+    const rFonts = directChild(rPr, "rFonts");
+    assert.equal(attrW(rFonts, "ascii"), "Times New Roman", `${id} font normalized`);
+    assert.equal(attrW(directChild(rPr, "color"), "val"), "000000", `${id} color normalized`);
+    if (id === "Heading1") {
+      const pPr = directChild(style, "pPr");
+      assert.ok(directChild(pPr, "numPr"), "strict mode preserves Heading1 style numbering");
+      assert.equal(attrW(directChild(pPr, "ind"), "left"), "720");
+      assert.equal(attrW(directChild(pPr, "ind"), "hanging"), "360");
+    }
+  }
+
+  const bodyChildren = directChildren(fixedDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+  const tocPara = bodyChildren.find((p) => getParaText(p).includes("Tabel 1.1"));
+  assert.ok(tocPara);
+  const tocSpacing = directChild(directChild(tocPara, "pPr"), "spacing");
+  assert.equal(attrW(tocSpacing, "line"), "240", "TOC line spacing must remain untouched, not become 480");
+  const fixedStylesCtx = parseStylesContext(fixedStyles);
+  const fixedBody = fixedDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const classifiedAfter = classifyDocumentBlocks(
+    fixedBody.childNodes.filter((node) => node.nodeType === 1),
+    strictRule,
+    fixedStylesCtx
+  );
+  assert.equal(
+    classifiedAfter.find((block) => block.text.includes("Tabel 1.1"))?.role,
+    "toc-entry",
+    "formatted multi-line Daftar Tabel remains toc-entry"
+  );
+  const table = directChildren(
+    fixedDoc.getElementsByTagNameNS(W_NS, "body")[0],
+    "tbl"
+  )[0];
+  const tableRun = table.getElementsByTagNameNS(W_NS, "r")[0];
+  const tableRPr = directChild(tableRun, "rPr");
+  assert.equal(attrW(directChild(tableRPr, "rFonts"), "ascii"), "Times New Roman");
+  assert.equal(attrW(directChild(tableRPr, "sz"), "val"), "22");
+  const caption = bodyChildren.find((p) => getParaText(p).startsWith("Gambar 1.1"));
+  const captionRunProps = directChild(directChildren(caption, "r")[0], "rPr");
+  assert.equal(attrW(directChild(captionRunProps, "rFonts"), "ascii"), "Times New Roman");
+  assert.equal(
+    attrW(directChild(captionRunProps, "sz"), "val"),
+    String(Math.round((strictRule.caption?.fontSizePt ?? strictRule.fontSizePt) * 2))
+  );
+  assert.equal(attrW(directChild(captionRunProps, "color"), "val"), "000000");
+  const continuation = bodyChildren.find((p) => getParaText(p).includes("paragraf lanjutan"));
+  assert.equal(
+    attrW(directChild(directChild(continuation, "pPr"), "ind"), "firstLine"),
+    "850",
+    "strict mode applies extracted 1.5 cm first-line indent to subsequent body paragraphs"
+  );
+
+  const audit = await auditDocx(
+    new File([fixedBuf], "target-kp-strict-fixed.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }),
+    strictRule
+  );
+  assert.equal(
+    audit.score,
+    100,
+    `KP strict typography output audits at 100%; issues: ${JSON.stringify(audit.issues)}`
+  );
+  assert.equal(
+    audit.issues.filter((issue) => issue.autoFixable).length,
+    0,
+    "KP strict typography output has no remaining auto-fix findings"
+  );
 }
 
 async function verifyCustomNumberedHeadingIndent(buf) {
@@ -1722,10 +1909,13 @@ async function main() {
   console.log("8. Verifying PTA template Mode Murni (OFF) vs Auto-Correct (ON), oMath, Cover hidden anchor & Heading numPr...");
   await verifyPtaTemplateAndModes();
 
-  console.log("9. Verifying custom-numbered Heading 3 detection and body indentation in both modes...");
+  console.log("9. Verifying KP template typography extraction and Strict Mode normalization...");
+  await verifyKpStrictTypography();
+
+  console.log("10. Verifying custom-numbered Heading 3 detection and body indentation in both modes...");
   await verifyCustomNumberedHeadingIndent(customNumberedBuf);
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + custom-numbered H3 indentation).");
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation).");
 }
 
 main().catch((err) => {

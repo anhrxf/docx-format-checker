@@ -403,6 +403,21 @@ export async function extractRuleFromTemplate(
     ? parser.parseFromString(await themeEntry.async("string"), "application/xml")
     : null;
   const styleCtx = parseStylesContext(stylesDoc, themeDoc);
+  let docDefaultsFont = "";
+  if (stylesDoc) {
+    const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
+    const rPrDefault = docDefaults ? findDirectChild(docDefaults, "rPrDefault") : null;
+    const rPr = rPrDefault ? findDirectChild(rPrDefault, "rPr") : null;
+    const rFonts = rPr ? findDirectChild(rPr, "rFonts") : null;
+    docDefaultsFont =
+      getWAttr(rFonts, "ascii") ??
+      getWAttr(rFonts, "hAnsi") ??
+      getWAttr(rFonts, "eastAsia") ??
+      "";
+  }
+  if (docDefaultsFont) {
+    styleCtx.defaultFont = docDefaultsFont;
+  }
 
   const detectedHeadersFooters = Object.keys(zip.files).some((name) =>
     /^word\/(?:header|footer)\d*\.xml$/i.test(name)
@@ -566,6 +581,9 @@ export async function extractRuleFromTemplate(
   const subheadingBodyLefts: Array<{ value: number; weight: number }> = [];
   const firstAfterHeadingIndents: boolean[] = [];
   const subsequentBodyIndents: boolean[] = [];
+  const firstAfterHeadingIndentValues: number[] = [];
+  const subsequentBodyIndentValues: number[] = [];
+  const continuationIndentPositiveVotes: Array<{ value: number; weight: number }> = [];
   const META_INSTRUCTION_H1_RE =
     /^(?:KETENTUAN\s+PENULISAN|CATATAN\s+PENTING|PETUNJUK\s+(?:PENGISIAN|PENULISAN)|ATURAN\s+PENULISAN)\b/i;
   const contentBlocks: typeof blocks = [];
@@ -648,13 +666,24 @@ export async function extractRuleFromTemplate(
             ? 1.27
             : 0;
       const isIndented = effectiveFirstLine >= 0.25;
-      if (isFirstAfterH) firstAfterHeadingIndents.push(isIndented);
-      else subsequentBodyIndents.push(isIndented);
+      if (isFirstAfterH) {
+        firstAfterHeadingIndents.push(isIndented);
+        firstAfterHeadingIndentValues.push(effectiveFirstLine);
+      } else {
+        subsequentBodyIndents.push(isIndented);
+        subsequentBodyIndentValues.push(effectiveFirstLine);
+      }
       if (isIndented) {
         longIndentedCount++;
         // Prefer left==0 paragraphs so hanging/nested shifts don't distort body indent
         const indentWeight = pProps.leftIndTwip <= 60 ? w * 2 : w;
         indentPositiveVotes.push({ value: effectiveFirstLine, weight: indentWeight });
+        if (!isFirstAfterH) {
+          continuationIndentPositiveVotes.push({
+            value: effectiveFirstLine,
+            weight: indentWeight,
+          });
+        }
       } else {
         longUnindentedCount++;
       }
@@ -755,19 +784,41 @@ export async function extractRuleFromTemplate(
   }
 
   // First-line indent resolution with Tab-indent conversion & post-heading style detection
-  const indentMode = weightedMode(indentPositiveVotes);
+  const continuationIndentMode = weightedMode(continuationIndentPositiveVotes);
+  const indentMode =
+    continuationIndentPositiveVotes.length >= 1
+      ? continuationIndentMode
+      : weightedMode(indentPositiveVotes);
   const indentedRatio = longBodyCount > 0 ? longIndentedCount / longBodyCount : 0;
   let firstLineIndentCm = 0;
   let noFirstLineIndentAfterHeading = false;
-  if (indentedRatio >= 0.28 && indentMode.value) {
+  if (
+    indentMode.value &&
+    (indentedRatio >= 0.28 || continuationIndentPositiveVotes.length >= 1)
+  ) {
     firstLineIndentCm = indentMode.value;
     const flushAfterHeadingCount = firstAfterHeadingIndents.filter((v) => !v).length;
     const indentedSubseqCount = subsequentBodyIndents.filter((v) => v).length;
+    const continuationPositiveCount = subsequentBodyIndentValues.filter((value) => value > 0.3).length;
+    const firstAfterHeadingAvg =
+      firstAfterHeadingIndentValues.length > 0
+        ? firstAfterHeadingIndentValues.reduce((sum, value) => sum + value, 0) /
+          firstAfterHeadingIndentValues.length
+        : 0;
+    const continuationAvg =
+      subsequentBodyIndentValues.length > 0
+        ? subsequentBodyIndentValues.reduce((sum, value) => sum + value, 0) /
+          subsequentBodyIndentValues.length
+        : 0;
     if (
-      firstAfterHeadingIndents.length >= 2 &&
-      subsequentBodyIndents.length >= 2 &&
-      flushAfterHeadingCount / firstAfterHeadingIndents.length >= 0.75 &&
-      indentedSubseqCount / subsequentBodyIndents.length >= 0.7
+      firstAfterHeadingIndents.length >= 1 &&
+      continuationPositiveCount >= 1 &&
+      firstAfterHeadingAvg <= 0.3 &&
+      continuationAvg > 0.3 &&
+      ((subsequentBodyIndents.length >= 1 &&
+        indentedSubseqCount / subsequentBodyIndents.length >= 0.7) ||
+        (firstAfterHeadingIndents.length >= 1 &&
+          flushAfterHeadingCount / firstAfterHeadingIndents.length >= 0.75))
     ) {
       noFirstLineIndentAfterHeading = true;
     }
@@ -821,18 +872,22 @@ export async function extractRuleFromTemplate(
   const h1SizeVotes = collectHeadingSizes(h1Blocks);
   const h2SizeVotes = collectHeadingSizes(h2Blocks);
   const h3SizeVotes = collectHeadingSizes(h3Blocks);
+  const h4SizeVotes = collectHeadingSizes(h4Blocks);
 
   const rawH1Mode = weightedMode(h1SizeVotes);
   const rawH2Mode = weightedMode(h2SizeVotes);
   const rawH3Mode = weightedMode(h3SizeVotes);
+  const rawH4Mode = weightedMode(h4SizeVotes);
 
   let h1Pt = rawH1Mode.value ?? fontSizePt;
   let h2Pt = rawH2Mode.value ?? fontSizePt;
   let h3Pt = rawH3Mode.value ?? fontSizePt;
+  let h4Pt = rawH4Mode.value ?? h3Pt;
   if (autoCorrect) {
     h1Pt = roundHalfPt(h1Pt);
     h2Pt = roundHalfPt(Math.min(h1Pt, h2Pt) < fontSizePt ? fontSizePt : h2Pt);
     h3Pt = roundHalfPt(rawH3Mode.value ?? Math.min(h2Pt, fontSizePt));
+    h4Pt = roundHalfPt(rawH4Mode.value ?? h3Pt);
   }
 
   if ((rawH1Mode.distinctValues.length ?? 0) > 1 && rawH1Mode.topShare < 0.85) {
@@ -996,7 +1051,7 @@ export async function extractRuleFromTemplate(
   let apaHorizBorderTables = 0;
   for (const tblBlk of tableBlocks) {
     const rows = findDirectChildren(tblBlk.el, "tr");
-    if (rows.length === 0) continue;
+    if (rows.length <= 1) continue;
     const headerCells = findDirectChildren(rows[0], "tc");
     for (const tc of headerCells) {
       const tcPr = findDirectChild(tc, "tcPr");
@@ -1116,6 +1171,7 @@ export async function extractRuleFromTemplate(
       h1Pt,
       h2Pt,
       h3Pt,
+      h4Pt,
       h1Center,
       h1Uppercase,
       h1Bold,

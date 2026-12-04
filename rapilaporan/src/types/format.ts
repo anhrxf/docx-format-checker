@@ -46,6 +46,7 @@ export interface FormatRule {
     h1Pt: number;
     h2Pt: number;
     h3Pt: number;
+    h4Pt?: number;
     h1Center: boolean;
     h3Italic?: boolean;
     h1Uppercase?: boolean;

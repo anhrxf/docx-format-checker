@@ -734,8 +734,8 @@ export async function exportDocxToPdfDownload(
 
           const hasHeadingNumberPrefix =
             /^(?:BAB\s+(?:\d+|[IVX]+)|\d+(?:\.\d+)+)$/i.test(fixedNum) ||
-            (/^\d+(?:\.\d+)+\s+/.test(text) && isBold) ||
-            (/^BAB\s+(?:\d+|[IVX]+)\b/i.test(text) && isBold);
+            (/^\d+(?:\.\d+)+\s+\S/.test(text) && text.length <= 120 && !/[.?!:]$/.test(text)) ||
+            (/^BAB\s+(?:\d+|[IVX]+)\b/i.test(text) && text.length <= 80);
 
           const isShortBoldHeading =
             text.length > 0 &&
@@ -747,6 +747,10 @@ export async function exportDocxToPdfDownload(
           const isTableCaption =
             /^Tabel\s+\d+/i.test(text) && text.length <= 140;
 
+          const isTableHeaderRow =
+            block.tagName === "TR" &&
+            block.parentElement?.firstElementChild === block;
+
           const isFigureCaption =
             !inTable &&
             !isTocOrLink &&
@@ -755,15 +759,16 @@ export async function exportDocxToPdfDownload(
 
           const isHeading =
             hasContent &&
-            !inTable &&
             !isTocOrLink &&
-            (/^(H[1-4])$/i.test(block.tagName) ||
-              /heading\s*[1-4]/i.test(classAndStyle) ||
-              hasHeadingNumberPrefix ||
-              style.breakAfter === "avoid" ||
-              style.pageBreakAfter === "avoid" ||
-              isShortBoldHeading ||
-              isTableCaption);
+            (isTableHeaderRow ||
+              (!inTable &&
+                (/^(H[1-4])$/i.test(block.tagName) ||
+                  /heading\s*[1-4]/i.test(classAndStyle) ||
+                  hasHeadingNumberPrefix ||
+                  style.breakAfter === "avoid" ||
+                  style.pageBreakAfter === "avoid" ||
+                  isShortBoldHeading ||
+                  isTableCaption)));
 
           const isSplittableParagraph =
             block.tagName === "P" &&
