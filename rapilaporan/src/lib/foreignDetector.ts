@@ -5,6 +5,12 @@ export interface ForeignSpan {
   kind: "word" | "phrase" | "sentence";
 }
 
+export interface HybridForeignOptions {
+  aiProperNouns?: string[];
+  aiItalicTerms?: string[];
+  aiExcludeTerms?: string[];
+}
+
 interface TextRange {
   start: number;
   end: number;
@@ -148,7 +154,7 @@ const ID_ONLY_WORDS = new Set([
   "fleksibilitas", "kapabilitas", "kompatibilitas", "skalabilitas",
   "aktivitas", "produktivitas", "kreativitas", "inovasi", "teknologi",
   "informasi", "komunikasi", "komputer", "jaringan", "rekayasa",
-  "perangkat", "lunak", "keras", "basis", "algoritma", "logika", "sintaks",
+  "perangkat", "lunak", "keras", "algoritma", "logika", "sintaks",
   "matriks", "indeks", "teks", "konteks", "kompleks", "eksplorasi",
   "eksperimen", "eksternal", "ekstrem", "ekonomi", "ekspor", "impor",
   "kuesioner", "responden", "sampel", "populasi", "variabel", "hipotesis",
@@ -203,6 +209,8 @@ const ID_ONLY_WORDS = new Set([
   "penting", "sering", "kuning", "pusing", "garing", "jaring", "saring",
   "piring", "daging", "kambing", "anjing", "kucing", "gunung", "gedung",
   "hidung", "cacing", "dinding", "bimbing", "banting", "banding", "hebat",
+  "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling",
+  "kluster", "ritel", "promosi", "normalisasi", "stok", "desain",
 ]);
 
 // Kata serapan baku KBBI yang ejaannya sama persis dengan bahasa Inggris
@@ -220,9 +228,19 @@ const SHARED_KBBI_LOANWORDS = new Set([
   "regional", "digital", "transfer", "fase", "akses", "proses", "produk",
   "struktur", "faktor", "dokumen", "indikator", "valid", "ilegal", "netral",
   "real", "fundamental", "potensial", "esensial",
+  "modal", "label", "web", "admin", "basis",
 ]);
 
 const INDONESIAN_ALL_KNOWN = new Set([...ID_ONLY_WORDS, ...SHARED_KBBI_LOANWORDS]);
+
+// Safelist kata baku KBBI yang sering salah dimiringkan AI karena berbau serapan teknis/sering muncul bersama istilah asing
+const HARD_KBBI_TRAP_WORDS = new Set([
+  "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling",
+  "label", "kluster", "ritel", "diskon", "promosi", "survei",
+  "audit", "algoritma", "implementasi", "evaluasi", "validasi",
+  "normalisasi", "aplikasi", "web", "admin", "stok", "desain",
+  "modal",
+]);
 
 // Frasa / ungkapan asing multikata & singkatan Latin ilmiah (match case-insensitive)
 const FOREIGN_PHRASES: string[] = [
@@ -263,7 +281,7 @@ const FOREIGN_PHRASES: string[] = [
   "e-government", "e-business", "e-wallet", "e-banking", "e-money", "e-book",
   "landing page", "search engine", "bounce rate", "p-value",
   "confidence interval", "null hypothesis", "confusion matrix",
-  "cross-validation", "mixed-method", "cross-sectional",
+  "cross-validation", "mixed-method", "cross-sectional", "modal dialog",
 ];
 
 // Kata tunggal bahasa Inggris/asing umum dalam laporan akademik (di luar SHARED_KBBI_LOANWORDS)
@@ -321,7 +339,7 @@ const FOREIGN_SINGLE_WORDS = new Set([
   "recall", "loss", "epoch", "batch", "gradient", "overfitting",
   "underfitting", "classification", "reinforcement", "supervised",
   "unsupervised", "embedding", "transformer", "attention", "prompt",
-  "hallucination", "inference", "fine-tuning", "feature", "features", "label",
+  "hallucination", "inference", "fine-tuning", "feature", "features",
   "weight", "bias", "threshold", "hyperparameter", "outlier", "outliers",
   "noise", "variance", "covariance", "correlation", "significance", "sample",
   "population", "questionnaire", "respondent", "interview", "observation",
@@ -334,7 +352,7 @@ const FOREIGN_SINGLE_WORDS = new Set([
   "development", "engineering", "architecture", "infrastructure", "server",
   "servers", "network", "networks", "security", "smart", "clean", "fresh",
   "fast", "slow", "core", "edge", "node", "nodes", "grid", "card", "badge",
-  "modal", "popup", "tooltip", "dropdown", "slider", "toggle", "switch",
+  "popup", "tooltip", "dropdown", "slider", "toggle", "switch",
   "checkbox", "breadcrumb", "accordion", "carousel", "toast", "banner",
   "layout", "viewport", "breakpoint", "scroll", "hover", "click", "drag",
   "drop", "swipe", "blur", "focus", "submit", "reset", "cancel", "save",
@@ -404,6 +422,7 @@ const ENGLISH_PREFIX_EXCEPTIONS = new Set([
   "design", "deploy", "deployment", "develop", "development", "delivery",
   "desktop", "device", "debugging", "decision", "dependency", "dashboard",
   "database", "display", "distributed", "discipline", "discover", "discovery",
+  "dialog", "dialogue", "diagram", "diagnosis", "dialysis", "diaphragm",
 ]);
 
 const ID_HYPHEN_PREFIXES = new Set([
@@ -577,6 +596,128 @@ function overlapsProtected(start: number, end: number, protectedRanges: TextRang
   return protectedRanges.some((r) => start < r.end && end > r.start);
 }
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findLiteralRanges(text: string, terms: string[]): TextRange[] {
+  const ranges: TextRange[] = [];
+  if (!terms || terms.length === 0) return ranges;
+
+  const uniqueTerms = Array.from(
+    new Set(
+      terms
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2 && t.length <= 120)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  for (const term of uniqueTerms) {
+    const escaped = escapeRegexLiteral(term).replace(/\s+/g, "\\s+");
+    const prefixBoundary = /^[A-Za-z0-9]/.test(term) ? "(?<![A-Za-z0-9_-])" : "";
+    const suffixBoundary = term.endsWith(".")
+      ? "(?![A-Za-z0-9_])"
+      : /[A-Za-z0-9]$/.test(term)
+        ? "(?![A-Za-z0-9_-])"
+        : "";
+    const re = new RegExp(`${prefixBoundary}${escaped}${suffixBoundary}`, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      ranges.push({ start: m.index, end: m.index + m[0].length });
+    }
+  }
+  return ranges;
+}
+
+const TECHNICAL_IDENTIFIER_RE =
+  /^(?:https?:\/\/|www\.|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|\.(?:docx|doc|pdf|xlsx|pptx|csv|json|xml|html|css|js|ts|tsx|py|java|php|sql|png|jpg|jpeg|svg|zip)$/i;
+
+function isCitationAuthorContext(
+  text: string,
+  start: number,
+  end: number,
+  matched: string
+): boolean {
+  const trimmed = matched.trim();
+  if (!trimmed) return false;
+  if (/^et\s+al\.?$/i.test(trimmed)) return false;
+  if (!/^[A-Z]/.test(trimmed)) return false;
+
+  const before = text.slice(Math.max(0, start - 60), start);
+  const after = text.slice(end, Math.min(text.length, end + 60));
+
+  // Sitasi naratif: Smith (2020), Brown et al. (2021), Smith & Jones (2022)
+  if (
+    /^\s*(?:et\s+al\.?\s*)?(?:(?:,|&|\bdan\b|\band\b)\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2}\s*)?\(\s*(?:19|20)\d{2}[a-z]?\s*(?:[,):])/.test(
+      after
+    )
+  ) {
+    return true;
+  }
+
+  // Sitasi dalam kurung: (Smith, 2020), (Brown et al., 2021), (Smith & Jones, 2020)
+  const lastOpenParen = before.lastIndexOf("(");
+  const lastCloseParen = before.lastIndexOf(")");
+  if (lastOpenParen > lastCloseParen) {
+    const closeInAfter = after.indexOf(")");
+    const tailInParen = closeInAfter >= 0 ? after.slice(0, closeInAfter + 1) : after;
+    if (
+      /\b(?:19|20)\d{2}[a-z]?\b/.test(tailInParen) &&
+      /^\s*(?:,|et\s+al\.?|&|\band\b|\bdan\b)/.test(tailInParen)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isValidAiItalicCandidate(term: string): boolean {
+  const trimmed = term.trim();
+  if (trimmed.length < 2 || trimmed.length > 120 || /[\r\n]/.test(trimmed)) {
+    return false;
+  }
+  // Tolak URL, email, nama file, versi, snake_case, camelCase, akronim kapital penuh
+  if (TECHNICAL_IDENTIFIER_RE.test(trimmed)) return false;
+  if (/\b[a-z]+(?:_[a-z0-9]+)+\b/.test(trimmed)) return false;
+  if (/[a-z][A-Z]/.test(trimmed)) return false;
+  if (!/[a-z]/.test(trimmed)) return false;
+  if (/^[A-Z0-9._-]+$/.test(trimmed)) return false;
+
+  const words = trimmed.toLowerCase().match(/[a-z]+/g);
+  if (!words || words.length === 0) return false;
+
+  if (words.length === 1) {
+    const w = words[0];
+    if (
+      HARD_KBBI_TRAP_WORDS.has(w) ||
+      INDONESIAN_ALL_KNOWN.has(w) ||
+      PROPER_NOUNS_AND_BRANDS.has(w) ||
+      isLikelyIndonesianAffixedWord(w)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  // Frasa multi-kata: tolak bila semua token adalah kata Indonesia/serapan KBBI atau bercampur imbuhan/kata khas Indonesia
+  if (
+    words.every(
+      (w) =>
+        ID_ONLY_WORDS.has(w) ||
+        SHARED_KBBI_LOANWORDS.has(w) ||
+        HARD_KBBI_TRAP_WORDS.has(w) ||
+        isLikelyIndonesianAffixedWord(w)
+    )
+  ) {
+    return false;
+  }
+  if (words.some((w) => ID_ONLY_WORDS.has(w) || isLikelyIndonesianAffixedWord(w))) {
+    return false;
+  }
+  return true;
+}
+
 export function isIndonesianText(samples: string[]): boolean {
   let idHits = 0;
   let enHits = 0;
@@ -712,10 +853,66 @@ function detectForeignClauseSpans(
   return spans;
 }
 
-export function findForeignSpans(text: string): ForeignSpan[] {
+export function findForeignSpans(
+  text: string,
+  hybridOpts?: HybridForeignOptions
+): ForeignSpan[] {
   if (!text || text.trim().length < 2) return [];
-  const protectedRanges = computeProtectedRanges(text);
-  const rawSpans: ForeignSpan[] = [];
+  const baseProtectedRanges = computeProtectedRanges(text);
+  const aiProperNounRanges = findLiteralRanges(text, hybridOpts?.aiProperNouns ?? []);
+  const aiExcludeRanges = findLiteralRanges(text, hybridOpts?.aiExcludeTerms ?? []);
+
+  // Evaluasi istilah AI valid lebih dulu (dengan guard keras KBBI, proper noun, sitasi, URL/kode)
+  const aiSpans: ForeignSpan[] = [];
+  const validAiTerms = Array.from(
+    new Set(
+      (hybridOpts?.aiItalicTerms ?? [])
+        .map((t) => t.trim())
+        .filter((t) => isValidAiItalicCandidate(t))
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  for (const term of validAiTerms) {
+    const escaped = escapeRegexLiteral(term).replace(/\s+/g, "\\s+");
+    const prefixBoundary = /^[A-Za-z0-9]/.test(term) ? "(?<![A-Za-z0-9_-])" : "";
+    const suffixBoundary = term.endsWith(".")
+      ? "(?![A-Za-z0-9_])"
+      : /[A-Za-z0-9]$/.test(term)
+        ? "(?![A-Za-z0-9_-])"
+        : "";
+    const re = new RegExp(`${prefixBoundary}${escaped}${suffixBoundary}`, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (overlapsProtected(start, end, baseProtectedRanges)) continue;
+      if (overlapsProtected(start, end, aiProperNounRanges)) continue;
+      // Homonym excludeTerms hanya membatalkan kandidat AI jika excludeTerm mencakup seluruh span kandidat
+      // sehingga excludeTerms: ["modal"] tetap melindungi "modal" tapi mengizinkan frasa "modal dialog".
+      if (aiExcludeRanges.some((ex) => ex.start <= start && ex.end >= end)) continue;
+      if (isCitationAuthorContext(text, start, end, m[0])) continue;
+      if (aiSpans.some((s) => start >= s.start && end <= s.end)) continue;
+
+      const wordCount = (m[0].trim().match(/\S+/g) ?? []).length;
+      aiSpans.push({
+        start,
+        end,
+        term: m[0],
+        kind: wordCount >= 4 ? "sentence" : wordCount >= 2 ? "phrase" : "word",
+      });
+    }
+  }
+
+  // Untuk heuristik lokal, lindungi seluruh proper noun AI serta excludeTerms yang tidak ditutup span AI valid yang lebih panjang
+  const filteredExcludeRanges = aiExcludeRanges.filter(
+    (ex) => !aiSpans.some((s) => s.start < ex.start || s.end > ex.end ? s.start <= ex.start && s.end >= ex.end : false)
+  );
+  const protectedRanges: TextRange[] = [
+    ...baseProtectedRanges,
+    ...aiProperNounRanges,
+    ...filteredExcludeRanges,
+  ];
+  const rawSpans: ForeignSpan[] = [...aiSpans];
 
   // 1. Deteksi kalimat atau kutipan berbahasa asing penuh
   rawSpans.push(...detectForeignClauseSpans(text, protectedRanges));
@@ -728,6 +925,7 @@ export function findForeignSpans(text: string): ForeignSpan[] {
       const start = m.index;
       const end = start + m[0].length;
       if (overlapsProtected(start, end, protectedRanges)) continue;
+      if (isCitationAuthorContext(text, start, end, m[0])) continue;
       rawSpans.push({
         start,
         end,
@@ -745,6 +943,7 @@ export function findForeignSpans(text: string): ForeignSpan[] {
     const start = wm.index;
     const end = start + raw.length;
     if (overlapsProtected(start, end, protectedRanges)) continue;
+    if (isCitationAuthorContext(text, start, end, raw)) continue;
     if (rawSpans.some((s) => start >= s.start && end <= s.end)) continue;
 
     // Tentukan apakah berada di awal kalimat/klausa
@@ -837,7 +1036,12 @@ export function findForeignSpans(text: string): ForeignSpan[] {
       continue;
     }
     const gap = text.slice(prev.end, curr.start);
-    if (gap.length > 0 && gap.length <= 12 && ENGLISH_CONNECTOR_GAP_RE.test(gap)) {
+    if (
+      gap.length > 0 &&
+      gap.length <= 12 &&
+      ENGLISH_CONNECTOR_GAP_RE.test(gap) &&
+      !overlapsProtected(prev.end, curr.start, protectedRanges)
+    ) {
       prev.end = curr.end;
       prev.term = text.slice(prev.start, prev.end);
       if (prev.kind !== "sentence") {

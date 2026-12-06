@@ -50,10 +50,13 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
 };
 
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
-const { auditDocx, autoFixDocx } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
+const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
+const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
+const { sanitizeRawAiResponse } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
+const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
@@ -2401,7 +2404,412 @@ async function main() {
   console.log("13. Verifying pre-launch quality checks (placeholders, citations, set-role & demo generator)...");
   await verifyPreLaunchQualityChecks();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack).");
+  console.log("14. Verifying Hybrid Mode AI Pintar (API guardrails, homonym/KBBI/proper-noun/citation safety & Strict Mode isolation)...");
+  await verifyHybridAiMode();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode).");
+}
+
+async function verifyHybridAiMode() {
+  const prevApiKey = process.env.GEMINI_API_KEY;
+  const prevModel = process.env.GEMINI_MODEL;
+  const origFetch = globalThis.fetch;
+
+  try {
+    // A. Route Handler: 503 when GEMINI_API_KEY missing
+    delete process.env.GEMINI_API_KEY;
+    const req503 = new Request("http://localhost/api/ai-analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.1" },
+      body: JSON.stringify({
+        paragraphs: [{ index: 0, text: "Penelitian metode in vitro.", localRole: "body" }],
+      }),
+    });
+    const res503 = await aiAnalyzePost(req503);
+    assert.equal(res503.status, 503, `Expected 503 without GEMINI_API_KEY, got ${res503.status}`);
+    const body503 = await res503.json();
+    assert.equal(body503.error, "AI_NOT_CONFIGURED");
+
+    // B. Route Handler: 413 on oversized paragraph count (> 80) and oversized chars (> 25,000)
+    process.env.GEMINI_API_KEY = "dummy-test-key";
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    const tooMany = Array.from({ length: 81 }, (_, idx) => ({
+      index: idx,
+      text: "Paragraf uji.",
+      localRole: "body",
+    }));
+    const res413Count = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.2" },
+        body: JSON.stringify({ paragraphs: tooMany }),
+      })
+    );
+    assert.equal(res413Count.status, 413, `Expected 413 for 81 paragraphs, got ${res413Count.status}`);
+
+    const tooLongTotal = Array.from({ length: 20 }, (_, idx) => ({
+      index: idx,
+      text: "A".repeat(1400),
+      localRole: "body",
+    }));
+    const res413Chars = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.3" },
+        body: JSON.stringify({ paragraphs: tooLongTotal }),
+      })
+    );
+    assert.equal(res413Chars.status, 413, `Expected 413 for >25k chars, got ${res413Chars.status}`);
+
+    // C. Route Handler: Mocked 200 Gemini JSON response + thinkingConfig / thought part / sanitizer
+    delete process.env.GEMINI_MODEL; // verify default gemini-3.8-flash behavior
+    let capturedGeminiUrl = "";
+    let capturedGeminiInit = null;
+    globalThis.fetch = async (url, init) => {
+      capturedGeminiUrl = String(url);
+      capturedGeminiInit = init;
+      const upstreamPayload = {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  thought: true,
+                  text: "Thinking process should be skipped completely.",
+                },
+                {
+                  text: JSON.stringify({
+                    documentLanguage: "id",
+                    detectedProperNouns: ["PT Nusantara Smart Logistics"],
+                    paragraphDecisions: [
+                      {
+                        index: 2,
+                        italicTerms: ["in vitro", "accrual basis", "actus reus"],
+                        excludeTerms: ["modal"],
+                      },
+                      {
+                        index: 999, // invalid index must be stripped by sanitizeRawAiResponse
+                        italicTerms: ["hallucinated"],
+                      },
+                    ],
+                    roleSuggestions: [
+                      { index: 3, suggestedRole: "h2", confidence: "high" },
+                      { index: 999, suggestedRole: "h1", confidence: "high" },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      };
+      return new Response(JSON.stringify(upstreamPayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const res200 = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.4" },
+        body: JSON.stringify({
+          paragraphs: [
+            { index: 2, text: "Penelitian memakai in vitro dan accrual basis.", localRole: "body" },
+            { index: 3, text: "Tinjauan Farmakologi Klinis", localRole: "body" },
+          ],
+        }),
+      })
+    );
+    assert.equal(res200.status, 200, `Expected 200 from /api/ai-analyze, got ${res200.status}`);
+    assert.ok(
+      capturedGeminiUrl.includes("gemini-3.8-flash:generateContent"),
+      `Expected default gemini-3.8-flash endpoint, got ${capturedGeminiUrl}`
+    );
+    assert.equal(capturedGeminiInit?.headers?.["x-goog-api-key"], "dummy-test-key");
+    const parsed38Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
+    assert.equal(parsed38Body.generationConfig?.thinkingConfig?.thinkingLevel, "LOW");
+    assert.equal(parsed38Body.generationConfig?.temperature, undefined);
+    const json200 = await res200.json();
+    assert.deepEqual(json200.detectedProperNouns, ["PT Nusantara Smart Logistics"]);
+    assert.equal(json200.paragraphDecisions.length, 1);
+    assert.equal(json200.paragraphDecisions[0].index, 2);
+    assert.equal(json200.roleSuggestions.length, 1);
+    assert.equal(json200.roleSuggestions[0].index, 3);
+
+    // Non-3.x model (gemini-2.5-flash) uses temperature and omits Gemini 3 thinkingLevel
+    process.env.GEMINI_MODEL = "gemini-2.5-flash";
+    const res25 = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.5" },
+        body: JSON.stringify({
+          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(res25.status, 200);
+    const parsed25Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
+    assert.equal(parsed25Body.generationConfig?.temperature, 0.1);
+    assert.equal(parsed25Body.generationConfig?.thinkingConfig, undefined);
+
+    // Gemini 3 lite variant omits unsupported thinkingLevel and temperature
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    const res35Lite = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.6" },
+        body: JSON.stringify({
+          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(res35Lite.status, 200);
+    const parsed35Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
+    assert.equal(parsed35Body.generationConfig?.thinkingConfig, undefined);
+    assert.equal(parsed35Body.generationConfig?.temperature, undefined);
+
+    // D. Client fallback when /api/ai-analyze fails (network / 503) + English response sanitizer check
+    const enSanitized = sanitizeRawAiResponse({
+      documentLanguage: "en",
+      detectedProperNouns: ["Harvard"],
+      paragraphDecisions: [{ index: 0, italicTerms: ["software"] }],
+      roleSuggestions: [{ index: 0, suggestedRole: "h1", confidence: "high" }],
+    });
+    assert.equal(enSanitized.paragraphDecisions.length, 0, "English doc sanitizer must strip paragraphDecisions");
+    assert.equal(enSanitized.roleSuggestions.length, 0, "English doc sanitizer must strip roleSuggestions");
+
+    const hybridZip = new JSZip();
+    hybridZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    hybridZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    hybridZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+    );
+    hybridZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Disetujui oleh Dekan.</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">Penelitian di PT Nusantara Smart Logistics meneliti uji in vitro, pencatatan accrual basis, asas actus reus (Brown et al., 2021; Smith, 2020), investasi modal, serta komponen modal dialog untuk pelanggan tunggal secara massal daring melalui sistem web normalisasi dan label produk. Lampiran https://example.com/api serta laporan_keuangan.csv memakai API HTML dan user_id_key.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Tinjauan Farmakologi Klinis</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Pembahasan ini melengkapi kajian klinis serta evaluasi audit anggaran perusahaan.</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+
+    const hybridBuf = await hybridZip.generateAsync({ type: "nodebuffer" });
+    const hybridFile = new File([hybridBuf], "lintas-jurusan.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const rule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    const preBlocks = await classifyDocxBlocksForAnalysis(hybridFile, rule);
+
+    // Simulate client network/API 503 failure -> clean fallback-local
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: "AI_NOT_CONFIGURED" }), { status: 503 });
+    const fallbackResult = await analyzeDocumentWithAi(hybridFile, preBlocks);
+    assert.equal(fallbackResult.source, "fallback-local");
+    assert.ok(fallbackResult.warning && fallbackResult.warning.length > 0);
+
+    // Simulate /api/ai-analyze returning rich hybrid guidance INCLUDING deliberate KBBI/URL/citation traps
+    globalThis.fetch = async (_url, init) => {
+      const reqPayload = JSON.parse(String(init?.body ?? "{}"));
+      // LEMBAR PENGESAHAN (idx 0 & 1) must be excluded from batch sent to AI
+      const sentTexts = reqPayload.paragraphs.map((p) => p.text);
+      assert.equal(
+        sentTexts.some((t) => /Disetujui oleh Dekan/i.test(t)),
+        false,
+        "Pengesahan text must never be uploaded to AI"
+      );
+      return new Response(
+        JSON.stringify({
+          documentLanguage: "id",
+          detectedProperNouns: ["PT Nusantara Smart Logistics"],
+          paragraphDecisions: [
+            {
+              index: 3,
+              italicTerms: [
+                "in vitro",
+                "accrual basis",
+                "actus reus",
+                "modal dialog",
+                "et al.",
+                "pelanggan",
+                "https://example.com/api",
+                "laporan_keuangan.csv",
+                "Brown",
+                "Smart",
+              ],
+              excludeTerms: ["modal"],
+            },
+          ],
+          roleSuggestions: [{ index: 4, suggestedRole: "h2", confidence: "high" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks);
+    assert.equal(aiAnalysis.source, "ai");
+
+    // E. Apply Hybrid AI autoFixDocx with Auto-Correct ON
+    const fixedHybridBlob = await autoFixDocx(hybridFile, rule, { aiAnalysis });
+    const fixedZip = await JSZip.loadAsync(await fixedHybridBlob.arrayBuffer());
+    const fixedXml = await fixedZip.file("word/document.xml").async("text");
+    const fixedDoc = parser.parseFromString(fixedXml, "application/xml");
+    const fixedPs = Array.from(fixedDoc.getElementsByTagNameNS(W_NS, "p"));
+    const bodyPara = fixedPs.find((p) => getParaText(p).includes("PT Nusantara Smart Logistics"));
+    assert.ok(bodyPara, "Hybrid body paragraph missing after autoFixDocx");
+
+    const collectItalicRunsText = (pEl) => {
+      const styled = [];
+      for (const r of directChildren(pEl, "r")) {
+        const t = getParaText(r);
+        if (!t) continue;
+        const rPr = directChild(r, "rPr");
+        const iEl = directChild(rPr, "i");
+        const isIt = Boolean(iEl && attrW(iEl, "val") !== "0" && attrW(iEl, "val") !== "false");
+        styled.push({ text: t, italic: isIt });
+      }
+      return styled;
+    };
+
+    const runStates = collectItalicRunsText(bodyPara);
+    const hasRunState = (needle, expectedItalic) =>
+      runStates.some(
+        (rs) => rs.text.toLowerCase().includes(needle.toLowerCase()) && rs.italic === expectedItalic
+      );
+
+    for (const mustItalic of ["in vitro", "accrual basis", "actus reus", "modal dialog", "et al."]) {
+      assert.ok(
+        hasRunState(mustItalic, true),
+        `Expected '${mustItalic}' italicized in hybrid output; runs=${JSON.stringify(runStates)}`
+      );
+    }
+    for (const mustStayUpright of [
+      "investasi modal",
+      "PT Nusantara Smart Logistics",
+      "pelanggan",
+      "tunggal",
+      "massal",
+      "daring",
+      "web",
+      "normalisasi",
+      "label",
+      "https://example.com/api",
+      "laporan_keuangan.csv",
+      "user_id_key",
+      "API",
+      "Brown",
+      "Smith",
+    ]) {
+      assert.equal(
+        runStates.some((rs) => rs.italic && rs.text.toLowerCase().includes(mustStayUpright.toLowerCase())),
+        false,
+        `Must NOT italicize protected/KBBI/proper-noun/citation token '${mustStayUpright}'; runs=${JSON.stringify(runStates)}`
+      );
+    }
+
+    // H2 suggestion ("Tinjauan Farmakologi Klinis", idx 4) must be promoted to Heading2 when autoCorrectStructure !== false
+    const promotedH2 = fixedPs.find((p) => getParaText(p) === "Tinjauan Farmakologi Klinis");
+    assert.ok(promotedH2, "Promoted heading paragraph missing");
+    assert.equal(
+      attrW(directChild(directChild(promotedH2, "pPr"), "pStyle"), "val"),
+      "Heading2",
+      "High-confidence AI roleSuggestion should format heading as Heading2 in Auto-Correct ON mode"
+    );
+
+    // Verify PPR_SEQUENCE ordering inside all paragraphs
+    for (const pEl of fixedPs) {
+      const pPr = directChild(pEl, "pPr");
+      if (!pPr) continue;
+      const tags = Array.from(pPr.childNodes)
+        .filter((n) => n.nodeType === 1 && PPR_SEQUENCE.includes(n.localName))
+        .map((n) => n.localName);
+      for (let i = 1; i < tags.length; i++) {
+        assert.ok(
+          PPR_SEQUENCE.indexOf(tags[i - 1]) <= PPR_SEQUENCE.indexOf(tags[i]),
+          `hybrid autoFix pPr violated PPR_SEQUENCE: ${JSON.stringify(tags)}`
+        );
+      }
+    }
+
+    // Strict Mode (autoCorrectStructure: false) must IGNORE roleSuggestions
+    const fixedStrictBlob = await autoFixDocx(hybridFile, rule, {
+      autoCorrectStructure: false,
+      aiAnalysis,
+    });
+    const strictZip = await JSZip.loadAsync(await fixedStrictBlob.arrayBuffer());
+    const strictDoc = parser.parseFromString(
+      await strictZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const strictHeading = Array.from(strictDoc.getElementsByTagNameNS(W_NS, "p")).find(
+      (p) => getParaText(p) === "Tinjauan Farmakologi Klinis"
+    );
+    assert.notEqual(
+      attrW(directChild(directChild(strictHeading, "pPr"), "pStyle"), "val"),
+      "Heading2",
+      "Strict Mode must ignore AI roleSuggestions"
+    );
+
+    // F. English document (documentLanguage: "en") -> zero foreign italic mutations
+    const enZip = new JSZip();
+    enZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    enZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    enZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+    );
+    enZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>This empirical study evaluates machine learning workflows across distributed healthcare systems.</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+    const enBuf = await enZip.generateAsync({ type: "nodebuffer" });
+    const enFile = new File([enBuf], "english-paper.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const fixedEnBlob = await autoFixDocx(enFile, rule, {
+      aiAnalysis: {
+        documentLanguage: "en",
+        detectedProperNouns: [],
+        paragraphDecisions: [{ index: 0, italicTerms: ["machine learning", "workflows"] }],
+        roleSuggestions: [],
+        source: "ai",
+      },
+    });
+    const fixedEnZip = await JSZip.loadAsync(await fixedEnBlob.arrayBuffer());
+    const fixedEnDoc = parser.parseFromString(
+      await fixedEnZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const enItalicNodes = Array.from(fixedEnDoc.getElementsByTagNameNS(W_NS, "i")).filter(
+      (iEl) => attrW(iEl, "val") !== "0" && attrW(iEl, "val") !== "false"
+    );
+    assert.equal(enItalicNodes.length, 0, "English document must have 0 italicized runs when documentLanguage==='en'");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevApiKey;
+    if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = prevModel;
+  }
 }
 
 main().catch((err) => {

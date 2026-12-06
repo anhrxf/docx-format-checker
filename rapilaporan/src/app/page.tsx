@@ -20,7 +20,9 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
-import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
+import { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis } from "@/lib/docxEngine";
+import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
+import type { AiDocumentAnalysis } from "@/lib/aiAnalyzerTypes";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
@@ -67,6 +69,15 @@ export default function HomePage() {
   const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [fixing, setFixing] = useState(false);
+  const [fixingLabel, setFixingLabel] = useState<string | null>(null);
+  const [aiModeEnabled, setAiModeEnabled] = useState(false);
+  const [aiResultStatus, setAiResultStatus] = useState<{
+    source: "ai" | "fallback-local";
+    warning?: string;
+    documentLanguage: "id" | "en" | "mixed";
+    italicCount: number;
+    properNounCount: number;
+  } | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
   const [fixedDone, setFixedDone] = useState(false);
@@ -102,6 +113,8 @@ export default function HomePage() {
     setEditHistory([]);
     setRedoHistory([]);
     setFixedDone(false);
+    setAiResultStatus(null);
+    setFixingLabel(null);
     setShowWordChecklist(false);
     setFocusParagraphRequest(null);
     setPdfProgress(null);
@@ -370,14 +383,49 @@ export default function HomePage() {
     if (!file) return;
     clearFixedPreview();
     setFixing(true);
+    setFixingLabel(null);
     setError(null);
     try {
+      const fixOptions: {
+        autoCorrectStructure?: boolean;
+        aiAnalysis?: AiDocumentAnalysis;
+      } =
+        ruleSourceTab === "template" && templateAnalysis
+          ? { autoCorrectStructure: autoCorrectTemplate }
+          : {};
+
+      if (aiModeEnabled) {
+        setFixingLabel("Menyiapkan teks untuk analisis AI...");
+        const blocks = await classifyDocxBlocksForAnalysis(file, rule);
+        const aiAnalysis = await analyzeDocumentWithAi(
+          file,
+          blocks,
+          ({ currentBatch, totalBatches }) => {
+            setFixingLabel(
+              `Menganalisis konteks bahasa dengan AI (bagian ${currentBatch}/${totalBatches})...`
+            );
+          }
+        );
+        fixOptions.aiAnalysis = aiAnalysis;
+        const uniqueAiTerms = new Set(
+          aiAnalysis.paragraphDecisions.flatMap((d) =>
+            d.italicTerms.map((t) => t.trim().toLowerCase()).filter(Boolean)
+          )
+        );
+        setAiResultStatus({
+          source: aiAnalysis.source,
+          warning: aiAnalysis.warning,
+          documentLanguage: aiAnalysis.documentLanguage,
+          italicCount: uniqueAiTerms.size,
+          properNounCount: aiAnalysis.detectedProperNouns.length,
+        });
+        setFixingLabel("Menerapkan format OOXML...");
+      }
+
       const blob = await autoFixDocx(
         file,
         rule,
-        ruleSourceTab === "template" && templateAnalysis
-          ? { autoCorrectStructure: autoCorrectTemplate }
-          : undefined
+        Object.keys(fixOptions).length > 0 ? fixOptions : undefined
       );
       setFixedBlob(blob);
       setFixedDone(true);
@@ -387,6 +435,7 @@ export default function HomePage() {
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
     } finally {
       setFixing(false);
+      setFixingLabel(null);
     }
   };
 
@@ -490,6 +539,11 @@ export default function HomePage() {
               onSourceTabChange={setRuleSourceTab}
               autoCorrectStructure={autoCorrectTemplate}
               onAutoCorrectChange={handleToggleAutoCorrectTemplate}
+              aiModeEnabled={aiModeEnabled}
+              onAiModeChange={(next) => {
+                setAiModeEnabled(next);
+                setAiResultStatus(null);
+              }}
               templateAnalysis={templateAnalysis}
               templateLoading={templateLoading}
               templateError={templateError}
@@ -613,7 +667,9 @@ export default function HomePage() {
                 <p className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                   <span>
-                    100% diproses lokal di browser — dokumen tidak pernah dikirim atau disimpan ke server.
+                    {aiModeEnabled
+                      ? "Mode AI Pintar aktif: hanya teks polos paragraf yang dikirim sementara ke AI untuk analisis bahasa; file .docx tetap diproses lokal di browser."
+                      : "100% diproses lokal di browser — dokumen tidak pernah dikirim atau disimpan ke server."}
                   </span>
                 </p>
               </div>
@@ -675,11 +731,40 @@ export default function HomePage() {
                   </button>
                 </div>
 
+                {aiResultStatus && (
+                  <div
+                    role="status"
+                    className={`flex items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                      aiResultStatus.source === "fallback-local"
+                        ? "border-amber-200 bg-amber-50 text-amber-900"
+                        : "border-slate-200 bg-white text-slate-800 shadow-xs"
+                    }`}
+                  >
+                    <p className="leading-relaxed">
+                      {aiResultStatus.source === "fallback-local"
+                        ? aiResultStatus.warning ||
+                          "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
+                        : aiResultStatus.documentLanguage === "en"
+                          ? `Mode AI mendeteksi dokumen berbahasa Inggris penuh — pemiringan kata asing dilewati (melindungi ${aiResultStatus.properNounCount} nama entitas).`
+                          : `AI mendeteksi ${aiResultStatus.italicCount} istilah asing kontekstual & melindungi ${aiResultStatus.properNounCount} nama entitas.`}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setAiResultStatus(null)}
+                      aria-label="Tutup status AI"
+                      className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+
                 {resultTab === "audit" ? (
                   <div className="space-y-4">
                     <AuditResultCard
                       report={report}
                       fixing={fixing}
+                      fixingLabel={fixingLabel}
                       fixedDone={fixedDone}
                       onAutoFix={handleAutoFix}
                       modeLabel={

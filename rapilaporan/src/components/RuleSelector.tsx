@@ -24,6 +24,8 @@ interface RuleSelectorProps {
   onSourceTabChange?: (tab: "preset" | "template") => void;
   autoCorrectStructure?: boolean;
   onAutoCorrectChange?: (next: boolean) => void;
+  aiModeEnabled?: boolean;
+  onAiModeChange?: (next: boolean) => void;
   templateAnalysis?: TemplateAnalysisResult | null;
   templateLoading?: boolean;
   templateError?: string | null;
@@ -88,6 +90,8 @@ export function RuleSelector({
   onSourceTabChange,
   autoCorrectStructure = false,
   onAutoCorrectChange,
+  aiModeEnabled = false,
+  onAiModeChange,
   templateAnalysis = null,
   templateLoading = false,
   templateError = null,
@@ -695,6 +699,44 @@ export function RuleSelector({
           <span
             className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
               rule.italicizeForeignTerms ? "translate-x-4" : "translate-x-0.5"
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* Opsi Mode AI Pintar (Opt-In Context Analyzer, default OFF) */}
+      <div className="mt-2.5 flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label
+              htmlFor="toggle-ai-mode"
+              className="cursor-pointer text-xs font-semibold text-slate-800"
+            >
+              Mode AI Pintar
+            </label>
+            <span className="inline-flex items-center rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+              Lintas Jurusan
+            </span>
+          </div>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
+            {aiModeEnabled
+              ? "Teks paragraf dikirim sementara ke AI (hanya teks polos, tanpa file/gambar) untuk akurasi istilah Kedokteran, Hukum, Akuntansi, dan Bahasa Inggris penuh."
+              : "100% offline di browser menggunakan kamus akademik lokal."}
+          </p>
+        </div>
+        <button
+          id="toggle-ai-mode"
+          type="button"
+          role="switch"
+          aria-checked={aiModeEnabled}
+          onClick={() => onAiModeChange?.(!aiModeEnabled)}
+          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 ${
+            aiModeEnabled ? "bg-indigo-600" : "bg-slate-300"
+          }`}
+        >
+          <span
+            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
+              aiModeEnabled ? "translate-x-4" : "translate-x-0.5"
             }`}
           />
         </button>

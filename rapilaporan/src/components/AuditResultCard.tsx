@@ -14,6 +14,7 @@ import { AuditReport } from "@/types/format";
 interface AuditResultCardProps {
   report: AuditReport;
   fixing: boolean;
+  fixingLabel?: string | null;
   fixedDone: boolean;
   onAutoFix: () => void;
   modeLabel?: string;
@@ -22,6 +23,7 @@ interface AuditResultCardProps {
 export function AuditResultCard({
   report,
   fixing,
+  fixingLabel,
   fixedDone,
   onAutoFix,
   modeLabel,
@@ -143,7 +145,7 @@ export function AuditResultCard({
               {fixing ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Merapikan...
+                  {fixingLabel || "Merapikan..."}
                 </>
               ) : (
                 <>

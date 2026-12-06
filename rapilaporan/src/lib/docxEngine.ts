@@ -71,8 +71,13 @@ import {
   isManualListText,
   parseNumberingMap,
 } from "./docxClassifier";
+import type {
+  AiDocumentAnalysis,
+  AiParagraphItalicDecision,
+} from "./aiAnalyzerTypes";
 import {
   findForeignSpans,
+  type HybridForeignOptions,
   isIndonesianText,
   isParagraphPredominantlyEnglish,
 } from "./foreignDetector";
@@ -2954,9 +2959,14 @@ function isForeignTermBlockEligible(blk: ClassifiedBlock): boolean {
 
 function shouldCheckForeignTerms(
   rule: FormatRule,
-  blocks: ClassifiedBlock[]
+  blocks: ClassifiedBlock[],
+  aiAnalysis?: AiDocumentAnalysis
 ): boolean {
   if (!rule.italicizeForeignTerms) return false;
+  if (aiAnalysis?.source === "ai") {
+    if (aiAnalysis.documentLanguage === "en") return false;
+    return true;
+  }
   const samples: string[] = [];
   for (const b of blocks) {
     if (
@@ -2973,9 +2983,128 @@ function shouldCheckForeignTerms(
   return isIndonesianText(samples);
 }
 
+const AI_MUTABLE_SOURCE_ROLES = new Set<BlockRole>([
+  "body",
+  "list",
+  "h1",
+  "h2",
+  "h3",
+  "caption",
+]);
+
+const AI_ROLE_PROTECTED_TEXT_RE =
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|DAFTAR\s+(?:PUSTAKA|ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS|LEMBAR\s+(?:PENGESAHAN|PERSETUJUAN)|HALAMAN\s+(?:PENGESAHAN|PERSETUJUAN)|KATA\s+PENGANTAR|ABSTRAK\b|ABSTRACT\b)/i;
+
+function applyAiRoleSuggestions(
+  blocks: ClassifiedBlock[],
+  origParaIndicesMap: WeakMap<Element, number[]>,
+  aiAnalysis: AiDocumentAnalysis
+): void {
+  if (aiAnalysis.source !== "ai" || aiAnalysis.documentLanguage === "en") return;
+  if (!aiAnalysis.roleSuggestions || aiAnalysis.roleSuggestions.length === 0) return;
+
+  const suggestionByIdx = new Map<number, (typeof aiAnalysis.roleSuggestions)[number]>();
+  for (const s of aiAnalysis.roleSuggestions) {
+    if (s.confidence === "high") {
+      suggestionByIdx.set(s.index, s);
+    }
+  }
+  if (suggestionByIdx.size === 0) return;
+
+  for (const blk of blocks) {
+    if (blk.el.localName !== "p") continue;
+    if (!AI_MUTABLE_SOURCE_ROLES.has(blk.role)) continue;
+    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+    if (origIndices.length !== 1) continue;
+    const suggestion = suggestionByIdx.get(origIndices[0]);
+    if (!suggestion) continue;
+
+    const trimmed = blk.text.trim();
+    if (!trimmed || AI_ROLE_PROTECTED_TEXT_RE.test(trimmed)) continue;
+    if (TEMPLATE_NOTE_RE.test(trimmed) || TEMPLATE_PLACEHOLDER_RE.test(trimmed)) continue;
+
+    if (
+      (suggestion.suggestedRole === "h1" ||
+        suggestion.suggestedRole === "h2" ||
+        suggestion.suggestedRole === "h3") &&
+      (trimmed.length > 160 || (trimmed.length > 80 && /\.$/.test(trimmed)))
+    ) {
+      continue;
+    }
+
+    blk.role = suggestion.suggestedRole;
+  }
+}
+
+function buildHybridForeignFinder(
+  aiAnalysis: AiDocumentAnalysis | undefined,
+  origIndices: number[]
+): (text: string) => ReturnType<typeof findForeignSpans> {
+  if (!aiAnalysis || aiAnalysis.source !== "ai") {
+    return findForeignSpans;
+  }
+
+  const decisionMap = new Map<number, AiParagraphItalicDecision>();
+  for (const dec of aiAnalysis.paragraphDecisions) {
+    decisionMap.set(dec.index, dec);
+  }
+
+  const aiItalicTerms: string[] = [];
+  const aiExcludeTerms: string[] = [];
+  for (const idx of origIndices) {
+    const dec = decisionMap.get(idx);
+    if (!dec) continue;
+    if (dec.italicTerms.length > 0) aiItalicTerms.push(...dec.italicTerms);
+    if (dec.excludeTerms && dec.excludeTerms.length > 0) {
+      aiExcludeTerms.push(...dec.excludeTerms);
+    }
+  }
+
+  const opts: HybridForeignOptions = {
+    aiProperNouns: aiAnalysis.detectedProperNouns,
+    aiItalicTerms,
+    aiExcludeTerms,
+  };
+  return (text: string) => findForeignSpans(text, opts);
+}
+
+export async function classifyDocxBlocksForAnalysis(
+  file: Blob,
+  rule: FormatRule
+): Promise<ClassifiedBlock[]> {
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
+  const docFile = zip.file("word/document.xml");
+  if (!docFile) return [];
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(await docFile.async("text"), "application/xml");
+  if (doc.getElementsByTagName("parsererror").length > 0) return [];
+
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) return [];
+
+  const stylesFile = zip.file("word/styles.xml");
+  const stylesDoc = stylesFile
+    ? parser.parseFromString(await stylesFile.async("text"), "application/xml")
+    : null;
+  const themeFile = zip.file("word/theme/theme1.xml");
+  const themeDoc = themeFile
+    ? parser.parseFromString(await themeFile.async("text"), "application/xml")
+    : null;
+  const styleCtx = parseStylesContext(stylesDoc, themeDoc);
+  const numberingFile = zip.file("word/numbering.xml");
+  const numberingDoc = numberingFile
+    ? parser.parseFromString(await numberingFile.async("text"), "application/xml")
+    : null;
+  const bulletNumKeys = parseBulletNumKeys(numberingDoc);
+
+  return getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
+}
+
 export async function auditDocx(
   file: File,
-  rule: FormatRule
+  rule: FormatRule,
+  options?: { aiAnalysis?: AiDocumentAnalysis }
 ): Promise<AuditReport> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
@@ -3009,6 +3138,11 @@ export async function auditDocx(
   if (!body) {
     throw new Error("Struktur <w:body> tidak ditemukan pada word/document.xml.");
   }
+
+  const auditDirectParaIndexMap = new Map<Element, number>();
+  findDirectChildren(body, "p").forEach((pEl, idx) =>
+    auditDirectParaIndexMap.set(pEl, idx)
+  );
 
   const issues: AuditIssue[] = [];
   const totalChecks = 9;
@@ -3678,7 +3812,7 @@ export async function auditDocx(
 
   // Hasil Cek 10 (kondisional): Deteksi kata/kalimat asing yang belum tercetak miring pada laporan Indonesia
   let totalAuditChecks = totalChecks;
-  if (shouldCheckForeignTerms(rule, blocks)) {
+  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis)) {
     totalAuditChecks++;
     let unitalicizedForeignCount = 0;
     const foreignExamples: string[] = [];
@@ -3690,7 +3824,12 @@ export async function auditDocx(
         blk.pStyleVal,
         styleCtx
       );
-      const spans = findForeignSpans(fullText);
+      const pIdx = auditDirectParaIndexMap.get(blk.el);
+      const finder = buildHybridForeignFinder(
+        options?.aiAnalysis,
+        pIdx !== undefined ? [pIdx] : []
+      );
+      const spans = finder(fullText);
       const missing = findUnitalicizedSpansInParagraph(chunks, spans);
       for (const m of missing) {
         unitalicizedForeignCount++;
@@ -3821,7 +3960,8 @@ function normalizeFootnotesXml(fnDoc: Document, font: string): void {
 function splitTrailingSubheadingFromBody(
   doc: Document,
   body: Element,
-  el: Element
+  el: Element,
+  origParaIndicesMap?: WeakMap<Element, number[]>
 ): boolean {
   const runs = getParagraphVisibleRuns(el);
   if (runs.length < 3) return false;
@@ -3875,13 +4015,18 @@ function splitTrailingSubheadingFromBody(
   const idx = siblings.indexOf(el);
   const refNode = idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
   body.insertBefore(newP, refNode);
+  if (origParaIndicesMap) {
+    const parentIndices = origParaIndicesMap.get(el);
+    if (parentIndices) origParaIndicesMap.set(newP, [...parentIndices]);
+  }
   return true;
 }
 
 function splitGluedTrailingFromCaption(
   doc: Document,
   body: Element,
-  el: Element
+  el: Element,
+  origParaIndicesMap?: WeakMap<Element, number[]>
 ): boolean {
   const runs = getParagraphVisibleRuns(el);
   if (runs.length < 2) return false;
@@ -3932,6 +4077,10 @@ function splitGluedTrailingFromCaption(
   const idx = siblings.indexOf(el);
   const refNode = idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
   body.insertBefore(newP, refNode);
+  if (origParaIndicesMap) {
+    const parentIndices = origParaIndicesMap.get(el);
+    if (parentIndices) origParaIndicesMap.set(newP, [...parentIndices]);
+  }
   return true;
 }
 
@@ -3941,7 +4090,8 @@ function healPdfLayoutArtifacts(
   rule: FormatRule,
   styleCtx: ResolvedStyleContext,
   bulletNumKeys: Set<string> = new Set(),
-  numberingDoc?: Document | null
+  numberingDoc?: Document | null,
+  origParaIndicesMap?: WeakMap<Element, number[]>
 ): void {
   const initialBlocks = getClassifiedBlocks(
     body,
@@ -3954,9 +4104,9 @@ function healPdfLayoutArtifacts(
   // 1. Pisahkan sub-bab bold yang menempel di ujung paragraf isi, serta paragraf/label yang sempat menempel di ujung caption
   for (const blk of initialBlocks) {
     if (blk.role === "body" && blk.el.localName === "p") {
-      splitTrailingSubheadingFromBody(doc, body, blk.el);
+      splitTrailingSubheadingFromBody(doc, body, blk.el, origParaIndicesMap);
     } else if (blk.role === "caption" && blk.el.localName === "p") {
-      splitGluedTrailingFromCaption(doc, body, blk.el);
+      splitGluedTrailingFromCaption(doc, body, blk.el, origParaIndicesMap);
     }
   }
 
@@ -3977,6 +4127,12 @@ function healPdfLayoutArtifacts(
     const cur = blocks[i];
     if (cur.role === "caption-cont" && activeMergeTarget?.role === "caption") {
       mergeParagraphInto(activeMergeTarget.el, cur.el, doc);
+      if (origParaIndicesMap) {
+        origParaIndicesMap.set(activeMergeTarget.el, [
+          ...(origParaIndicesMap.get(activeMergeTarget.el) ?? []),
+          ...(origParaIndicesMap.get(cur.el) ?? []),
+        ]);
+      }
       toRemove.push(cur.el);
       continue;
     }
@@ -4013,6 +4169,12 @@ function healPdfLayoutArtifacts(
 
         if (isSplitTableRef || endsIncompletePhrase) {
           mergeParagraphInto(targetP, cur.el, doc);
+          if (origParaIndicesMap) {
+            origParaIndicesMap.set(targetP, [
+              ...(origParaIndicesMap.get(targetP) ?? []),
+              ...(origParaIndicesMap.get(cur.el) ?? []),
+            ]);
+          }
           toRemove.push(cur.el);
           if (curHasSect && targetPr) {
             const sect = findDirectChild(curPr!, "sectPr");
@@ -4117,7 +4279,7 @@ function healPdfLayoutArtifacts(
 export async function autoFixDocx(
   file: File,
   rule: FormatRule,
-  options?: { autoCorrectStructure?: boolean }
+  options?: { autoCorrectStructure?: boolean; aiAnalysis?: AiDocumentAnalysis }
 ): Promise<Blob> {
   const isStrictTemplateMode = rule.autoCorrectStructure === false;
   const autoCorrect =
@@ -4155,9 +4317,22 @@ export async function autoFixDocx(
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) throw new Error("Struktur <w:body> tidak ditemukan.");
 
+  const origParaIndicesMap = new WeakMap<Element, number[]>();
+  findDirectChildren(body, "p").forEach((pEl, idx) => {
+    origParaIndicesMap.set(pEl, [idx]);
+  });
+
   // 1. Pulihkan struktur yang terbelah akibat konversi PDF / proses lama (hanya mode Auto-Correct ON)
   if (autoCorrect) {
-    healPdfLayoutArtifacts(doc, body, rule, styleCtx, bulletNumKeys, numberingDoc);
+    healPdfLayoutArtifacts(
+      doc,
+      body,
+      rule,
+      styleCtx,
+      bulletNumKeys,
+      numberingDoc,
+      origParaIndicesMap
+    );
   }
 
   // 2. Konfigurasi multi-section (<w:sectPr>), nomor halaman otomatis (PAGE), kertas, margin & kolom
@@ -4174,6 +4349,10 @@ export async function autoFixDocx(
       numberingDoc,
       autoCorrect
     );
+
+  if (autoCorrect && options?.aiAnalysis) {
+    applyAiRoleSuggestions(blocks, origParaIndicesMap, options.aiAnalysis);
+  }
 
   const fallbackWidthEmu = getTableTargetWidthTwip(rule) * 635;
 
@@ -5091,16 +5270,18 @@ export async function autoFixDocx(
     });
   }
 
-  if (shouldCheckForeignTerms(rule, blocks)) {
+  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis)) {
     for (const blk of blocks) {
       if (removedSet.has(blk.el) || blk.el.localName !== "p") continue;
       if (isForeignTermBlockEligible(blk)) {
+        const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+        const finder = buildHybridForeignFinder(options?.aiAnalysis, origIndices);
         applyItalicSpansToParagraph(
           doc,
           blk.el,
           blk.pStyleVal,
           styleCtx,
-          findForeignSpans
+          finder
         );
       }
     }
