@@ -1,7 +1,27 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Loader2, Maximize2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  Check,
+  Loader2,
+  Lock,
+  Maximize2,
+  Pencil,
+  Redo2,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
+import {
+  inspectEditableParagraphs,
+  type EditableParagraphMeta,
+  type ParagraphAlign,
+  type SurgicalEdit,
+} from "@/lib/docxSurgicalEditor";
 import { fixDocxPreviewCounters } from "@/lib/pdfExporter";
 
 interface DocxPreviewProps {
@@ -10,6 +30,12 @@ interface DocxPreviewProps {
   fileName?: string;
   onOpenFullscreen?: () => void;
   isFullscreen?: boolean;
+  canEdit?: boolean;
+  onApplyEdit?: (edit: SurgicalEdit) => Promise<void>;
+  onUndoEdit?: () => void;
+  onRedoEdit?: () => void;
+  undoCount?: number;
+  redoCount?: number;
 }
 
 type ZoomMode = "fit" | 50 | 75 | 100;
@@ -17,25 +43,144 @@ type ZoomMode = "fit" | 50 | 75 | 100;
 const PREVIEW_NOTE =
   "Preview menggunakan renderer browser. Untuk akurasi metrik font & update nomor halaman Daftar Isi 100%, buka file .docx di Microsoft Word.";
 
+function normalizeMatchText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function mapDomParagraphsToMeta(
+  wrapper: HTMLElement,
+  metas: EditableParagraphMeta[]
+): Map<HTMLParagraphElement, EditableParagraphMeta> {
+  const domParagraphs = Array.from(
+    wrapper.querySelectorAll<HTMLParagraphElement>("article > p, article p")
+  ).filter((p) => !p.closest("table, header, footer"));
+
+  const domToMeta = new Map<HTMLParagraphElement, EditableParagraphMeta>();
+  let domCursor = 0;
+
+  for (const meta of metas) {
+    if (domCursor >= domParagraphs.length) break;
+    const targetNorm = normalizeMatchText(meta.text);
+
+    if (targetNorm === "") {
+      const lookaheadEnd = Math.min(domParagraphs.length, domCursor + 2);
+      for (let k = domCursor; k < lookaheadEnd; k++) {
+        const candidate = domParagraphs[k];
+        if (domToMeta.has(candidate)) continue;
+        const candNorm = normalizeMatchText(candidate.textContent ?? "");
+        const hasEmbeddedMedia = Boolean(candidate.querySelector("img, svg, math"));
+        if (candNorm === "" || (!meta.editable && hasEmbeddedMedia)) {
+          domToMeta.set(candidate, meta);
+          domCursor = k + 1;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const lookaheadEnd = Math.min(domParagraphs.length, domCursor + 8);
+    let matchedIndex = -1;
+    let isSplitMatch = false;
+
+    for (let k = domCursor; k < lookaheadEnd; k++) {
+      const candidate = domParagraphs[k];
+      if (domToMeta.has(candidate)) continue;
+      const candNorm = normalizeMatchText(candidate.textContent ?? "");
+      if (!candNorm) continue;
+
+      if (candNorm === targetNorm) {
+        matchedIndex = k;
+        break;
+      }
+
+      if (
+        candNorm.length >= 8 &&
+        targetNorm.length >= 12 &&
+        (targetNorm.startsWith(candNorm) ||
+          candNorm.startsWith(targetNorm.slice(0, Math.min(36, targetNorm.length))))
+      ) {
+        matchedIndex = k;
+        isSplitMatch = candNorm.length < targetNorm.length;
+        break;
+      }
+
+      if (!meta.editable && targetNorm.length >= 8 && candNorm.includes(targetNorm)) {
+        matchedIndex = k;
+        break;
+      }
+    }
+
+    if (matchedIndex >= 0) {
+      domToMeta.set(domParagraphs[matchedIndex], meta);
+      let nextCursor = matchedIndex + 1;
+
+      if (isSplitMatch && nextCursor < domParagraphs.length) {
+        const nextDom = domParagraphs[nextCursor];
+        const nextNorm = normalizeMatchText(nextDom.textContent ?? "");
+        if (nextNorm.length >= 4 && targetNorm.endsWith(nextNorm)) {
+          domToMeta.set(nextDom, meta);
+          nextCursor++;
+        }
+      }
+      domCursor = nextCursor;
+    }
+  }
+
+  return domToMeta;
+}
+
 export function DocxPreview({
   fixedBlob,
   originalBlob = null,
   fileName,
   onOpenFullscreen,
   isFullscreen = false,
+  canEdit = false,
+  onApplyEdit,
+  onUndoEdit,
+  onRedoEdit,
+  undoCount = 0,
+  redoCount = 0,
 }: DocxPreviewProps) {
   const [showOriginal, setShowOriginal] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
   const [pageCount, setPageCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [editMode, setEditMode] = useState(false);
+  const [renderVersion, setRenderVersion] = useState(0);
+  const [selectedMeta, setSelectedMeta] = useState<EditableParagraphMeta | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [applying, setApplying] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [lockNotice, setLockNotice] = useState<string | null>(null);
+
   const renderContainerRef = useRef<HTMLDivElement>(null);
   const styleContainerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const applyScaleRef = useRef<() => void>(() => {});
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const domToMetaRef = useRef<Map<HTMLParagraphElement, EditableParagraphMeta>>(new Map());
 
   const activeBlob = showOriginal && originalBlob ? originalBlob : fixedBlob;
   const isLoading = Boolean(activeBlob) && loading;
+  const effectiveEditMode = editMode && canEdit && !showOriginal && Boolean(fixedBlob);
+
+  // Bersihkan pilihan saat dokumen baru dimuat atau hak edit berubah nonaktif
+  const [prevOriginalBlob, setPrevOriginalBlob] = useState<Blob | null>(originalBlob);
+  const [prevCanEdit, setPrevCanEdit] = useState<boolean>(canEdit);
+  if (originalBlob !== prevOriginalBlob || (!canEdit && prevCanEdit)) {
+    setPrevOriginalBlob(originalBlob);
+    setPrevCanEdit(canEdit);
+    setEditMode(false);
+    setSelectedMeta(null);
+    setLockNotice(null);
+    setEditError(null);
+  } else if (canEdit !== prevCanEdit) {
+    setPrevCanEdit(canEdit);
+  }
 
   useEffect(() => {
     applyScaleRef.current = () => {
@@ -72,6 +217,7 @@ export function DocxPreview({
 
     renderContainer.innerHTML = "";
     styleContainer.innerHTML = "";
+    domToMetaRef.current.clear();
     setPageCount(null);
     setError(null);
 
@@ -107,11 +253,24 @@ export function DocxPreview({
           await fixDocxPreviewCounters(viewportRef.current, activeBlob);
         }
         if (cancelled) return;
-        const wrapper = renderHost.querySelector(".docx-wrapper");
+
+        const wrapper = renderHost.querySelector<HTMLElement>(".docx-wrapper");
         const sections = wrapper?.querySelectorAll("section");
         setPageCount(sections?.length ?? 0);
         setLoading(false);
         applyScaleRef.current();
+        setRenderVersion((v) => v + 1);
+
+        if (pendingScrollRestoreRef.current !== null && viewportRef.current) {
+          const savedScroll = pendingScrollRestoreRef.current;
+          viewportRef.current.scrollTop = savedScroll;
+          requestAnimationFrame(() => {
+            if (viewportRef.current) {
+              viewportRef.current.scrollTop = savedScroll;
+            }
+          });
+          pendingScrollRestoreRef.current = null;
+        }
 
         if (typeof ResizeObserver !== "undefined" && viewportRef.current) {
           resizeObserver = new ResizeObserver(() => applyScaleRef.current());
@@ -121,6 +280,7 @@ export function DocxPreview({
         }
       } catch (renderError) {
         if (!cancelled) {
+          pendingScrollRestoreRef.current = null;
           setLoading(false);
           setError(
             renderError instanceof Error
@@ -141,11 +301,218 @@ export function DocxPreview({
     };
   }, [activeBlob]);
 
+  // Pasang metadata edit ke DOM <p> saat Edit Cepat aktif (tanpa merender ulang dokumen)
+  useEffect(() => {
+    let cancelled = false;
+    const renderContainer = renderContainerRef.current;
+    if (!renderContainer) return;
+
+    const clearMarkers = () => {
+      renderContainer.removeAttribute("data-edit-mode");
+      for (const el of Array.from(renderContainer.querySelectorAll<HTMLElement>("[data-surgical-idx]"))) {
+        el.removeAttribute("data-surgical-idx");
+        el.removeAttribute("data-surgical-editable");
+        el.removeAttribute("data-surgical-locked");
+        el.removeAttribute("data-surgical-selected");
+        el.removeAttribute("title");
+      }
+      domToMetaRef.current.clear();
+    };
+
+    if (!effectiveEditMode || !activeBlob || renderVersion === 0) {
+      clearMarkers();
+      return;
+    }
+
+    const bind = async () => {
+      const wrapper = renderContainer.querySelector<HTMLElement>(".docx-wrapper");
+      if (!wrapper) return;
+      const metas = await inspectEditableParagraphs(activeBlob).catch(() => null);
+      if (cancelled || !metas) return;
+
+      clearMarkers();
+
+      const mapped = mapDomParagraphsToMeta(wrapper, metas);
+      domToMetaRef.current = mapped;
+
+      renderContainer.setAttribute("data-edit-mode", "true");
+      for (const [domP, meta] of mapped.entries()) {
+        domP.setAttribute("data-surgical-idx", String(meta.paragraphIndex));
+        if (meta.editable) {
+          domP.setAttribute("data-surgical-editable", "true");
+          domP.setAttribute("title", "Klik untuk mengedit atau menghapus paragraf");
+        } else {
+          domP.setAttribute("data-surgical-locked", "true");
+          domP.setAttribute("title", meta.lockReason ?? "Paragraf dilindungi");
+        }
+      }
+    };
+
+    void bind();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveEditMode, activeBlob, renderVersion]);
+
+  const selectedIdx = selectedMeta?.paragraphIndex ?? null;
+  useEffect(() => {
+    const renderContainer = renderContainerRef.current;
+    if (!renderContainer) return;
+    for (const el of Array.from(renderContainer.querySelectorAll<HTMLElement>("[data-surgical-selected]"))) {
+      el.removeAttribute("data-surgical-selected");
+    }
+    if (!effectiveEditMode || selectedIdx === null) return;
+    for (const el of Array.from(
+      renderContainer.querySelectorAll<HTMLElement>(`[data-surgical-idx="${selectedIdx}"]`)
+    )) {
+      el.setAttribute("data-surgical-selected", "true");
+    }
+  }, [selectedIdx, effectiveEditMode, renderVersion]);
+
+  useEffect(() => {
+    if (selectedIdx === null) return;
+    const id = requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [selectedIdx]);
+
+  useEffect(() => {
+    if (!lockNotice) return;
+    const timer = window.setTimeout(() => setLockNotice(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [lockNotice]);
+
+  const handleParagraphClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!effectiveEditMode) return;
+    const target = event.target as HTMLElement | null;
+    const pEl = target?.closest<HTMLParagraphElement>("p[data-surgical-idx]");
+    if (!pEl) return;
+
+    const meta = domToMetaRef.current.get(pEl);
+    if (!meta) return;
+
+    event.preventDefault();
+    setEditError(null);
+
+    if (!meta.editable) {
+      setSelectedMeta(null);
+      setLockNotice(meta.lockReason ?? "Paragraf ini dilindungi agar struktur dokumen tetap aman.");
+      return;
+    }
+
+    setLockNotice(null);
+    setSelectedMeta(meta);
+    setDraftText(meta.text);
+  };
+
+  const handleCancelEdit = useCallback(() => {
+    setSelectedMeta(null);
+    setEditError(null);
+  }, []);
+
+  const executeEdit = useCallback(
+    async (edit: SurgicalEdit, closePanel: boolean) => {
+      if (!onApplyEdit || applying) return;
+      if (viewportRef.current) {
+        pendingScrollRestoreRef.current = viewportRef.current.scrollTop;
+      }
+      setApplying(true);
+      setEditError(null);
+      try {
+        await onApplyEdit(edit);
+        if (closePanel) {
+          setSelectedMeta(null);
+        } else if (edit.action === "set-align" && edit.align) {
+          setSelectedMeta((prev) =>
+            prev && prev.paragraphIndex === edit.paragraphIndex
+              ? { ...prev, align: edit.align! }
+              : prev
+          );
+        }
+      } catch (err) {
+        pendingScrollRestoreRef.current = null;
+        setEditError(err instanceof Error ? err.message : "Gagal menerapkan perubahan.");
+      } finally {
+        setApplying(false);
+      }
+    },
+    [onApplyEdit, applying]
+  );
+
+  const handleSaveText = useCallback(() => {
+    if (!selectedMeta) return;
+    void executeEdit(
+      {
+        paragraphIndex: selectedMeta.paragraphIndex,
+        action: "replace-text",
+        text: draftText,
+      },
+      true
+    );
+  }, [selectedMeta, draftText, executeEdit]);
+
+  const handleAlignQuick = (align: ParagraphAlign) => {
+    if (!selectedMeta) return;
+    void executeEdit(
+      {
+        paragraphIndex: selectedMeta.paragraphIndex,
+        action: "set-align",
+        align,
+      },
+      false
+    );
+  };
+
+  const handleDeleteParagraph = () => {
+    if (!selectedMeta || !selectedMeta.deletable) return;
+    void executeEdit(
+      {
+        paragraphIndex: selectedMeta.paragraphIndex,
+        action: "delete",
+      },
+      true
+    );
+  };
+
+  const handleUndo = () => {
+    if (!onUndoEdit || undoCount <= 0 || applying) return;
+    if (viewportRef.current) {
+      pendingScrollRestoreRef.current = viewportRef.current.scrollTop;
+    }
+    setSelectedMeta(null);
+    setEditError(null);
+    setLockNotice(null);
+    onUndoEdit();
+  };
+
+  const handleRedo = () => {
+    if (!onRedoEdit || redoCount <= 0 || applying) return;
+    if (viewportRef.current) {
+      pendingScrollRestoreRef.current = viewportRef.current.scrollTop;
+    }
+    setSelectedMeta(null);
+    setEditError(null);
+    setLockNotice(null);
+    onRedoEdit();
+  };
+
   const zoomOptions: Array<{ label: string; value: ZoomMode }> = [
     { label: "Fit", value: "fit" },
     { label: "50%", value: 50 },
     { label: "75%", value: 75 },
     { label: "100%", value: 100 },
+  ];
+
+  const alignOptions: Array<{
+    value: ParagraphAlign;
+    label: string;
+    Icon: typeof AlignLeft;
+  }> = [
+    { value: "left", label: "Kiri", Icon: AlignLeft },
+    { value: "center", label: "Tengah", Icon: AlignCenter },
+    { value: "both", label: "Justify", Icon: AlignJustify },
   ];
 
   const buttonClass =
@@ -160,13 +527,78 @@ export function DocxPreview({
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white p-3">
         <div className="min-w-0">
-          {fileName && <p className="truncate text-sm font-semibold text-slate-800">{fileName}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            {fileName && (
+              <p className="truncate text-sm font-semibold text-slate-800">{fileName}</p>
+            )}
+            {undoCount > 0 && (
+              <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+                {undoCount} edit
+              </span>
+            )}
+          </div>
           <p className="text-sm text-slate-600">
             {pageCount === null ? "Jumlah halaman belum tersedia" : `${pageCount} halaman`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                aria-pressed={effectiveEditMode}
+                disabled={showOriginal || !fixedBlob}
+                onClick={() => {
+                  const next = !effectiveEditMode;
+                  setEditMode(next);
+                  if (!next) {
+                    setSelectedMeta(null);
+                    setLockNotice(null);
+                    setEditError(null);
+                  }
+                }}
+                title={
+                  showOriginal
+                    ? "Beralih ke Hasil Dirapikan untuk mengaktifkan Edit Cepat"
+                    : "Aktifkan Edit Cepat pada paragraf di preview"
+                }
+                className={`${buttonClass} gap-1.5 px-3 ${
+                  effectiveEditMode
+                    ? "border-indigo-700 bg-indigo-700 text-white hover:bg-indigo-800"
+                    : "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                } disabled:cursor-not-allowed disabled:opacity-50`}
+              >
+                <Pencil className="h-4 w-4" aria-hidden="true" />
+                Edit Cepat
+              </button>
+
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={undoCount <= 0 || applying || showOriginal}
+                aria-label="Undo perubahan terakhir"
+                title="Undo"
+                className={`${buttonClass} gap-1 border-slate-300 bg-white px-2.5 text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45`}
+              >
+                <Undo2 className="h-4 w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Undo</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={redoCount <= 0 || applying || showOriginal}
+                aria-label="Redo perubahan"
+                title="Redo"
+                className={`${buttonClass} gap-1 border-slate-300 bg-white px-2.5 text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45`}
+              >
+                <Redo2 className="h-4 w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Redo</span>
+              </button>
+            </div>
+          )}
+
           {originalBlob && (
             <div className="flex rounded-lg border border-slate-300 p-0.5">
               {[
@@ -177,7 +609,15 @@ export function DocxPreview({
                   key={label}
                   type="button"
                   aria-pressed={showOriginal === original}
-                  onClick={() => setShowOriginal(original)}
+                  onClick={() => {
+                    setShowOriginal(original);
+                    if (original) {
+                      setEditMode(false);
+                      setSelectedMeta(null);
+                      setLockNotice(null);
+                      setEditError(null);
+                    }
+                  }}
                   className={`${buttonClass} border-transparent px-2 ${
                     showOriginal === original
                       ? "bg-slate-800 text-white"
@@ -221,6 +661,17 @@ export function DocxPreview({
         </div>
       </div>
 
+      {effectiveEditMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+          <span>
+            Mode Edit Cepat aktif — klik paragraf pada preview untuk mengubah teks, perataan, atau menghapus paragraf.
+          </span>
+          <span className="font-medium text-slate-500">
+            Persamaan, gambar, link &amp; batas section terlindungi
+          </span>
+        </div>
+      )}
+
       <div
         ref={viewportRef}
         className={`docx-preview-canvas min-h-0 flex-1 overflow-auto bg-neutral-100 p-4 ${
@@ -252,12 +703,149 @@ export function DocxPreview({
         )}
         <div
           ref={renderContainerRef}
-          className={`mx-auto w-fit min-w-0 [&_.docx-wrapper]:!bg-neutral-100 [&_.docx]:!border [&_.docx]:!border-neutral-200 [&_.docx]:!bg-white [&_.docx]:!shadow-sm ${
+          onClick={handleParagraphClick}
+          className={`mx-auto w-fit min-w-0 [&_.docx-wrapper]:!bg-neutral-100 [&_.docx]:!border [&_.docx]:!border-neutral-200 [&_.docx]:!bg-white [&_.docx]:!shadow-sm [&[data-edit-mode='true']_p[data-surgical-editable='true']]:cursor-pointer [&[data-edit-mode='true']_p[data-surgical-editable='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:bg-slate-100/70 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-slate-500 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-locked='true']]:cursor-not-allowed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:bg-amber-50/60 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-amber-600 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-selected='true']]:bg-indigo-50/70 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-indigo-700 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-offset-2 ${
             isLoading || error || !activeBlob ? "hidden" : ""
           }`}
         />
         <div ref={styleContainerRef} className="hidden" aria-hidden="true" />
       </div>
+
+      {/* Notifikasi lock paragraf */}
+      {lockNotice && effectiveEditMode && !selectedMeta && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-3 border-t border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-900"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Lock className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <span className="truncate">{lockNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLockNotice(null)}
+            aria-label="Tutup pemberitahuan"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-amber-800 hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Panel Sticky Editor Bawah */}
+      {selectedMeta && effectiveEditMode && (
+        <div
+          role="region"
+          aria-label={`Edit Paragraf #${selectedMeta.paragraphIndex + 1}`}
+          className="sticky bottom-0 z-20 shrink-0 border-t-2 border-slate-300 bg-white p-3.5 sm:p-4"
+        >
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold text-white">
+                Paragraf #{selectedMeta.paragraphIndex + 1}
+              </span>
+              <span className="text-xs text-slate-500">
+                Ctrl+Enter simpan · Esc batal
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1" role="group" aria-label="Perataan paragraf">
+              {alignOptions.map(({ value, label, Icon }) => {
+                const active = selectedMeta.align === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={applying}
+                    aria-pressed={active}
+                    onClick={() => handleAlignQuick(value)}
+                    className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50 ${
+                      active
+                        ? "border-slate-800 bg-slate-800 text-white"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <textarea
+            ref={textareaRef}
+            rows={3}
+            value={draftText}
+            onChange={(e) => setDraftText(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                e.preventDefault();
+                handleSaveText();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                handleCancelEdit();
+              }
+            }}
+            aria-label="Teks paragraf"
+            className="w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 text-base leading-relaxed text-slate-900 focus:border-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
+          />
+
+          {editError && (
+            <p
+              role="alert"
+              className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+            >
+              {editError}
+            </p>
+          )}
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              {selectedMeta.deletable && (
+                <button
+                  type="button"
+                  disabled={applying}
+                  onClick={handleDeleteParagraph}
+                  className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-base font-medium text-rose-700 transition hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  Hapus Paragraf
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={applying}
+                onClick={handleCancelEdit}
+                className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 text-base font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={applying}
+                onClick={handleSaveText}
+                className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
+              >
+                {applying ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    Menyimpan...
+                  </>
+                ) : (
+                  <>
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                    Simpan
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <p className="border-t border-slate-100 bg-white px-3 py-2 text-xs leading-relaxed text-slate-500">
         {PREVIEW_NOTE}

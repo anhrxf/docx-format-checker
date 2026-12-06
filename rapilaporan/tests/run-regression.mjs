@@ -54,6 +54,8 @@ const { auditDocx, autoFixDocx } = require(path.join(PROJECT_ROOT, "src/lib/docx
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
+const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -1974,6 +1976,160 @@ async function verifyForeignTermDetectorAndItalicizer(synthPaperBuf) {
   );
 }
 
+async function verifySurgicalEditor() {
+  const M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+  const DOCX_MIME =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+  const z = new JSZip();
+  z.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  z.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  z.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+  );
+  z.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}" xmlns:m="${M_NS}"><w:body>` +
+      // P0: Heading2 with numPr + ind + spacing + bookmark + instr/del ignored
+      `<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:spacing w:before="120" w:after="60"/><w:ind w:left="480" w:hanging="480"/><w:jc w:val="left"/></w:pPr><w:bookmarkStart w:id="10" w:name="_Ref10"/><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:b/><w:sz w:val="24"/></w:rPr><w:t>Latar </w:t><w:t>Belakang</w:t></w:r><w:del><w:r><w:delText>Lama</w:delText></w:r></w:del><w:bookmarkEnd w:id="10"/></w:p>` +
+      // P1: Leftover template placeholder to delete
+      `<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>[Catatan: Hapus panduan template ini]</w:t></w:r></w:p>` +
+      // P2: Editable paragraph whose pPr has outlineLvl & rPr before jc is inserted
+      `<w:p><w:pPr><w:ind w:firstLine="567"/><w:outlineLvl w:val="8"/><w:rPr><w:sz w:val="24"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>Paragraf untuk uji perataan schema order.</w:t></w:r></w:p>` +
+      // P3: Locked math paragraph (<m:oMath>)
+      `<w:p><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></w:p>` +
+      // P4: Locked sectPr paragraph
+      `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>` +
+      // P5: Locked drawing paragraph
+      `<w:p><w:r><w:drawing/></w:r></w:p>` +
+      // P6: Locked hyperlink paragraph
+      `<w:p><w:hyperlink r:id="rId9"><w:r><w:t>https://example.com</w:t></w:r></w:hyperlink></w:p>` +
+      // P7: Locked field char + instrText paragraph
+      `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+
+  const initialBlob = new Blob([await z.generateAsync({ type: "nodebuffer" })], {
+    type: DOCX_MIME,
+  });
+
+  // 0. Inspect metadata & safety locks
+  const metas = await inspectEditableParagraphs(initialBlob);
+  assert.equal(metas.length, 8, "Must inspect all 8 direct <w:p> children");
+  assert.equal(metas[0].text, "Latar Belakang", "Visible text ignores <w:delText>");
+  assert.equal(metas[0].editable, true);
+  assert.equal(metas[0].deletable, true);
+  assert.equal(metas[2].align, "both", "Unset direct jc falls back to Normal style align='both'");
+
+  for (const [idx, label] of [
+    [3, "oMath"],
+    [4, "sectPr"],
+    [5, "drawing"],
+    [6, "hyperlink"],
+    [7, "fldChar"],
+  ]) {
+    assert.equal(metas[idx].editable, false, `Paragraph ${idx} (${label}) must be locked editable=false`);
+    assert.equal(metas[idx].deletable, false, `Paragraph ${idx} (${label}) must be locked deletable=false`);
+    assert.ok(metas[idx].lockReason && metas[idx].lockReason.length > 5, `Paragraph ${idx} (${label}) must provide lockReason`);
+  }
+
+  // 1. replace-text preserving <w:pPr> (Heading2, numPr, ind, spacing), bookmarks, rPr, xml:space="preserve", \n -> <w:br/>
+  const afterReplaceBlob = await applySurgicalEdit(initialBlob, {
+    paragraphIndex: 0,
+    action: "replace-text",
+    text: "  Baris Satu \nBaris Dua  ",
+  });
+  const repZip = await JSZip.loadAsync(Buffer.from(await afterReplaceBlob.arrayBuffer()));
+  const repDoc = parser.parseFromString(await repZip.file("word/document.xml").async("text"), "application/xml");
+  const repBody = repDoc.getElementsByTagNameNS(W_NS, "body")[0];
+  const repPs = directChildren(repBody, "p");
+  const p0 = repPs[0];
+  const p0PPr = directChild(p0, "pPr");
+  assert.equal(attrW(directChild(p0PPr, "pStyle"), "val"), "Heading2", "replace-text preserves Heading2 pStyle");
+  assert.ok(directChild(p0PPr, "numPr"), "replace-text preserves <w:numPr>");
+  assert.equal(attrW(directChild(p0PPr, "ind"), "left"), "480", "replace-text preserves <w:ind>");
+  assert.ok(directChild(p0, "bookmarkStart") && directChild(p0, "bookmarkEnd"), "replace-text preserves bookmark markers");
+  const p0Runs = directChildren(p0, "r");
+  assert.equal(p0Runs.length, 1, "replace-text emits single clean run");
+  const p0RPr = directChild(p0Runs[0], "rPr");
+  assert.equal(attrW(directChild(p0RPr, "rFonts"), "ascii"), "Times New Roman", "replace-text clones font");
+  assert.ok(directChild(p0RPr, "b"), "replace-text clones bold");
+  assert.equal(attrW(directChild(p0RPr, "sz"), "val"), "24", "replace-text clones font size");
+  const p0Ts = directChildren(p0Runs[0], "t");
+  assert.equal(p0Ts.length, 2, "Multi-line replace splits into two <w:t> nodes");
+  assert.equal(p0Ts[0].textContent, "  Baris Satu ");
+  assert.equal(p0Ts[1].textContent, "Baris Dua  ");
+  assert.equal(p0Ts[0].getAttributeNS("http://www.w3.org/XML/1998/namespace", "space"), "preserve", "Preserve xml:space");
+  assert.equal(directChildren(p0Runs[0], "br").length, 1, "\\n produces <w:br/> element");
+
+  // 2. set-align inserts <w:jc> in valid PPR_SEQUENCE order before <w:outlineLvl> & <w:rPr>
+  const afterAlignBlob = await applySurgicalEdit(afterReplaceBlob, {
+    paragraphIndex: 2,
+    action: "set-align",
+    align: "center",
+  });
+  const alignZip = await JSZip.loadAsync(Buffer.from(await afterAlignBlob.arrayBuffer()));
+  const alignDoc = parser.parseFromString(await alignZip.file("word/document.xml").async("text"), "application/xml");
+  const alignP2 = directChildren(alignDoc.getElementsByTagNameNS(W_NS, "body")[0], "p")[2];
+  const alignPPr = directChild(alignP2, "pPr");
+  assert.equal(attrW(directChild(alignPPr, "jc"), "val"), "center", "set-align writes jc='center'");
+  const childTags = alignPPr.childNodes.filter((n) => n.nodeType === 1).map((n) => n.localName);
+  const jcIdx = childTags.indexOf("jc");
+  const indIdx = childTags.indexOf("ind");
+  const olIdx = childTags.indexOf("outlineLvl");
+  const rPrIdx = childTags.indexOf("rPr");
+  assert.ok(jcIdx > indIdx && jcIdx < olIdx && olIdx < rPrIdx, `PPR_SEQUENCE order violated: ${JSON.stringify(childTags)}`);
+  assert.ok(PPR_SEQUENCE.indexOf("jc") < PPR_SEQUENCE.indexOf("outlineLvl"));
+
+  // 3. delete removes target paragraph cleanly without touching neighbors
+  const afterDeleteBlob = await applySurgicalEdit(afterAlignBlob, {
+    paragraphIndex: 1,
+    action: "delete",
+  });
+  const metasAfterDelete = await inspectEditableParagraphs(afterDeleteBlob);
+  assert.equal(metasAfterDelete.length, 7, "Deleting P1 leaves 7 paragraphs");
+  assert.equal(metasAfterDelete[0].text, "  Baris Satu \nBaris Dua  ", "Neighbor P0 untouched");
+  assert.equal(metasAfterDelete[1].text, "Paragraf untuk uji perataan schema order.", "P2 shifted cleanly to index 1");
+  assert.equal(metasAfterDelete[1].align, "center", "Shifted P2 keeps updated alignment");
+
+  // 4. Safety lock enforcement throws on edit or delete of oMath / sectPr / drawing / hyperlink / fldChar
+  for (const lockedIdx of [2, 3, 4, 5, 6]) {
+    await assert.rejects(
+      () => applySurgicalEdit(afterDeleteBlob, { paragraphIndex: lockedIdx, action: "delete" }),
+      /dilindungi/i,
+      `Locked paragraph ${lockedIdx} delete must throw`
+    );
+    await assert.rejects(
+      () =>
+        applySurgicalEdit(afterDeleteBlob, {
+          paragraphIndex: lockedIdx,
+          action: "replace-text",
+          text: "Override",
+        }),
+      /dilindungi/i,
+      `Locked paragraph ${lockedIdx} replace-text must throw`
+    );
+    await assert.rejects(
+      () =>
+        applySurgicalEdit(afterDeleteBlob, {
+          paragraphIndex: lockedIdx,
+          action: "set-align",
+          align: "right",
+        }),
+      /dilindungi/i,
+      `Locked paragraph ${lockedIdx} set-align must throw`
+    );
+  }
+}
+
 async function main() {
   const synthMeidaBuf = await createSyntheticMeidaDocx(JSZip);
   const synthPaperBuf = await createSyntheticPaperDocx(JSZip);
@@ -2092,7 +2248,10 @@ async function main() {
   console.log("11. Verifying foreign word/phrase/sentence detector & safe OOXML italicizer...");
   await verifyForeignTermDetectorAndItalicizer(synthPaperBuf);
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer).");
+  console.log("12. Verifying OOXML-safe surgical editor (replace-text, delete, set-align & safety locks)...");
+  await verifySurgicalEditor();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor).");
 }
 
 main().catch((err) => {

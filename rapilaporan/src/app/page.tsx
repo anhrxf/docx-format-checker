@@ -17,6 +17,7 @@ import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
+import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
 import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
 import { AuditResultCard } from "@/components/AuditResultCard";
@@ -46,6 +47,8 @@ export default function HomePage() {
   const [file, setFile] = useState<File | null>(null);
   const [report, setReport] = useState<AuditReport | null>(null);
   const [fixedBlob, setFixedBlob] = useState<Blob | null>(null);
+  const [editHistory, setEditHistory] = useState<Blob[]>([]);
+  const [redoHistory, setRedoHistory] = useState<Blob[]>([]);
   const [resultTab, setResultTab] = useState<ResultTab>("audit");
   const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -68,10 +71,36 @@ export default function HomePage() {
 
   const clearFixedPreview = () => {
     setFixedBlob(null);
+    setEditHistory([]);
+    setRedoHistory([]);
     setFixedDone(false);
     setPdfProgress(null);
     setResultTab("audit");
     setPreviewFullscreen(false);
+  };
+
+  const handleApplySurgicalEdit = async (edit: SurgicalEdit) => {
+    if (!fixedBlob) return;
+    const nextBlob = await applySurgicalEdit(fixedBlob, edit);
+    setEditHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    setRedoHistory([]);
+    setFixedBlob(nextBlob);
+  };
+
+  const handleUndoEdit = () => {
+    if (editHistory.length === 0 || !fixedBlob) return;
+    const previousBlob = editHistory[editHistory.length - 1];
+    setEditHistory((prev) => prev.slice(0, -1));
+    setRedoHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    setFixedBlob(previousBlob);
+  };
+
+  const handleRedoEdit = () => {
+    if (redoHistory.length === 0 || !fixedBlob) return;
+    const nextBlob = redoHistory[redoHistory.length - 1];
+    setRedoHistory((prev) => prev.slice(0, -1));
+    setEditHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    setFixedBlob(nextBlob);
   };
 
   const runAudit = async (targetFile: File, targetRule: FormatRule) => {
@@ -539,6 +568,12 @@ export default function HomePage() {
                           : file?.name
                       }
                       onOpenFullscreen={() => setPreviewFullscreen(true)}
+                      canEdit={Boolean(fixedBlob)}
+                      onApplyEdit={handleApplySurgicalEdit}
+                      onUndoEdit={handleUndoEdit}
+                      onRedoEdit={handleRedoEdit}
+                      undoCount={editHistory.length}
+                      redoCount={redoHistory.length}
                     />
                   </div>
                 )}
@@ -592,6 +627,12 @@ export default function HomePage() {
             }
             onOpenFullscreen={() => setPreviewFullscreen(false)}
             isFullscreen
+            canEdit={Boolean(fixedBlob)}
+            onApplyEdit={handleApplySurgicalEdit}
+            onUndoEdit={handleUndoEdit}
+            onRedoEdit={handleRedoEdit}
+            undoCount={editHistory.length}
+            redoCount={redoHistory.length}
           />
         </div>
       )}
