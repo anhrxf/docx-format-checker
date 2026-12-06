@@ -53,6 +53,7 @@ const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts")
 const { auditDocx, autoFixDocx } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
+const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -1800,6 +1801,179 @@ async function verifyCustomNumberedHeadingIndent(buf) {
   }
 }
 
+async function verifyForeignTermDetectorAndItalicizer(synthPaperBuf) {
+  // A. Linguistic unit checks
+  const s1 =
+    "Metode machine learning dan deep learning diterapkan pada database serta cloud computing menggunakan framework Next.js, JavaScript, dan API HTML.";
+  const spans1 = findForeignSpans(s1).map((s) => s.term.toLowerCase());
+  assert.ok(spans1.includes("machine learning"), `Expected 'machine learning', got ${JSON.stringify(spans1)}`);
+  assert.ok(spans1.includes("deep learning"), `Expected 'deep learning', got ${JSON.stringify(spans1)}`);
+  assert.ok(spans1.includes("database"), `Expected 'database', got ${JSON.stringify(spans1)}`);
+  assert.ok(spans1.includes("cloud computing"), `Expected 'cloud computing', got ${JSON.stringify(spans1)}`);
+  assert.ok(spans1.includes("framework"), `Expected 'framework', got ${JSON.stringify(spans1)}`);
+  for (const forbidden of ["metode", "dan", "serta", "next.js", "javascript", "api", "html"]) {
+    assert.equal(spans1.includes(forbidden), false, `Must NOT flag '${forbidden}' as foreign`);
+  }
+
+  const s2 =
+    'Berkas dapat di-download dari server-nya atau https://example.com/cloud-storage sesuai studi ("Analisis Kualitas Layanan"). According to Smith, "Software engineering improves operational efficiency over time."';
+  const spans2 = findForeignSpans(s2).map((s) => s.term);
+  assert.ok(spans2.includes("download"), `Hybrid di-download must extract only 'download', got ${JSON.stringify(spans2)}`);
+  assert.ok(spans2.includes("server"), `Hybrid server-nya must extract only 'server', got ${JSON.stringify(spans2)}`);
+  assert.equal(spans2.some((t) => /di-download|server-nya/i.test(t)), false, "Indonesian affixes must not be included in foreign span");
+  assert.equal(spans2.some((t) => /example\.com/i.test(t)), false, "URL must not be flagged as foreign");
+  assert.equal(spans2.some((t) => /Analisis Kualitas/i.test(t)), false, "Indonesian quoted title must not be flagged");
+  assert.ok(
+    spans2.some((t) => /Software engineering improves operational efficiency over time/i.test(t)),
+    `Full foreign sentence must be detected as one span, got ${JSON.stringify(spans2)}`
+  );
+
+  // Unquoted English sentence between two Indonesian sentences
+  const sUnquoted =
+    "Sistem ini sudah diuji. Rapid software development improves organizational agility and user satisfaction significantly. Oleh sebab itu, implementasi dilanjutkan.";
+  const spansUnq = findForeignSpans(sUnquoted).map((s) => s.term);
+  assert.ok(
+    spansUnq.some((t) =>
+      /Rapid software development improves organizational agility and user satisfaction significantly/i.test(t)
+    ),
+    `Unquoted foreign sentence between Indonesian sentences must be detected cleanly, got ${JSON.stringify(spansUnq)}`
+  );
+  assert.equal(spansUnq.length, 1, `Indonesian flanking sentences must stay plain, got ${JSON.stringify(spansUnq)}`);
+
+  // KBBI loanwords must remain plain upright
+  const sKbbi = "Data sistem analisis efektif validitas modern optimal fokus status model.";
+  assert.equal(findForeignSpans(sKbbi).length, 0, `KBBI loanwords must yield 0 foreign spans, got ${JSON.stringify(findForeignSpans(sKbbi))}`);
+  assert.equal(isIndonesianText([s1, s2, sKbbi]), true, "Indonesian sample detection");
+
+  // B. End-to-end OOXML audit + autoFix + run splitting + 2x idempotency
+  const z = new JSZip();
+  z.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  z.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  z.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>`
+  );
+  z.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:r><w:t xml:space="preserve">Penelitian ini memakai pendekatan machine learning dalam sistem informasi untuk menganalisis </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">sangat penting</w:t></w:r><w:r><w:t xml:space="preserve"> dan </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">perhatikan</w:t></w:r><w:r><w:t xml:space="preserve"> alur </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">workflow</w:t></w:r><w:r><w:t xml:space="preserve"> beserta file yang dapat di-download dari database.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:r><w:t xml:space="preserve">Menurut pakar, "Software engineering improves operational reliability across distributed teams." pada pengembangan perangkat lunak.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:r><w:t xml:space="preserve">Implementasi sistem dilakukan menggunakan HTML, JavaScript, serta dokumentasi https://example.com/cloud untuk integrasi layanan.</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+
+  const inBuf = await z.generateAsync({ type: "nodebuffer" });
+  const inFile = new File([inBuf], "laporan-asing.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+  assert.equal(skripsiRule.italicizeForeignTerms, true, "skripsi-4433 must enable italicizeForeignTerms");
+
+  const auditBefore = await auditDocx(inFile, skripsiRule);
+  const foreignIssueBefore = auditBefore.issues.find((i) => i.id === "foreign-italic");
+  assert.ok(foreignIssueBefore, `Expected 'foreign-italic' audit issue before fix, got ${JSON.stringify(auditBefore.issues)}`);
+  assert.equal(foreignIssueBefore.autoFixable, true);
+  assert.equal(
+    foreignIssueBefore.examples.some((ex) => ex.toLowerCase() === "workflow"),
+    false,
+    "Already-italic 'workflow' must not be reported as unitalicized"
+  );
+
+  const fixedBlob = await autoFixDocx(inFile, skripsiRule);
+  const fixedBuf = Buffer.from(await fixedBlob.arrayBuffer());
+  const fixedFile = new File([fixedBuf], "laporan-asing_rapi.docx", { type: fixedBlob.type });
+  const auditAfter = await auditDocx(fixedFile, skripsiRule);
+  assert.equal(
+    auditAfter.issues.some((i) => i.id === "foreign-italic"),
+    false,
+    `Re-audit after fix must clear 'foreign-italic', got ${JSON.stringify(auditAfter.issues)}`
+  );
+
+  const fixedZip = await JSZip.loadAsync(fixedBuf);
+  const fixedDoc = parser.parseFromString(await fixedZip.file("word/document.xml").async("text"), "application/xml");
+  const fixedPs = directChildren(fixedDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+
+  const isRunItalic = (r) => {
+    const rPr = directChild(r, "rPr");
+    const it = rPr ? directChild(rPr, "i") : null;
+    if (!it) return false;
+    const v = attrW(it, "val");
+    return v !== "0" && v !== "false";
+  };
+
+  const runsP1 = directChildren(fixedPs[2], "r");
+  const findChunks = (runs, needle) =>
+    runs.filter((r) => getParaText(r).includes(needle));
+
+  for (const foreignNeedle of ["machine learning", "workflow", "download", "database"]) {
+    const matches = findChunks(runsP1, foreignNeedle);
+    assert.ok(matches.length >= 1, `Missing run chunk for '${foreignNeedle}'`);
+    for (const m of matches) {
+      assert.equal(isRunItalic(m), true, `Foreign term '${foreignNeedle}' must be italic (got '${getParaText(m)}')`);
+    }
+  }
+  const boldKeep = findChunks(runsP1, "sangat penting")[0];
+  assert.ok(boldKeep, "Bold Indonesian phrase must survive splitting");
+  assert.equal(isRunItalic(boldKeep), false, "Bold Indonesian phrase must remain non-italic");
+  assert.ok(directChild(directChild(boldKeep, "rPr"), "b"), "Bold Indonesian phrase must keep bold");
+
+  const authorItalKeep = findChunks(runsP1, "perhatikan")[0];
+  assert.ok(authorItalKeep && isRunItalic(authorItalKeep), "Author-italicized Indonesian emphasis must remain italic");
+
+  const runsP2 = directChildren(fixedPs[3], "r");
+  const sentChunk = runsP2.find((r) => getParaText(r).includes("Software engineering improves"));
+  assert.ok(sentChunk && isRunItalic(sentChunk), "Quoted full English sentence must be italic");
+  const prefixId = runsP2.find((r) => getParaText(r).includes("Menurut pakar"));
+  assert.ok(prefixId && !isRunItalic(prefixId), "Indonesian lead-in 'Menurut pakar' must remain non-italic");
+
+  const runsP3 = directChildren(fixedPs[4], "r");
+  for (const protectedToken of ["HTML", "JavaScript", "https://example.com/cloud"]) {
+    const m = runsP3.find((r) => getParaText(r).includes(protectedToken));
+    assert.ok(m && !isRunItalic(m), `Protected token '${protectedToken}' must remain non-italic`);
+  }
+
+  // 2x idempotency on foreign italic runs
+  const fixed2Blob = await autoFixDocx(fixedFile, skripsiRule);
+  const fixed2Doc = parser.parseFromString(
+    await (await JSZip.loadAsync(Buffer.from(await fixed2Blob.arrayBuffer()))).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  assert.equal(
+    fixed2Doc.getElementsByTagNameNS(W_NS, "r").length,
+    fixedDoc.getElementsByTagNameNS(W_NS, "r").length,
+    "2x autoFix pass must not keep splitting runs"
+  );
+
+  // Mode Murni template extraction on Indonesian document must preserve italicizeForeignTerms & fix terms without breaking layout
+  const extractedInd = await extractRuleFromTemplate(inFile);
+  assert.equal(extractedInd.rule.italicizeForeignTerms, true, "Indonesian template extraction must enable italicizeForeignTerms");
+  const strictFixedBlob = await autoFixDocx(inFile, extractedInd.rule, { autoCorrectStructure: false });
+  const strictAudit = await auditDocx(
+    new File([Buffer.from(await strictFixedBlob.arrayBuffer())], "strict-ind.docx", { type: fixedBlob.type }),
+    extractedInd.rule
+  );
+  assert.equal(strictAudit.issues.some((i) => i.id === "foreign-italic"), false, "Mode Murni must also italicize foreign terms when enabled");
+
+  // English manuscript protection: even if italicizeForeignTerms=true is forced, English doc must NOT be modified by foreign italicizer
+  const englishForcedRule = { ...FORMAT_PRESETS.find((r) => r.id === "apa-standar"), italicizeForeignTerms: true };
+  const engFile = new File([synthPaperBuf], "english-paper.docx", { type: fixedBlob.type });
+  const engAudit = await auditDocx(engFile, englishForcedRule);
+  assert.equal(
+    engAudit.issues.some((i) => i.id === "foreign-italic"),
+    false,
+    "English document must NEVER trigger Indonesian foreign-term detector"
+  );
+}
+
 async function main() {
   const synthMeidaBuf = await createSyntheticMeidaDocx(JSZip);
   const synthPaperBuf = await createSyntheticPaperDocx(JSZip);
@@ -1915,7 +2089,10 @@ async function main() {
   console.log("10. Verifying custom-numbered Heading 3 detection and body indentation in both modes...");
   await verifyCustomNumberedHeadingIndent(customNumberedBuf);
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation).");
+  console.log("11. Verifying foreign word/phrase/sentence detector & safe OOXML italicizer...");
+  await verifyForeignTermDetectorAndItalicizer(synthPaperBuf);
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer).");
 }
 
 main().catch((err) => {

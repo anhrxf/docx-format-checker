@@ -91,6 +91,9 @@ export default function HomePage() {
   const handleRuleChange = (nextRule: FormatRule) => {
     clearFixedPreview();
     setRule(nextRule);
+    setTemplateAnalysis((prev) =>
+      prev && prev.rule.id === nextRule.id ? { ...prev, rule: nextRule } : prev
+    );
     if (file) {
       runAudit(file, nextRule);
     }
@@ -131,13 +134,24 @@ export default function HomePage() {
       setTemplateLoading(true);
       setTemplateError(null);
       try {
-        const nextAnalysis = await extractRuleFromTemplate(templateFile, {
+        const extracted = await extractRuleFromTemplate(templateFile, {
           autoCorrectStructure: next,
         });
+        const preservedForeign =
+          templateAnalysis?.rule.id === rule.id
+            ? rule.italicizeForeignTerms
+            : extracted.rule.italicizeForeignTerms;
+        const mergedRule = {
+          ...extracted.rule,
+          ...(preservedForeign !== undefined
+            ? { italicizeForeignTerms: preservedForeign }
+            : {}),
+        };
+        const nextAnalysis = { ...extracted, rule: mergedRule };
         setTemplateAnalysis(nextAnalysis);
-        setRule(nextAnalysis.rule);
+        setRule(mergedRule);
         if (file) {
-          await runAudit(file, nextAnalysis.rule);
+          await runAudit(file, mergedRule);
         }
       } catch (err) {
         setTemplateError(

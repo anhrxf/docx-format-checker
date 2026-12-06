@@ -43,6 +43,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
   {
@@ -86,6 +87,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
   {
@@ -129,6 +131,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
   {
@@ -172,6 +175,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
   {
@@ -213,6 +217,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
 
@@ -460,6 +465,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
 

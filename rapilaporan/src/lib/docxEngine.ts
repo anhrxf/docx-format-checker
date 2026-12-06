@@ -15,6 +15,7 @@ import {
   TCPR_SEQUENCE,
   TRPR_SEQUENCE,
   W_NS,
+  applyItalicSpansToParagraph,
   applyPrefixItalicFormatting,
   applyRunFormatting,
   cleanSpacesInParagraph,
@@ -24,8 +25,10 @@ import {
   clearThemeFontAttrs,
   cmToTwip,
   computeLineSpacingFromElement,
+  extractParagraphRunTextMap,
   findDirectChild,
   findDirectChildren,
+  findUnitalicizedSpansInParagraph,
   getActiveNumPrInfo,
   getOrCreateFirstChild,
   getOrCreateOrderedChild,
@@ -68,6 +71,11 @@ import {
   isManualListText,
   parseNumberingMap,
 } from "./docxClassifier";
+import {
+  findForeignSpans,
+  isIndonesianText,
+  isParagraphPredominantlyEnglish,
+} from "./foreignDetector";
 
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
@@ -2934,6 +2942,37 @@ async function setupSectionsAndPageNumbering(
   return { blocks, sectionMaxWidthEmu, sectionPrintableTwip };
 }
 
+function isForeignTermBlockEligible(blk: ClassifiedBlock): boolean {
+  return (
+    blk.role === "body" ||
+    blk.role === "list" ||
+    blk.role === "caption" ||
+    blk.role === "caption-cont" ||
+    (blk.role === "abstract-body" && !isParagraphPredominantlyEnglish(blk.text))
+  );
+}
+
+function shouldCheckForeignTerms(
+  rule: FormatRule,
+  blocks: ClassifiedBlock[]
+): boolean {
+  if (!rule.italicizeForeignTerms) return false;
+  const samples: string[] = [];
+  for (const b of blocks) {
+    if (
+      b.role === "body" ||
+      b.role === "list" ||
+      b.role === "abstract-body" ||
+      b.role === "caption" ||
+      b.role === "h1" ||
+      b.role === "h2"
+    ) {
+      if (b.text.trim()) samples.push(b.text);
+    }
+  }
+  return isIndonesianText(samples);
+}
+
 export async function auditDocx(
   file: File,
   rule: FormatRule
@@ -3637,12 +3676,54 @@ export async function auditDocx(
   const hasTableOfContents =
     tocCount > 0 || blocks.some((b) => b.role === "toc-heading");
 
-  const score = Math.round((passedChecks / totalChecks) * 100);
+  // Hasil Cek 10 (kondisional): Deteksi kata/kalimat asing yang belum tercetak miring pada laporan Indonesia
+  let totalAuditChecks = totalChecks;
+  if (shouldCheckForeignTerms(rule, blocks)) {
+    totalAuditChecks++;
+    let unitalicizedForeignCount = 0;
+    const foreignExamples: string[] = [];
+    const seenExamples = new Set<string>();
+    for (const blk of blocks) {
+      if (!isForeignTermBlockEligible(blk) || blk.el.localName !== "p") continue;
+      const { fullText, chunks } = extractParagraphRunTextMap(
+        blk.el,
+        blk.pStyleVal,
+        styleCtx
+      );
+      const spans = findForeignSpans(fullText);
+      const missing = findUnitalicizedSpansInParagraph(chunks, spans);
+      for (const m of missing) {
+        unitalicizedForeignCount++;
+        const label = (m.term ?? "").trim();
+        const key = label.toLowerCase();
+        if (label && !seenExamples.has(key) && foreignExamples.length < 5) {
+          seenExamples.add(key);
+          foreignExamples.push(label.slice(0, 48));
+        }
+      }
+    }
+    if (unitalicizedForeignCount === 0) {
+      passedChecks++;
+    } else {
+      issues.push({
+        id: "foreign-italic",
+        category: "language",
+        severity: "warning",
+        title: `${unitalicizedForeignCount} kata/kalimat asing belum dimiringkan`,
+        detail:
+          "Kata, frasa, atau kalimat bahasa asing pada laporan berbahasa Indonesia wajib tercetak miring (italic) sesuai EYD.",
+        autoFixable: true,
+        examples: foreignExamples,
+      });
+    }
+  }
+
+  const score = Math.round((passedChecks / totalAuditChecks) * 100);
 
   return {
     fileName: file.name,
     score,
-    totalChecks,
+    totalChecks: totalAuditChecks,
     passedChecks,
     issues,
     stats: {
@@ -5008,6 +5089,21 @@ export async function autoFixDocx(
       color: "000000",
       caps: false,
     });
+  }
+
+  if (shouldCheckForeignTerms(rule, blocks)) {
+    for (const blk of blocks) {
+      if (removedSet.has(blk.el) || blk.el.localName !== "p") continue;
+      if (isForeignTermBlockEligible(blk)) {
+        applyItalicSpansToParagraph(
+          doc,
+          blk.el,
+          blk.pStyleVal,
+          styleCtx,
+          findForeignSpans
+        );
+      }
+    }
   }
 
   for (const emptyP of emptyToRemove) {

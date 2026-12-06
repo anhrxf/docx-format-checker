@@ -664,6 +664,42 @@ export function RuleSelector({
         </>
       )}
 
+      {/* Opsi Deteksi Kata & Kalimat Asing (EYD/PUEBI) */}
+      <div className="mt-3 flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <label
+            htmlFor="toggle-italic-foreign"
+            className="block cursor-pointer text-xs font-semibold text-slate-800"
+          >
+            Miringkan Kata &amp; Kalimat Asing (EYD)
+          </label>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
+            Deteksi otomatis istilah, frasa, dan kalimat bahasa asing pada laporan Indonesia menjadi huruf miring.
+          </p>
+        </div>
+        <button
+          id="toggle-italic-foreign"
+          type="button"
+          role="switch"
+          aria-checked={Boolean(rule.italicizeForeignTerms)}
+          onClick={() =>
+            onChange({
+              ...rule,
+              italicizeForeignTerms: !rule.italicizeForeignTerms,
+            })
+          }
+          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 ${
+            rule.italicizeForeignTerms ? "bg-indigo-600" : "bg-slate-300"
+          }`}
+        >
+          <span
+            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
+              rule.italicizeForeignTerms ? "translate-x-4" : "translate-x-0.5"
+            }`}
+          />
+        </button>
+      </div>
+
       {/* Panel Custom (semua input/select memakai text-base = 16px agar anti auto-zoom di HP) */}
       {showCustom && (
         <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">

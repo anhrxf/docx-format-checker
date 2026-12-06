@@ -9,7 +9,8 @@ export type IssueCategory =
   | "heading"
   | "alignment"
   | "structure"
-  | "consistency";
+  | "consistency"
+  | "language";
 
 export type IssueSeverity = "error" | "warning";
 
@@ -78,6 +79,7 @@ export interface FormatRule {
     restartBodyAtOne?: boolean;
   };
   autoCorrectStructure?: boolean;
+  italicizeForeignTerms?: boolean;
   toleranceCm?: number;
 }
 

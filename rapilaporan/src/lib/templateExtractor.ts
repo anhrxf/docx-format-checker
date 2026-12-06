@@ -7,6 +7,7 @@ import type {
 } from "@/types/format";
 import { classifyDocumentBlocks, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE } from "./docxClassifier";
 import { auditDocx, getBodyChildren, getEffectiveRunProps } from "./docxEngine";
+import { isIndonesianText } from "./foreignDetector";
 import {
   W_NS,
   computeLineSpacingFromElement,
@@ -1147,6 +1148,13 @@ export async function extractRuleFromTemplate(
 
   // Build final FormatRule mirroring template
   const cleanName = normalizeCleanTemplateName(file.name);
+  const isIndonesianTemplate = isIndonesianText(
+    blocks
+      .filter((b) =>
+        ["body", "list", "abstract-body", "caption", "h1", "h2"].includes(b.role)
+      )
+      .map((b) => b.text)
+  );
   const extractedRule: FormatRule = {
     id: `custom-template-${Date.now()}`,
     name: `Template: ${cleanName}`,
@@ -1197,6 +1205,7 @@ export async function extractRuleFromTemplate(
     },
     toleranceCm: 0.25,
     autoCorrectStructure: autoCorrect,
+    ...(isIndonesianTemplate ? { italicizeForeignTerms: true } : {}),
   };
 
   // 8. Audit the reference template itself against the extracted rule to surface remaining dirty issues
@@ -1219,6 +1228,12 @@ export async function extractRuleFromTemplate(
         field: "Lompatan Level Heading",
         issue: issue.title,
         resolution: "Struktur heading dinormalisasi ke hierarki berurutan saat Auto-Fix.",
+      });
+    } else if (issue.id === "foreign-italic") {
+      addCorrectionUnique(corrections, seenFields, {
+        field: "Istilah Asing (Huruf Miring)",
+        issue: issue.title,
+        resolution: "Kata/kalimat asing pada laporan otomatis dicetak miring sesuai EYD.",
       });
     } else if (issue.category === "font" && issue.severity === "error") {
       // Skip decorative-symbol-only mentions (e.g. Segoe UI Symbol checkmarks)

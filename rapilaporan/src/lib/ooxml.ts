@@ -1062,6 +1062,265 @@ export function applyPrefixItalicFormatting(
   }
 }
 
+interface ParagraphItalicChunk {
+  run: Element;
+  tEl: Element | null;
+  text: string;
+  start: number;
+  end: number;
+  mutable: boolean;
+  effectiveItalic: boolean;
+}
+
+export interface TextSpanRange {
+  start: number;
+  end: number;
+  term?: string;
+}
+
+function readItalicToggle(el: Element | null): boolean | undefined {
+  if (!el) return undefined;
+  const v = (getWAttr(el, "val") ?? "").toLowerCase();
+  return v !== "0" && v !== "false";
+}
+
+export function extractParagraphRunTextMap(
+  p: Element,
+  pStyleVal: string,
+  styleCtx: ResolvedStyleContext
+): { fullText: string; chunks: ParagraphItalicChunk[] } {
+  const pPr = findDirectChild(p, "pPr");
+  const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  const pItalic = readItalicToggle(pPrRPr ? findDirectChild(pPrRPr, "i") : null);
+  const styleItalic = resolveStyleProp(styleCtx, pStyleVal, "italic") ?? false;
+
+  let fullText = "";
+  const chunks: ParagraphItalicChunk[] = [];
+
+  for (const r of getParagraphVisibleRuns(p)) {
+    if (
+      findDirectChild(r, "instrText") ||
+      findDirectChild(r, "delInstrText") ||
+      findDirectChild(r, "fldChar")
+    ) {
+      continue;
+    }
+
+    const rPr = findDirectChild(r, "rPr");
+    const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+    const ascii = (getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi") ?? "").toLowerCase();
+    const isMathFont = ascii === "cambria math";
+    const isLink = isHyperlinkRun(r);
+    const mutable = !isMathFont && !isLink;
+    const rItalic = readItalicToggle(rPr ? findDirectChild(rPr, "i") : null);
+    const effectiveItalic = rItalic ?? pItalic ?? styleItalic;
+
+    for (let i = 0; i < r.childNodes.length; i++) {
+      const child = r.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      if (el.namespaceURI !== W_NS) continue;
+      if (el.localName === "t") {
+        const text = el.textContent ?? "";
+        const start = fullText.length;
+        fullText += text;
+        chunks.push({
+          run: r,
+          tEl: el,
+          text,
+          start,
+          end: fullText.length,
+          mutable,
+          effectiveItalic,
+        });
+      } else if (
+        el.localName === "tab" ||
+        el.localName === "br" ||
+        el.localName === "cr"
+      ) {
+        const start = fullText.length;
+        fullText += " ";
+        chunks.push({
+          run: r,
+          tEl: null,
+          text: " ",
+          start,
+          end: fullText.length,
+          mutable: false,
+          effectiveItalic,
+        });
+      } else if (el.localName === "noBreakHyphen") {
+        const start = fullText.length;
+        fullText += "-";
+        chunks.push({
+          run: r,
+          tEl: null,
+          text: "-",
+          start,
+          end: fullText.length,
+          mutable: false,
+          effectiveItalic,
+        });
+      }
+    }
+  }
+
+  return { fullText, chunks };
+}
+
+export function findUnitalicizedSpansInParagraph<T extends TextSpanRange>(
+  chunks: ParagraphItalicChunk[],
+  spans: T[]
+): T[] {
+  if (spans.length === 0) return [];
+  const unitalicized: T[] = [];
+  for (const sp of spans) {
+    let missingItalic = false;
+    for (const c of chunks) {
+      if (!c.mutable || c.effectiveItalic || !c.tEl) continue;
+      if (c.end <= sp.start || c.start >= sp.end) continue;
+      const ovStart = Math.max(0, sp.start - c.start);
+      const ovEnd = Math.min(c.text.length, sp.end - c.start);
+      if (c.text.slice(ovStart, ovEnd).trim().length > 0) {
+        missingItalic = true;
+        break;
+      }
+    }
+    if (missingItalic) {
+      unitalicized.push(sp);
+    }
+  }
+  return unitalicized;
+}
+
+export function applyItalicSpansToParagraph(
+  doc: Document,
+  p: Element,
+  pStyleVal: string,
+  styleCtx: ResolvedStyleContext,
+  findSpansFn: (text: string) => TextSpanRange[]
+): number {
+  const { fullText, chunks } = extractParagraphRunTextMap(p, pStyleVal, styleCtx);
+  if (!fullText.trim()) return 0;
+
+  const spans = findSpansFn(fullText);
+  const pendingSpans = findUnitalicizedSpansInParagraph(chunks, spans);
+  if (pendingSpans.length === 0) return 0;
+
+  const enableRunItalic = (r: Element) => {
+    const rPr = getOrCreateFirstChild(doc, r, "rPr");
+    const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+    removeWAttr(it, "val");
+    const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+    removeWAttr(itCs, "val");
+  };
+
+  // Kumpulkan <w:r> yang memiliki minimal satu chunk mutable non-italic bertumpang-tindih
+  const chunksByRun = new Map<Element, ParagraphItalicChunk[]>();
+  const affectedRuns = new Set<Element>();
+  for (const c of chunks) {
+    if (!c.tEl) continue;
+    const arr = chunksByRun.get(c.run) ?? [];
+    arr.push(c);
+    chunksByRun.set(c.run, arr);
+    if (!c.mutable || c.effectiveItalic) continue;
+    for (const sp of pendingSpans) {
+      if (c.end <= sp.start || c.start >= sp.end) continue;
+      const ovStart = Math.max(0, sp.start - c.start);
+      const ovEnd = Math.min(c.text.length, sp.end - c.start);
+      if (c.text.slice(ovStart, ovEnd).trim().length > 0) {
+        affectedRuns.add(c.run);
+        break;
+      }
+    }
+  }
+
+  for (const run of affectedRuns) {
+    const parent = run.parentNode;
+    if (!parent) continue;
+    const origRPr = findDirectChild(run, "rPr");
+    const runChunks = chunksByRun.get(run) ?? [];
+    const chunkByT = new Map<Element, ParagraphItalicChunk>();
+    for (const c of runChunks) {
+      if (c.tEl) chunkByT.set(c.tEl, c);
+    }
+
+    const newRuns: Element[] = [];
+    const buildRunShell = () => {
+      const nr = doc.createElementNS(W_NS, "w:r");
+      if (origRPr) {
+        nr.appendChild(origRPr.cloneNode(true));
+      }
+      return nr;
+    };
+
+    const childList = Array.from(run.childNodes);
+    for (const child of childList) {
+      if (child.nodeType === 1 && (child as Element).localName === "rPr") {
+        continue;
+      }
+      if (
+        child.nodeType === 1 &&
+        (child as Element).namespaceURI === W_NS &&
+        (child as Element).localName === "t"
+      ) {
+        const tEl = child as Element;
+        const c = chunkByT.get(tEl);
+        if (!c || !c.mutable || c.effectiveItalic || !c.text) {
+          const shell = buildRunShell();
+          const nt = doc.createElementNS(W_NS, "w:t");
+          nt.textContent = tEl.textContent ?? "";
+          ensureXmlSpacePreserve(nt);
+          shell.appendChild(nt);
+          newRuns.push(shell);
+          continue;
+        }
+
+        const cuts = new Set<number>([0, c.text.length]);
+        for (const sp of pendingSpans) {
+          if (sp.start > c.start && sp.start < c.end) {
+            cuts.add(sp.start - c.start);
+          }
+          if (sp.end > c.start && sp.end < c.end) {
+            cuts.add(sp.end - c.start);
+          }
+        }
+        const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+        for (let ci = 0; ci < sortedCuts.length - 1; ci++) {
+          const a = sortedCuts[ci];
+          const b = sortedCuts[ci + 1];
+          if (b <= a) continue;
+          const sliceText = c.text.slice(a, b);
+          const gA = c.start + a;
+          const gB = c.start + b;
+          const insidePending = pendingSpans.some((sp) => gA < sp.end && gB > sp.start);
+
+          const shell = buildRunShell();
+          const nt = doc.createElementNS(W_NS, "w:t");
+          nt.textContent = sliceText;
+          ensureXmlSpacePreserve(nt);
+          shell.appendChild(nt);
+          if (insidePending && sliceText.trim().length > 0) {
+            enableRunItalic(shell);
+          }
+          newRuns.push(shell);
+        }
+      } else {
+        const shell = buildRunShell();
+        shell.appendChild(child.cloneNode(true));
+        newRuns.push(shell);
+      }
+    }
+
+    for (const nr of newRuns) {
+      parent.insertBefore(nr, run);
+    }
+    parent.removeChild(run);
+  }
+
+  return pendingSpans.length;
+}
+
 export function setSpacing(
   doc: Document,
   pPr: Element,
