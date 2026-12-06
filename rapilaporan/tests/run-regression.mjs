@@ -55,6 +55,8 @@ const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/tem
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
 const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
+const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
@@ -2130,6 +2132,151 @@ async function verifySurgicalEditor() {
   }
 }
 
+async function verifyPreLaunchQualityChecks() {
+  const DOCX_MIME =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+
+  // 1. Placeholder detector + Citation cross-checker + set-role test document
+  const z = new JSZip();
+  z.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  z.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  z.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="Caption"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+  );
+  z.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Penelitian tahun 2024 dan 2026 menunjukkan hasil baik (Tabel 2.1), persamaan (1) meningkat 5% pada tanggal (4 September 2026) menurut Laudon &amp; Laudon (2007) serta (Raharjo &amp; Putra, 2023; Sari et al., 2024).</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>[Sisipkan bagan arsitektur sistem di sini]</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Catatan: hapus panduan ini sebelum dikumpulkan.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Nama: XXNAMAXX, NPM: xxxxx, Tahun 202X, &lt;JUDUL_BAB&gt;, Teori A.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>1.1 Target Role Switch</w:t></w:r></w:p>` +
+      `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[Masukkan contoh tabel di sini]</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Raharjo, B., &amp; Putra, D. (2023). Sistem Web. Informatika.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Sommerville, I. (2021). Software Engineering. Pearson.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Laudon, K. C., &amp; Laudon, J. P. (2007). Management Information Systems. Prentice Hall.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+
+  const testBlob = new Blob([await z.generateAsync({ type: "nodebuffer" })], {
+    type: DOCX_MIME,
+  });
+
+  // Check detectTemplatePlaceholders
+  const phs = await detectTemplatePlaceholders(testBlob);
+  const phMatched = phs.map((f) => f.matchedText);
+  assert.ok(phMatched.some((t) => /\[Sisipkan bagan/i.test(t)), `Expected bracket placeholder, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phs.some((f) => f.category === "template-note"), `Expected template-note, got ${JSON.stringify(phs)}`);
+  assert.ok(phMatched.includes("XXNAMAXX"), `Expected XXNAMAXX dummy token, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phMatched.some((t) => /NPM:\s*xxxxx/i.test(t)), `Expected NPM dummy token, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phMatched.includes("202X"), `Expected 202X dummy token, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phMatched.includes("Teori A"), `Expected Teori A dummy token, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phMatched.includes("<JUDUL_BAB>"), `Expected <JUDUL_BAB>, got ${JSON.stringify(phMatched)}`);
+  assert.ok(phs.some((f) => f.paragraphIndex === null && !f.deletable && /Masukkan contoh tabel/i.test(f.matchedText)), "1-row placeholder table must be detected");
+  assert.equal(phMatched.some((t) => /\b2024\b|\b2026\b/.test(t)), false, "Valid years 2024/2026 must NEVER trigger placeholder detector");
+
+  // Check auditCitationsAndBibliography
+  const citAudit = await auditCitationsAndBibliography(testBlob);
+  assert.equal(citAudit.hasBibliography, true);
+  assert.equal(citAudit.totalBibliographyEntries, 3);
+  assert.equal(citAudit.totalInTextCitations, 3, `Expected 3 real citations (ignoring Tabel 2.1, (1), 5%, date), got ${citAudit.totalInTextCitations}: ${JSON.stringify(citAudit)}`);
+  assert.equal(citAudit.missingFromBibliography.length, 1);
+  assert.equal(citAudit.missingFromBibliography[0].author, "Sari");
+  assert.equal(citAudit.uncitedInText.length, 1);
+  assert.equal(citAudit.uncitedInText[0].author, "Sommerville");
+  assert.ok(citAudit.alphabeticalIssues.length >= 1, "Out-of-order Laudon after Sommerville/Raharjo must be caught");
+  assert.ok(citAudit.alphabeticalIssues.some((a) => a.entrySnippet.includes("Laudon")));
+
+  // Check applySurgicalEdit action: "set-role" (h2 -> h3 keeps numPr, h3 -> body clears Heading/numPr & valid PPR_SEQUENCE, -> caption sets center single)
+  const roleH3Blob = await applySurgicalEdit(
+    testBlob,
+    { paragraphIndex: 5, action: "set-role", role: "h3" },
+    skripsiRule
+  );
+  const h3Doc = parser.parseFromString(
+    await (await JSZip.loadAsync(Buffer.from(await roleH3Blob.arrayBuffer()))).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const p5H3 = directChildren(h3Doc.getElementsByTagNameNS(W_NS, "body")[0], "p")[5];
+  const p5H3PPr = directChild(p5H3, "pPr");
+  assert.equal(attrW(directChild(p5H3PPr, "pStyle"), "val"), "Heading3");
+  assert.ok(directChild(p5H3PPr, "numPr"), "h2 -> h3 must preserve existing <w:numPr>");
+
+  const roleBodyBlob = await applySurgicalEdit(
+    roleH3Blob,
+    { paragraphIndex: 5, action: "set-role", role: "body" },
+    skripsiRule
+  );
+  const bodyDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(Buffer.from(await roleBodyBlob.arrayBuffer()))).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const p5Body = directChildren(bodyDoc.getElementsByTagNameNS(W_NS, "body")[0], "p")[5];
+  const p5BodyPPr = directChild(p5Body, "pPr");
+  assert.equal(attrW(directChild(p5BodyPPr, "pStyle"), "val"), "Normal");
+  assert.equal(attrW(directChild(p5BodyPPr, "jc"), "val"), "both");
+  assert.equal(directChild(p5BodyPPr, "numPr"), null, "heading -> body clears heading <w:numPr>");
+  assert.equal(directChild(p5BodyPPr, "outlineLvl"), null, "heading -> body clears <w:outlineLvl>");
+  const p5BodyTags = p5BodyPPr.childNodes.filter((n) => n.nodeType === 1).map((n) => n.localName);
+  for (let i = 1; i < p5BodyTags.length; i++) {
+    assert.ok(
+      PPR_SEQUENCE.indexOf(p5BodyTags[i - 1]) <= PPR_SEQUENCE.indexOf(p5BodyTags[i]),
+      `set-role body violated PPR_SEQUENCE: ${JSON.stringify(p5BodyTags)}`
+    );
+  }
+
+  const roleCapBlob = await applySurgicalEdit(
+    roleBodyBlob,
+    { paragraphIndex: 5, action: "set-role", role: "caption" },
+    skripsiRule
+  );
+  const capDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(Buffer.from(await roleCapBlob.arrayBuffer()))).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const p5CapPPr = directChild(directChildren(capDoc.getElementsByTagNameNS(W_NS, "body")[0], "p")[5], "pPr");
+  assert.equal(attrW(directChild(p5CapPPr, "jc"), "val"), "center");
+  assert.equal(attrW(directChild(p5CapPPr, "spacing"), "line"), "240");
+
+  // Lock enforcement on set-role for <w:sectPr> paragraph (index 10)
+  await assert.rejects(
+    () => applySurgicalEdit(testBlob, { paragraphIndex: 10, action: "set-role", role: "body" }, skripsiRule),
+    /dilindungi/i,
+    "Locked paragraph set-role must throw"
+  );
+
+  // Check generateSampleMessyReportFile end-to-end
+  const demoFile = await generateSampleMessyReportFile();
+  assert.equal(demoFile.name, "Contoh_Laporan_Berantakan.docx");
+  const demoAudit = await auditDocx(demoFile, skripsiRule);
+  assert.ok(demoAudit.score < 85, `Sample messy report should fail format audit (<85%), got ${demoAudit.score}%`);
+  const demoPh = await detectTemplatePlaceholders(demoFile);
+  assert.ok(demoPh.length >= 3, `Sample report expected >= 3 placeholder findings, got ${demoPh.length}`);
+  const demoCit = await auditCitationsAndBibliography(demoFile);
+  assert.equal(demoCit.missingFromBibliography.length, 1, "Sample report must have 1 missing citation (Pressman & Maxim, 2020)");
+  assert.equal(demoCit.uncitedInText.length, 1, "Sample report must have 1 uncited entry (Sommerville, 2021)");
+  assert.ok(demoCit.alphabeticalIssues.length >= 1, "Sample report must demonstrate A-Z bibliography issue");
+
+  const fixedDemoBlob = await autoFixDocx(demoFile, skripsiRule);
+  const fixedDemoFile = new File([Buffer.from(await fixedDemoBlob.arrayBuffer())], "demo_rapi.docx", {
+    type: DOCX_MIME,
+  });
+  const fixedDemoAudit = await auditDocx(fixedDemoFile, skripsiRule);
+  assert.ok(fixedDemoAudit.score >= 85, `Auto-fixed demo report should pass >= 85%, got ${fixedDemoAudit.score}%`);
+}
+
 async function main() {
   const synthMeidaBuf = await createSyntheticMeidaDocx(JSZip);
   const synthPaperBuf = await createSyntheticPaperDocx(JSZip);
@@ -2251,7 +2398,10 @@ async function main() {
   console.log("12. Verifying OOXML-safe surgical editor (replace-text, delete, set-align & safety locks)...");
   await verifySurgicalEditor();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor).");
+  console.log("13. Verifying pre-launch quality checks (placeholders, citations, set-role & demo generator)...");
+  await verifyPreLaunchQualityChecks();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack).");
 }
 
 main().catch((err) => {

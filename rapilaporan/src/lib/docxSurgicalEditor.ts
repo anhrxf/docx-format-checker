@@ -1,37 +1,52 @@
 import JSZip from "jszip";
+import type { FormatRule } from "@/types/format";
 import {
   M_NS,
+  PPR_SEQUENCE,
   W_NS,
   XML_NS,
+  applyRunFormatting,
+  clearHeadingStyle,
+  cmToTwip,
   findDirectChild,
   findDirectChildren,
   getOrCreateFirstChild,
+  getOrCreateOrderedChild,
   getWAttr,
   parseStylesContext,
+  removeDirectChildren,
   resolveStyleProp,
   setAlignment,
+  setIndent,
+  setSpacing,
+  setWAttr,
+  sortChildrenBySequence,
   type ResolvedStyleContext,
 } from "./ooxml";
 
 export type ParagraphAlign = "left" | "center" | "right" | "both";
+export type ParagraphRole = "body" | "h2" | "h3" | "caption";
 
 export interface SurgicalEdit {
   paragraphIndex: number;
-  action: "replace-text" | "delete" | "set-align";
+  action: "replace-text" | "delete" | "set-align" | "set-role";
   text?: string;
   align?: ParagraphAlign;
+  role?: ParagraphRole;
 }
 
 export interface EditableParagraphMeta {
   paragraphIndex: number;
   text: string;
   align: ParagraphAlign;
+  currentRole?: ParagraphRole;
   editable: boolean;
   deletable: boolean;
   lockReason?: string;
 }
 
 const VALID_ALIGNS = new Set<ParagraphAlign>(["left", "center", "right", "both"]);
+const VALID_ROLES = new Set<ParagraphRole>(["body", "h2", "h3", "caption"]);
 
 const SKIPPED_TEXT_CONTAINERS = new Set([
   "pPr",
@@ -208,6 +223,30 @@ async function loadDocumentPackage(docxBlob: Blob) {
   return { zip, doc, body, styleCtx };
 }
 
+function resolveCurrentRole(
+  p: Element,
+  text: string,
+  align: ParagraphAlign
+): ParagraphRole | undefined {
+  const pPr = findDirectChild(p, "pPr");
+  const pStyle = (getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "").toLowerCase();
+  const ol = getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val");
+
+  if (pStyle === "heading1" || pStyle === "heading4" || pStyle === "heading5" || ol === "0") {
+    return undefined;
+  }
+  if (pStyle === "heading2" || ol === "1") return "h2";
+  if (pStyle === "heading3" || ol === "2") return "h3";
+  if (
+    pStyle === "caption" ||
+    (align === "center" &&
+      /^(?:Tabel|Table|Gambar|Figure|Bagan|Grafik|Lampiran)\s+\d/i.test(text.trim()))
+  ) {
+    return "caption";
+  }
+  return "body";
+}
+
 /**
  * Menginspeksi seluruh paragraf direct child <w:body>/<w:p> beserta kunci keamanan edit.
  */
@@ -220,10 +259,14 @@ export async function inspectEditableParagraphs(
   return paragraphs.map((p, paragraphIndex) => {
     const lockReason = getParagraphLockReason(p);
     const editable = lockReason === undefined;
+    const text = extractVisibleEditableText(p);
+    const align = resolveParagraphAlign(p, styleCtx);
+    const currentRole = resolveCurrentRole(p, text, align);
     return {
       paragraphIndex,
-      text: extractVisibleEditableText(p),
-      align: resolveParagraphAlign(p, styleCtx),
+      text,
+      align,
+      ...(currentRole ? { currentRole } : {}),
       editable,
       deletable: editable,
       ...(lockReason ? { lockReason } : {}),
@@ -236,7 +279,8 @@ export async function inspectEditableParagraphs(
  */
 export async function applySurgicalEdit(
   docxBlob: Blob,
-  edit: SurgicalEdit
+  edit: SurgicalEdit,
+  rule?: FormatRule
 ): Promise<Blob> {
   const { zip, doc, body } = await loadDocumentPackage(docxBlob);
   const paragraphs = findDirectChildren(body, "p");
@@ -324,6 +368,108 @@ export async function applySurgicalEdit(
     }
     const pPr = getOrCreateFirstChild(doc, targetP, "pPr");
     setAlignment(doc, pPr, edit.align);
+    sortChildrenBySequence(pPr, PPR_SEQUENCE);
+  } else if (edit.action === "set-role") {
+    if (!edit.role || !VALID_ROLES.has(edit.role)) {
+      throw new Error("Peran blok paragraf tidak valid.");
+    }
+    const pPr = getOrCreateFirstChild(doc, targetP, "pPr");
+    const prevPStyle = getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "";
+    const wasHeading =
+      /^(?:heading|judul)/i.test(prevPStyle) ||
+      findDirectChild(pPr, "outlineLvl") !== null;
+
+    const font = rule?.fontFamily ?? "Times New Roman";
+    const bodyPt = rule?.fontSizePt ?? 12;
+    const bodyHalfPt = Math.round(bodyPt * 2);
+    const lineSpacing = rule?.lineSpacing ?? 1.5;
+    const lineTwip = Math.round(lineSpacing * 240);
+    const spaceAfterTwip = Math.round((rule?.spaceAfterPt ?? 6) * 20);
+    const firstLineTwip = cmToTwip(rule?.firstLineIndentCm ?? 1.0);
+    const h2HalfPt = Math.round((rule?.headings.h2Pt ?? bodyPt) * 2);
+    const h3HalfPt = Math.round((rule?.headings.h3Pt ?? bodyPt) * 2);
+    const bodyAlign = rule?.justifyBody === false ? "left" : "both";
+
+    if (edit.role === "body") {
+      clearHeadingStyle(pPr);
+      const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(ps, "val", "Normal");
+      removeDirectChildren(pPr, "keepNext");
+      if (wasHeading) {
+        removeDirectChildren(pPr, "numPr");
+      }
+      setAlignment(doc, pPr, bodyAlign);
+      setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
+      setIndent(doc, pPr, { left: 0, firstLine: firstLineTwip });
+      applyRunFormatting(doc, targetP, {
+        font,
+        sizeHalfPt: bodyHalfPt,
+        color: "000000",
+        bold: false,
+        caps: false,
+      });
+    } else if (edit.role === "h2") {
+      const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(ps, "val", "Heading2");
+      const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "1");
+      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      setAlignment(doc, pPr, "left");
+      setSpacing(doc, pPr, lineTwip, 200, 120);
+      if (!findDirectChild(pPr, "numPr")) {
+        setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      }
+      applyRunFormatting(doc, targetP, {
+        font,
+        sizeHalfPt: h2HalfPt,
+        color: "000000",
+        bold: true,
+        italic: false,
+        caps: false,
+      });
+    } else if (edit.role === "h3") {
+      const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(ps, "val", "Heading3");
+      const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "2");
+      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      setAlignment(doc, pPr, "left");
+      setSpacing(doc, pPr, lineTwip, 140, 80);
+      if (!findDirectChild(pPr, "numPr")) {
+        setIndent(doc, pPr, {
+          left: rule?.headings.indentSubheadings ? 340 : 0,
+          firstLine: 0,
+        });
+      }
+      applyRunFormatting(doc, targetP, {
+        font,
+        sizeHalfPt: h3HalfPt,
+        color: "000000",
+        bold: true,
+        italic: Boolean(rule?.headings.h3Italic),
+        caps: false,
+      });
+    } else {
+      // caption
+      clearHeadingStyle(pPr);
+      if (wasHeading) {
+        removeDirectChildren(pPr, "numPr");
+      }
+      removeDirectChildren(pPr, "keepNext");
+      const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(ps, "val", "Caption");
+      setAlignment(doc, pPr, "center");
+      setSpacing(doc, pPr, 240, 80, 80);
+      setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      applyRunFormatting(doc, targetP, {
+        font,
+        sizeHalfPt: bodyHalfPt,
+        color: "000000",
+        caps: false,
+      });
+    }
+
+    sortChildrenBySequence(pPr, PPR_SEQUENCE);
   } else {
     throw new Error("Aksi edit tidak dikenali.");
   }

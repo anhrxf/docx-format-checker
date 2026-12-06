@@ -35,6 +35,7 @@ export default function RootLayout({
     <html lang="id">
       <body className={`${inter.className} bg-slate-50 text-slate-900 antialiased`}>
         {children}
+        {/* Opsional Vercel Analytics: setelah menginstal @vercel/analytics, import Analytics lalu render <Analytics /> */}
       </body>
     </html>
   );

@@ -12,15 +12,29 @@ import {
   Download,
   FileDown,
   Printer,
+  Sparkles,
+  CheckCircle2,
+  MessageSquareWarning,
+  Copy,
+  Check,
+  ExternalLink,
 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx } from "@/lib/docxEngine";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
+import {
+  auditCitationsAndBibliography,
+  detectTemplatePlaceholders,
+  type CitationAuditResult,
+  type PlaceholderFinding,
+} from "@/lib/docxQualityChecks";
+import { generateSampleMessyReportFile } from "@/lib/sampleDocxGenerator";
 import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
 import { AuditResultCard } from "@/components/AuditResultCard";
+import { QualityDiagnosticsCard } from "@/components/QualityDiagnosticsCard";
 import { DocxPreview } from "@/components/DocxPreview";
 
 type ResultTab = "audit" | "preview";
@@ -56,56 +70,95 @@ export default function HomePage() {
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
   const [fixedDone, setFixedDone] = useState(false);
+  const [sampleLoading, setSampleLoading] = useState(false);
+  const [placeholders, setPlaceholders] = useState<PlaceholderFinding[]>([]);
+  const [citationAudit, setCitationAudit] = useState<CitationAuditResult | null>(null);
+  const [qualityLoading, setQualityLoading] = useState(false);
+  const [focusParagraphRequest, setFocusParagraphRequest] = useState<{
+    paragraphIndex: number;
+    nonce: number;
+  } | null>(null);
+  const [showWordChecklist, setShowWordChecklist] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackCopied, setFeedbackCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!previewFullscreen) return;
+    if (!previewFullscreen && !feedbackOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPreviewFullscreen(false);
+      if (event.key === "Escape") {
+        setPreviewFullscreen(false);
+        setFeedbackOpen(false);
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [previewFullscreen]);
+  }, [previewFullscreen, feedbackOpen]);
 
   const clearFixedPreview = () => {
     setFixedBlob(null);
     setEditHistory([]);
     setRedoHistory([]);
     setFixedDone(false);
+    setShowWordChecklist(false);
+    setFocusParagraphRequest(null);
     setPdfProgress(null);
     setResultTab("audit");
     setPreviewFullscreen(false);
   };
 
+  const runQualityChecks = async (targetBlob: Blob) => {
+    setQualityLoading(true);
+    try {
+      const [ph, ca] = await Promise.all([
+        detectTemplatePlaceholders(targetBlob),
+        auditCitationsAndBibliography(targetBlob),
+      ]);
+      setPlaceholders(ph);
+      setCitationAudit(ca);
+    } catch {
+      // Abaikan error analisis kualitas sekunder agar audit utama tetap berjalan
+    } finally {
+      setQualityLoading(false);
+    }
+  };
+
   const handleApplySurgicalEdit = async (edit: SurgicalEdit) => {
-    if (!fixedBlob) return;
-    const nextBlob = await applySurgicalEdit(fixedBlob, edit);
-    setEditHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    const baseBlob = fixedBlob ?? file;
+    if (!baseBlob) return;
+    const nextBlob = await applySurgicalEdit(baseBlob, edit, rule);
+    setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
     setRedoHistory([]);
     setFixedBlob(nextBlob);
+    void runQualityChecks(nextBlob);
   };
 
   const handleUndoEdit = () => {
-    if (editHistory.length === 0 || !fixedBlob) return;
+    const currentBlob = fixedBlob ?? file;
+    if (editHistory.length === 0 || !currentBlob) return;
     const previousBlob = editHistory[editHistory.length - 1];
     setEditHistory((prev) => prev.slice(0, -1));
-    setRedoHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    setRedoHistory((prev) => [...prev.slice(-14), currentBlob]);
     setFixedBlob(previousBlob);
+    void runQualityChecks(previousBlob);
   };
 
   const handleRedoEdit = () => {
-    if (redoHistory.length === 0 || !fixedBlob) return;
+    const currentBlob = fixedBlob ?? file;
+    if (redoHistory.length === 0 || !currentBlob) return;
     const nextBlob = redoHistory[redoHistory.length - 1];
     setRedoHistory((prev) => prev.slice(0, -1));
-    setEditHistory((prev) => [...prev.slice(-14), fixedBlob]);
+    setEditHistory((prev) => [...prev.slice(-14), currentBlob]);
     setFixedBlob(nextBlob);
+    void runQualityChecks(nextBlob);
   };
 
   const runAudit = async (targetFile: File, targetRule: FormatRule) => {
     setLoading(true);
     setError(null);
+    void runQualityChecks(targetFile);
     try {
       const res = await auditDocx(targetFile, targetRule);
       setReport(res);
@@ -252,9 +305,34 @@ export default function HomePage() {
     runAudit(picked, rule);
   };
 
+  const handleLoadDemoReport = async () => {
+    if (isAwaitingTemplate || loading || sampleLoading) return;
+    setSampleLoading(true);
+    setError(null);
+    try {
+      const sampleFile = await generateSampleMessyReportFile();
+      handleFilePick(sampleFile);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Gagal membuat dokumen contoh."
+      );
+    } finally {
+      setSampleLoading(false);
+    }
+  };
+
+  const handleJumpToParagraph = (paragraphIndex: number) => {
+    setResultTab("preview");
+    setFocusParagraphRequest((prev) => ({
+      paragraphIndex,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  };
+
   const handleDownloadFixedDocx = () => {
     if (!fixedBlob || !file) return;
     triggerDocxDownload(fixedBlob, `${getCleanDocxBaseName(file.name)}_rapi.docx`);
+    setShowWordChecklist(true);
   };
 
   const handleDownloadPdf = async () => {
@@ -304,6 +382,7 @@ export default function HomePage() {
       setFixedBlob(blob);
       setFixedDone(true);
       setResultTab("preview");
+      void runQualityChecks(blob);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
     } finally {
@@ -315,9 +394,64 @@ export default function HomePage() {
     clearFixedPreview();
     setFile(null);
     setReport(null);
+    setPlaceholders([]);
+    setCitationAudit(null);
+    setFeedbackOpen(false);
     setError(null);
     setFixedDone(false);
     if (inputRef.current) inputRef.current.value = "";
+  };
+
+  const activeRuleModeLabel =
+    (ruleSourceTab === "template" && templateAnalysis) ||
+    rule.badge === "Dari Template"
+      ? (ruleSourceTab === "template"
+          ? autoCorrectTemplate
+          : rule.autoCorrectStructure ?? false)
+        ? "Ikuti Template · Auto-Correct"
+        : "Ikuti Template · Murni"
+      : "Preset Standar";
+
+  const buildTechnicalFeedbackPayload = () => {
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "Unknown";
+    const lines = [
+      `Aturan: ${rule.name} (${rule.id})`,
+      `Mode: ${activeRuleModeLabel}`,
+      `Skor Audit: ${
+        report ? `${report.score}% (${report.passedChecks}/${report.totalChecks})` : "-"
+      }`,
+      `Statistik Struktur: ${
+        report
+          ? `${report.stats.paragraphCount} paragraf, ${report.stats.sectionCount} section, ${report.stats.detectedPaper}`
+          : "-"
+      }`,
+      `Browser: ${ua}`,
+      "",
+      "Deskripsi masalah (isi di bawah, tanpa data rahasia):",
+    ];
+    return lines.join("\n");
+  };
+
+  const buildFeedbackHref = () => {
+    const subject = `[RapiLaporan] Laporan Hasil Aneh — ${rule.id}`;
+    const body = buildTechnicalFeedbackPayload();
+    const configuredUrl = process.env.NEXT_PUBLIC_FEEDBACK_URL?.trim();
+    if (configuredUrl) {
+      const sep = configuredUrl.includes("?") ? "&" : "?";
+      return `${configuredUrl}${sep}title=${encodeURIComponent(
+        subject
+      )}&body=${encodeURIComponent(body)}`;
+    }
+    return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(
+      body
+    )}`;
+  };
+
+  const handleCopyFeedbackMetadata = async () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    await navigator.clipboard.writeText(buildTechnicalFeedbackPayload()).catch(() => undefined);
+    setFeedbackCopied(true);
+    window.setTimeout(() => setFeedbackCopied(false), 2500);
   };
 
   const isAwaitingTemplate = ruleSourceTab === "template" && !templateAnalysis;
@@ -455,6 +589,34 @@ export default function HomePage() {
                   {error}
                 </p>
               )}
+
+              <div className="mt-3 space-y-2.5">
+                <button
+                  type="button"
+                  disabled={isAwaitingTemplate || loading || sampleLoading}
+                  onClick={handleLoadDemoReport}
+                  className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {sampleLoading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
+                      Menyiapkan dokumen contoh...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-4 w-4 text-indigo-700" aria-hidden="true" />
+                      Coba Pakai Dokumen Contoh
+                    </>
+                  )}
+                </button>
+
+                <p className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                  <span>
+                    100% diproses lokal di browser — dokumen tidak pernah dikirim atau disimpan ke server.
+                  </span>
+                </p>
+              </div>
             </div>
           </div>
 
@@ -467,55 +629,77 @@ export default function HomePage() {
               </div>
             ) : report ? (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      aria-pressed={resultTab === "audit"}
+                      onClick={() => setResultTab("audit")}
+                      className={`min-h-11 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                        resultTab === "audit"
+                          ? "bg-slate-800 text-white"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      Hasil Audit
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={resultTab === "preview"}
+                      onClick={() => setResultTab("preview")}
+                      className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                        resultTab === "preview"
+                          ? "bg-slate-800 text-white"
+                          : "text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      Preview Dokumen
+                      {fixedBlob && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                          Siap
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
                   <button
                     type="button"
-                    aria-pressed={resultTab === "audit"}
-                    onClick={() => setResultTab("audit")}
-                    className={`min-h-11 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
-                      resultTab === "audit"
-                        ? "bg-slate-800 text-white"
-                        : "text-slate-700 hover:bg-slate-100"
-                    }`}
+                    onClick={() => {
+                      setFeedbackCopied(false);
+                      setFeedbackOpen(true);
+                    }}
+                    className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
                   >
-                    Hasil Audit
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={resultTab === "preview"}
-                    onClick={() => setResultTab("preview")}
-                    className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
-                      resultTab === "preview"
-                        ? "bg-slate-800 text-white"
-                        : "text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    Preview Dokumen
-                    {fixedBlob && (
-                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">
-                        Siap
-                      </span>
-                    )}
+                    <MessageSquareWarning className="h-3.5 w-3.5" aria-hidden="true" />
+                    Laporkan Hasil Aneh
                   </button>
                 </div>
 
                 {resultTab === "audit" ? (
-                  <AuditResultCard
-                    report={report}
-                    fixing={fixing}
-                    fixedDone={fixedDone}
-                    onAutoFix={handleAutoFix}
-                    modeLabel={
-                      (ruleSourceTab === "template" && templateAnalysis) ||
-                      rule.badge === "Dari Template"
-                        ? (ruleSourceTab === "template"
-                            ? autoCorrectTemplate
-                            : rule.autoCorrectStructure ?? false)
-                          ? "Ikuti Template · Auto-Correct"
-                          : "Ikuti Template · Murni"
-                        : undefined
-                    }
-                  />
+                  <div className="space-y-4">
+                    <AuditResultCard
+                      report={report}
+                      fixing={fixing}
+                      fixedDone={fixedDone}
+                      onAutoFix={handleAutoFix}
+                      modeLabel={
+                        (ruleSourceTab === "template" && templateAnalysis) ||
+                        rule.badge === "Dari Template"
+                          ? (ruleSourceTab === "template"
+                              ? autoCorrectTemplate
+                              : rule.autoCorrectStructure ?? false)
+                            ? "Ikuti Template · Auto-Correct"
+                            : "Ikuti Template · Murni"
+                          : undefined
+                      }
+                    />
+                    <QualityDiagnosticsCard
+                      placeholders={placeholders}
+                      citationAudit={citationAudit}
+                      loading={qualityLoading}
+                      onJumpToParagraph={handleJumpToParagraph}
+                    />
+                  </div>
                 ) : (
                   <div className="space-y-3">
                     {fixedBlob && (
@@ -559,6 +743,39 @@ export default function HomePage() {
                         </p>
                       </div>
                     )}
+
+                    {showWordChecklist && (
+                      <div
+                        role="status"
+                        className="flex items-start justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-950 shadow-xs"
+                      >
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" aria-hidden="true" />
+                          <div className="text-xs leading-relaxed sm:text-sm">
+                            <p className="font-bold text-emerald-950">
+                              1 Langkah Terakhir di Microsoft Word
+                            </p>
+                            <p className="mt-0.5 text-emerald-900">
+                              Buka file <code>.docx</code> hasil unduhan → tekan{" "}
+                              <strong>Ctrl + A</strong> lalu <strong>F9</strong> (Windows) atau{" "}
+                              <strong>Cmd + A</strong> → klik kanan → <strong>Update Field</strong>{" "}
+                              (Mac) agar nomor halaman di{" "}
+                              <strong>Daftar Isi, Daftar Tabel, dan Daftar Gambar</strong> otomatis
+                              menyesuaikan.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowWordChecklist(false)}
+                          aria-label="Tutup panduan Word"
+                          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-emerald-800 hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                        >
+                          <X className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+
                     <DocxPreview
                       fixedBlob={fixedBlob ?? file}
                       originalBlob={fixedBlob ? file : null}
@@ -568,13 +785,28 @@ export default function HomePage() {
                           : file?.name
                       }
                       onOpenFullscreen={() => setPreviewFullscreen(true)}
-                      canEdit={Boolean(fixedBlob)}
+                      canEdit={Boolean(fixedBlob ?? file)}
                       onApplyEdit={handleApplySurgicalEdit}
                       onUndoEdit={handleUndoEdit}
                       onRedoEdit={handleRedoEdit}
                       undoCount={editHistory.length}
                       redoCount={redoHistory.length}
+                      focusParagraphRequest={focusParagraphRequest}
                     />
+
+                    {(placeholders.length > 0 ||
+                      (citationAudit &&
+                        citationAudit.missingFromBibliography.length +
+                          citationAudit.uncitedInText.length +
+                          citationAudit.alphabeticalIssues.length >
+                          0)) && (
+                      <QualityDiagnosticsCard
+                        placeholders={placeholders}
+                        citationAudit={citationAudit}
+                        loading={qualityLoading}
+                        onJumpToParagraph={handleJumpToParagraph}
+                      />
+                    )}
                   </div>
                 )}
               </div>
@@ -627,13 +859,82 @@ export default function HomePage() {
             }
             onOpenFullscreen={() => setPreviewFullscreen(false)}
             isFullscreen
-            canEdit={Boolean(fixedBlob)}
+            canEdit={Boolean(fixedBlob ?? file)}
             onApplyEdit={handleApplySurgicalEdit}
             onUndoEdit={handleUndoEdit}
             onRedoEdit={handleRedoEdit}
             undoCount={editHistory.length}
             redoCount={redoHistory.length}
+            focusParagraphRequest={focusParagraphRequest}
           />
+        </div>
+      )}
+
+      {feedbackOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Laporkan hasil audit atau perapihan yang janggal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setFeedbackOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-lg">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Laporkan Hasil Aneh</h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Hanya metadata teknis di bawah ini yang disertakan — isi dokumen Anda tidak pernah dikirim.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFeedbackOpen(false)}
+                aria-label="Tutup dialog laporan"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <pre className="mt-3 max-h-48 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs whitespace-pre-wrap text-slate-800">
+              {buildTechnicalFeedbackPayload()}
+            </pre>
+
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleCopyFeedbackMetadata}
+                className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-sm font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              >
+                {feedbackCopied ? (
+                  <>
+                    <Check className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                    Tersalin
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                    Salin Metadata
+                  </>
+                )}
+              </button>
+              <a
+                href={buildFeedbackHref()}
+                target={process.env.NEXT_PUBLIC_FEEDBACK_URL ? "_blank" : undefined}
+                rel={
+                  process.env.NEXT_PUBLIC_FEEDBACK_URL
+                    ? "noopener noreferrer"
+                    : undefined
+                }
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-sm font-semibold text-white hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700"
+              >
+                <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                Kirim Laporan
+              </a>
+            </div>
+          </div>
         </div>
       )}
     </main>

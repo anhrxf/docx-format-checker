@@ -20,6 +20,7 @@ import {
   inspectEditableParagraphs,
   type EditableParagraphMeta,
   type ParagraphAlign,
+  type ParagraphRole,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import { fixDocxPreviewCounters } from "@/lib/pdfExporter";
@@ -36,6 +37,7 @@ interface DocxPreviewProps {
   onRedoEdit?: () => void;
   undoCount?: number;
   redoCount?: number;
+  focusParagraphRequest?: { paragraphIndex: number; nonce: number } | null;
 }
 
 type ZoomMode = "fit" | 50 | 75 | 100;
@@ -141,6 +143,7 @@ export function DocxPreview({
   onRedoEdit,
   undoCount = 0,
   redoCount = 0,
+  focusParagraphRequest = null,
 }: DocxPreviewProps) {
   const [showOriginal, setShowOriginal] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
@@ -163,6 +166,7 @@ export function DocxPreview({
   const applyScaleRef = useRef<() => void>(() => {});
   const pendingScrollRestoreRef = useRef<number | null>(null);
   const domToMetaRef = useRef<Map<HTMLParagraphElement, EditableParagraphMeta>>(new Map());
+  const selectedIdxRef = useRef<number | null>(null);
 
   const activeBlob = showOriginal && originalBlob ? originalBlob : fixedBlob;
   const isLoading = Boolean(activeBlob) && loading;
@@ -171,15 +175,34 @@ export function DocxPreview({
   // Bersihkan pilihan saat dokumen baru dimuat atau hak edit berubah nonaktif
   const [prevOriginalBlob, setPrevOriginalBlob] = useState<Blob | null>(originalBlob);
   const [prevCanEdit, setPrevCanEdit] = useState<boolean>(canEdit);
+  const [prevFocusNonce, setPrevFocusNonce] = useState<number | null>(
+    focusParagraphRequest?.nonce ?? null
+  );
+  const [pendingFocusIdx, setPendingFocusIdx] = useState<number | null>(
+    focusParagraphRequest ? focusParagraphRequest.paragraphIndex : null
+  );
+
   if (originalBlob !== prevOriginalBlob || (!canEdit && prevCanEdit)) {
     setPrevOriginalBlob(originalBlob);
     setPrevCanEdit(canEdit);
     setEditMode(false);
     setSelectedMeta(null);
+    setPendingFocusIdx(null);
     setLockNotice(null);
     setEditError(null);
   } else if (canEdit !== prevCanEdit) {
     setPrevCanEdit(canEdit);
+  }
+
+  if ((focusParagraphRequest?.nonce ?? null) !== prevFocusNonce) {
+    setPrevFocusNonce(focusParagraphRequest?.nonce ?? null);
+    if (focusParagraphRequest) {
+      setShowOriginal(false);
+      setEditMode(true);
+      setPendingFocusIdx(focusParagraphRequest.paragraphIndex);
+      setLockNotice(null);
+      setEditError(null);
+    }
   }
 
   useEffect(() => {
@@ -346,6 +369,40 @@ export function DocxPreview({
           domP.setAttribute("title", meta.lockReason ?? "Paragraf dilindungi");
         }
       }
+
+      if (pendingFocusIdx !== null) {
+        const targetMeta = metas.find((m) => m.paragraphIndex === pendingFocusIdx) ?? null;
+        const targetDom = renderContainer.querySelector<HTMLElement>(
+          `[data-surgical-idx="${pendingFocusIdx}"]`
+        );
+        if (targetDom) {
+          targetDom.scrollIntoView({ behavior: "smooth", block: "center" });
+          if (targetMeta?.editable) {
+            targetDom.setAttribute("data-surgical-selected", "true");
+          }
+        }
+        setPendingFocusIdx(null);
+        if (targetMeta) {
+          if (targetMeta.editable) {
+            setLockNotice(null);
+            setSelectedMeta(targetMeta);
+            setDraftText(targetMeta.text);
+          } else {
+            setSelectedMeta(null);
+            setLockNotice(
+              targetMeta.lockReason ?? "Paragraf ini dilindungi agar struktur dokumen tetap aman."
+            );
+          }
+        }
+      } else if (selectedIdxRef.current !== null) {
+        for (const el of Array.from(
+          renderContainer.querySelectorAll<HTMLElement>(
+            `[data-surgical-idx="${selectedIdxRef.current}"]`
+          )
+        )) {
+          el.setAttribute("data-surgical-selected", "true");
+        }
+      }
     };
 
     void bind();
@@ -353,10 +410,11 @@ export function DocxPreview({
     return () => {
       cancelled = true;
     };
-  }, [effectiveEditMode, activeBlob, renderVersion]);
+  }, [effectiveEditMode, activeBlob, renderVersion, pendingFocusIdx]);
 
   const selectedIdx = selectedMeta?.paragraphIndex ?? null;
   useEffect(() => {
+    selectedIdxRef.current = selectedIdx;
     const renderContainer = renderContainerRef.current;
     if (!renderContainer) return;
     for (const el of Array.from(renderContainer.querySelectorAll<HTMLElement>("[data-surgical-selected]"))) {
@@ -430,6 +488,17 @@ export function DocxPreview({
               ? { ...prev, align: edit.align! }
               : prev
           );
+        } else if (edit.action === "set-role" && edit.role) {
+          setSelectedMeta((prev) => {
+            if (!prev || prev.paragraphIndex !== edit.paragraphIndex) return prev;
+            const nextAlign: ParagraphAlign =
+              edit.role === "caption"
+                ? "center"
+                : edit.role === "h2" || edit.role === "h3"
+                  ? "left"
+                  : prev.align;
+            return { ...prev, currentRole: edit.role, align: nextAlign };
+          });
         }
       } catch (err) {
         pendingScrollRestoreRef.current = null;
@@ -460,6 +529,18 @@ export function DocxPreview({
         paragraphIndex: selectedMeta.paragraphIndex,
         action: "set-align",
         align,
+      },
+      false
+    );
+  };
+
+  const handleRoleChange = (role: ParagraphRole) => {
+    if (!selectedMeta) return;
+    void executeEdit(
+      {
+        paragraphIndex: selectedMeta.paragraphIndex,
+        action: "set-role",
+        role,
       },
       false
     );
@@ -749,27 +830,51 @@ export function DocxPreview({
               </span>
             </div>
 
-            <div className="flex items-center gap-1" role="group" aria-label="Perataan paragraf">
-              {alignOptions.map(({ value, label, Icon }) => {
-                const active = selectedMeta.align === value;
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    disabled={applying}
-                    aria-pressed={active}
-                    onClick={() => handleAlignQuick(value)}
-                    className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50 ${
-                      active
-                        ? "border-slate-800 bg-slate-800 text-white"
-                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                    {label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1" role="group" aria-label="Perataan paragraf">
+                {alignOptions.map(({ value, label, Icon }) => {
+                  const active = selectedMeta.align === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      disabled={applying}
+                      aria-pressed={active}
+                      onClick={() => handleAlignQuick(value)}
+                      className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50 ${
+                        active
+                          ? "border-slate-800 bg-slate-800 text-white"
+                          : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                <span>Peran:</span>
+                <select
+                  aria-label="Peran blok paragraf"
+                  disabled={applying}
+                  value={selectedMeta.currentRole ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value as ParagraphRole | "";
+                    if (val) handleRoleChange(val);
+                  }}
+                  className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base font-medium text-slate-800 focus:border-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-600/20 disabled:opacity-50"
+                >
+                  <option value="" disabled>
+                    Pilih peran...
+                  </option>
+                  <option value="body">Body</option>
+                  <option value="h2">Heading 2</option>
+                  <option value="h3">Heading 3</option>
+                  <option value="caption">Caption</option>
+                </select>
+              </label>
             </div>
           </div>
 
