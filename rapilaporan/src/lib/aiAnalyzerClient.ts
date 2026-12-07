@@ -762,6 +762,27 @@ export async function analyzeDocumentWithAi(
     const fallbackReasonParts: string[] = [];
     const exhaustedModels = new Set<string>();
     let preferredKeyIndex: number | undefined;
+    let configuredKeyCount = 1;
+    const advancePreferredKeyIndex = (
+      usedIdx: unknown,
+      reportedCount: unknown
+    ) => {
+      if (
+        typeof reportedCount === "number" &&
+        Number.isInteger(reportedCount) &&
+        reportedCount >= 1
+      ) {
+        configuredKeyCount = reportedCount;
+      }
+      if (
+        typeof usedIdx === "number" &&
+        Number.isInteger(usedIdx) &&
+        usedIdx >= 0
+      ) {
+        preferredKeyIndex =
+          configuredKeyCount > 1 ? (usedIdx + 1) % configuredKeyCount : usedIdx;
+      }
+    };
     const cooldownMs = options?.cooldownMs ?? QUOTA_COOLDOWN_MS;
     const overloadCooldownMs = Math.min(cooldownMs, OVERLOAD_COOLDOWN_MS);
     let quotaCooldownsUsed = 0;
@@ -850,13 +871,10 @@ export async function analyzeDocumentWithAi(
 
         const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
         mergeExhaustedModels(exhaustedModels, pass1Json?.exhaustedModels);
-        if (
-          typeof pass1Json?.activeKeyIndex === "number" &&
-          Number.isInteger(pass1Json.activeKeyIndex) &&
-          pass1Json.activeKeyIndex >= 0
-        ) {
-          preferredKeyIndex = pass1Json.activeKeyIndex;
-        }
+        advancePreferredKeyIndex(
+          pass1Json?.activeKeyIndex,
+          pass1Json?.keyCount
+        );
         requestedModel = readJsonModelField(pass1Json, "requestedModel");
         winningModel =
           readJsonModelField(pass1Json, "winningModel") ??
@@ -1012,21 +1030,17 @@ export async function analyzeDocumentWithAi(
       if (!requestedModel && batchRequested) {
         requestedModel = batchRequested;
       }
-      if (
-        typeof json?.activeKeyIndex === "number" &&
-        Number.isInteger(json.activeKeyIndex) &&
-        json.activeKeyIndex >= 0
-      ) {
-        preferredKeyIndex = json.activeKeyIndex;
-      }
+      advancePreferredKeyIndex(json?.activeKeyIndex, json?.keyCount);
       if (batchWinningModel) {
         winningModel = batchWinningModel;
         pass2PreferredModel = batchWinningModel;
       }
     };
 
-    const interBatchGapMs =
-      batches.length >= 5 ? PASS2_LARGE_DOC_GAP_MS : PASS2_BATCH_GAP_MS;
+    const getInterBatchGapMs = () =>
+      batches.length >= 5 && configuredKeyCount < 4
+        ? PASS2_LARGE_DOC_GAP_MS
+        : PASS2_BATCH_GAP_MS;
     let justFinishedCooldown = false;
 
     for (
@@ -1035,7 +1049,9 @@ export async function analyzeDocumentWithAi(
       idx++
     ) {
       if (idx > 0 && !justFinishedCooldown) {
-        await new Promise((resolve) => setTimeout(resolve, interBatchGapMs));
+        await new Promise((resolve) =>
+          setTimeout(resolve, getInterBatchGapMs())
+        );
       }
       justFinishedCooldown = false;
 
@@ -1113,6 +1129,10 @@ export async function analyzeDocumentWithAi(
           overloadCooldownsUsed < MAX_OVERLOAD_COOLDOWNS
         ) {
           overloadCooldownsUsed++;
+          if (configuredKeyCount > 1) {
+            preferredKeyIndex =
+              ((preferredKeyIndex ?? 0) + 1) % configuredKeyCount;
+          }
           await waitForQuotaCooldown(
             overloadCooldownMs,
             idx + 1,
@@ -1182,7 +1202,9 @@ export async function analyzeDocumentWithAi(
       for (let rIdx = 0; rIdx < failedTransientIndices.length; rIdx++) {
         const failedIdx = failedTransientIndices[rIdx];
         if (rIdx > 0) {
-          await new Promise((resolve) => setTimeout(resolve, interBatchGapMs));
+          await new Promise((resolve) =>
+            setTimeout(resolve, getInterBatchGapMs())
+          );
         }
         const retryResult = await executeBatchRequest(
           batches[failedIdx],

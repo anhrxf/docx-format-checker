@@ -15,7 +15,7 @@ const MAX_TOTAL_CHARS = 26_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 30;
+const RATE_LIMIT_MAX_REQUESTS = 45;
 
 const ipRequestLog = new Map<string, number[]>();
 
@@ -278,7 +278,7 @@ function sanitizeApiKeyToken(value: string): string {
 }
 
 type GeminiApiProvider = "vertex" | "ai-studio";
-const MAX_AQ_PROVIDER_CACHE = 64;
+const MAX_AQ_PROVIDER_CACHE = 128;
 const aqKeyProviderCache = new Map<string, GeminiApiProvider>();
 
 function resolveInitialProviderForKey(apiKey: string): GeminiApiProvider {
@@ -1131,7 +1131,7 @@ export async function POST(req: Request) {
       recordDiagnostic(pendingProviderDiag.entry, pendingProviderDiag.detail);
       pendingProviderDiag = null;
     };
-    const maxAttempts = Math.min(32, Math.max(6, apiKeys.length * 2 + 4));
+    const maxAttempts = Math.min(48, Math.max(6, apiKeys.length * 3 + 6));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const remainingMs = deadlineAt - Date.now();
@@ -1343,7 +1343,8 @@ export async function POST(req: Request) {
             break;
           }
 
-          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang hingga 2x (1500ms, 2500ms) sebelum pindah ke model cadangan.
+          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang hingga 2x (1500ms, 2500ms);
+          // bila ada beberapa API key, putar ke key berikutnya agar tidak menumpuk di satu key/proyek.
           if (
             status === 503 &&
             isLiteModel &&
@@ -1357,6 +1358,17 @@ export async function POST(req: Request) {
                 serverFullDetail
               );
               lite503Retries++;
+              if (apiKeys.length > 1) {
+                const nextKeyIdx = findNextAvailableKeyIndex(
+                  invalidKeyIndexes,
+                  apiKeys.length,
+                  currentKeyIdx
+                );
+                if (nextKeyIdx !== -1 && nextKeyIdx !== currentKeyIdx) {
+                  currentKeyIdx = nextKeyIdx;
+                  resetPerKeyAttemptState(currentKeyIdx);
+                }
+              }
               await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
               continue;
             }
@@ -1437,6 +1449,7 @@ export async function POST(req: Request) {
             modelUsed: model,
             winningModel: model,
             activeKeyIndex: currentKeyIdx,
+            keyCount: apiKeys.length,
             exhaustedModels: Array.from(exhaustedModels),
             batchesCompleted: 1,
             batchesTotal: 1,
@@ -1458,6 +1471,7 @@ export async function POST(req: Request) {
           modelUsed: model,
           winningModel: model,
           activeKeyIndex: currentKeyIdx,
+          keyCount: apiKeys.length,
           exhaustedModels: Array.from(exhaustedModels),
           batchesCompleted: 1,
           batchesTotal: 1,

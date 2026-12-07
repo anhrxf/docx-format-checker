@@ -6958,6 +6958,121 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         globalThis.fetch = prevFetchOv;
       }
     }
+
+    // Case J: Multi-Key Proactive Round-Robin Distribution + 503 Key Rotation (GEMINI_API_KEYS with multiple keys)
+    {
+      const prevKeyJ = process.env.GEMINI_API_KEY;
+      const prevKeysJ = process.env.GEMINI_API_KEYS;
+      const prevModelJ = process.env.GEMINI_MODEL;
+      const prevFetchJ = globalThis.fetch;
+      try {
+        // 1. Server-level 503 rotation when >=2 keys exist: Key #1 gets 503 -> rotates to Key #2 -> 200 (activeKeyIndex=1, keyCount=2)
+        process.env.GEMINI_API_KEYS = "AIzaPoolKeyOne11111, AIzaPoolKeyTwo22222";
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.GEMINI_MODEL;
+
+        const pool503KeysUsed = [];
+        globalThis.fetch = async (_url, init) => {
+          const usedKey = init?.headers?.["x-goog-api-key"] ?? "";
+          pool503KeysUsed.push(usedKey);
+          if (usedKey === "AIzaPoolKeyOne11111") {
+            return new Response(
+              JSON.stringify({ error: { status: "UNAVAILABLE", message: "High demand on key 1" } }),
+              { status: 503 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }], editorialWarnings: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const resPool503 = await aiAnalyzePost(
+          new Request("http://localhost/api/ai-analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.20" },
+            body: JSON.stringify({
+              mode: "pass2-audit",
+              paragraphs: [{ index: 0, text: "Uji rotasi 503 multi key.", localRole: "body" }],
+            }),
+          })
+        );
+        assert.equal(resPool503.status, 200);
+        const jsonPool503 = await resPool503.json();
+        assert.deepEqual(pool503KeysUsed, ["AIzaPoolKeyOne11111", "AIzaPoolKeyTwo22222"]);
+        assert.equal(jsonPool503.activeKeyIndex, 1);
+        assert.equal(jsonPool503.keyCount, 2);
+
+        // 2. Client-level proactive round-robin across 4+ keys: Pass 1 -> key#0, Pass 2 batches -> key#1, key#2, key#3, key#0
+        const rrZip = new JSZip();
+        rrZip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`);
+        rrZip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+        rrZip.file("word/styles.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
+        const rrParts = [`<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`, `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`];
+        for (let i = 0; i < 420; i++) {
+          rrParts.push(`<w:p><w:r><w:t>Paragraf uji distribusi key ke-${i + 1} pada dokumen.</w:t></w:r></w:p>`);
+        }
+        rrZip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${rrParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`);
+        const rrFile = new File([await rrZip.generateAsync({ type: "nodebuffer" })], "rr-4keys.docx", { type: DOCX_MIME });
+        const rrBlocks = await classifyDocxBlocksForAnalysis(rrFile, idSkripsiRule);
+
+        const rrKeyHistory = [];
+        globalThis.fetch = async (_url, init) => {
+          const payload = JSON.parse(String(init?.body ?? "{}"));
+          const sentKeyIdx = typeof payload.preferredKeyIndex === "number" ? payload.preferredKeyIndex : 0;
+          rrKeyHistory.push({ mode: payload.mode, keyIdx: sentKeyIdx });
+          if (payload.mode === "pass1-map") {
+            return new Response(
+              JSON.stringify({
+                documentMap: { documentLanguage: "id", coverRange: [0, 0], frontMatterRange: null, tocRange: null, bab1StartIndex: 1, bibliographyHeadingIndex: null, appendixHeadingIndex: null, chapterIndices: [1], detectedProperNouns: [] },
+                requestedModel: "gemini-3.5-flash-lite",
+                modelUsed: "gemini-3.5-flash-lite",
+                winningModel: "gemini-3.5-flash-lite",
+                activeKeyIndex: sentKeyIdx,
+                keyCount: 4,
+                fallbackOccurred: false,
+                source: "ai",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              documentLanguage: "id",
+              detectedProperNouns: [],
+              bab1StartIndex: 1,
+              paragraphDecisions: [],
+              editorialWarnings: [],
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              activeKeyIndex: sentKeyIdx,
+              keyCount: 4,
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const rrRes = await analyzeDocumentWithAi(rrFile, rrBlocks, undefined, idSkripsiRule);
+        assert.equal(rrRes.source, "ai");
+        assert.equal(rrRes.batchesCompleted, rrRes.batchesTotal);
+        assert.deepEqual(
+          rrKeyHistory.map((h) => h.keyIdx),
+          [0, 1, 2, 3, 0, 1],
+          `Proactive round-robin must spread Pass 1 + 5 Pass 2 batches cleanly across 4 keys; got ${JSON.stringify(rrKeyHistory)}`
+        );
+      } finally {
+        globalThis.fetch = prevFetchJ;
+        if (prevKeyJ === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevKeyJ;
+        if (prevKeysJ === undefined) delete process.env.GEMINI_API_KEYS;
+        else process.env.GEMINI_API_KEYS = prevKeysJ;
+        if (prevModelJ === undefined) delete process.env.GEMINI_MODEL;
+        else process.env.GEMINI_MODEL = prevModelJ;
+      }
+    }
   }
 }
 
