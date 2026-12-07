@@ -490,8 +490,15 @@ export default function HomePage() {
         const aiAnalysis = await analyzeDocumentWithAi(
           file,
           blocks,
-          ({ currentBatch, totalBatches, phase }) => {
-            if (phase === "mapping" || currentBatch === 0) {
+          ({ currentBatch, totalBatches, phase, message }: {
+            currentBatch: number;
+            totalBatches: number;
+            phase?: "mapping" | "auditing" | "cooldown";
+            message?: string;
+          }) => {
+            if (message) {
+              setFixingLabel(message);
+            } else if (phase === "mapping" || currentBatch === 0) {
               setFixingLabel("Memetakan struktur & gaya dokumen (Pass 1)...");
             } else {
               setFixingLabel(

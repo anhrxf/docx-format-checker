@@ -9,9 +9,9 @@ import {
 
 export const maxDuration = 60;
 
-const MAX_PARAGRAPHS = 80;
+const MAX_PARAGRAPHS = 95;
 const MAX_OUTLINE_PARAGRAPHS = 180;
-const MAX_TOTAL_CHARS = 25_000;
+const MAX_TOTAL_CHARS = 26_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -268,8 +268,8 @@ const FALLBACK_MODEL_CHAIN = [
 ] as const;
 const TOTAL_SERVER_BUDGET_MS = 50_000;
 const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
-const PASS2_PRIMARY_TIMEOUT_MS = 22_000;
-const LITE_TIMEOUT_MS = 18_000;
+const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
+const LITE_TIMEOUT_MS = 15_000;
 
 function resolveGeminiApiKeys(): string[] {
   const rawCombined = [
@@ -692,7 +692,9 @@ export async function POST(req: Request) {
     parsedBody && typeof parsedBody === "object"
       ? (parsedBody as Record<string, unknown>)
       : {};
-  const mode = bodyObj.mode === "pass1-map" ? "pass1-map" : "pass2-audit";
+  const rawMode = typeof bodyObj.mode === "string" ? bodyObj.mode.trim() : "";
+  const mode =
+    rawMode === "pass1-map" || rawMode === "pass1" ? "pass1-map" : "pass2-audit";
   const rawInputList =
     mode === "pass1-map"
       ? bodyObj.outline ?? bodyObj.paragraphs

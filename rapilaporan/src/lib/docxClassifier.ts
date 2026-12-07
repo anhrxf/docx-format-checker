@@ -258,11 +258,20 @@ function getCustomNumberedHeadingLevel(
   return 0;
 }
 
-const MONOSPACE_FONT_RE =
+export const MONOSPACE_FONT_RE =
   /consolas|courier|menlo|monaco|fira\s*code|jetbrains\s*mono|lucida\s*console|dejavu\s*sans\s*mono|source\s*code/i;
 const CODE_STYLE_RE = /code|source|listing|preformatted|verbatim/i;
 const CODE_LINE_RE =
   /^(?:--|\/\/|\/\*|\*\/|[)}];?$|#\s|CREATE\s+(?:DATABASE|TABLE|TRIGGER|VIEW|INDEX)\b|DROP\b|USE\s+\w+\s*;|ALTER\s+TABLE\b|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|SELECT\b|FROM\s+\w+|WHERE\b|(?:LEFT|RIGHT|INNER|OUTER)?\s*JOIN\b|GROUP\s+BY\b|ORDER\s+BY\b|HAVING\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|UNIQUE\s+KEY\b|CONSTRAINT\b|REFERENCES\s+\w+|BEGIN\s*$|END(?:\s+IF)?\s*(?:;|\/\/)?$|DECLARE\b|IF\s+[\w_.]+\s*[<>=]|ELSE\b|END\s+IF\b|CASE\b|WHEN\b|VALUES\s*\(|SIGNAL\s+SQLSTATE|START\s+TRANSACTION\s*;|COMMIT\s*;|ROLLBACK\s*;|DELIMITER\b|CHECK\s*\(|FOR\s+EACH\s+ROW\b)|[;{}]\s*$|\b(?:INT|TINYINT|BIGINT|VARCHAR|CHAR|DECIMAL|NUMERIC|DATE|DATETIME|TIMESTAMP|ENUM|BOOLEAN)\s*(?:\(|UNSIGNED|NOT\s+NULL|NULL)\b|\bENGINE\s*=|^\([^)]+\)\s*[,;]?$/i;
+
+const STRICT_UNSHADED_CODE_LINE_RE =
+  /^(?:--\s*(?:={2,}|-{2,}|\S)|\/\/\s*\S|\/\*|\*\/|[{}()\[\]];?\s*$|BEGIN\s*;?\s*$|END(?:\s+IF)?\s*;?\s*$|CREATE\s+(?:OR\s+REPLACE\s+)?(?:DATABASE|SCHEMA|TABLE|TRIGGER|VIEW|INDEX|PROCEDURE|FUNCTION)\b|DROP\s+(?:DATABASE|SCHEMA|TABLE|TRIGGER|VIEW|INDEX)\b|USE\s+[`"]?[a-z_][a-z0-9_]*[`"]?\s*;?\s*$|ALTER\s+TABLE\b|INSERT\s+INTO\b|UPDATE\s+[`"]?[a-z_][a-z0-9_]*[`"]?\s+SET\b|DELETE\s+FROM\b|SELECT\s+(?:\*|[a-z0-9_.,`"\s()*]+)\s+FROM\b|CONSTRAINT\s+[`"]?[a-z0-9_]+[`"]?\b|PRIMARY\s+KEY\s*\(|FOREIGN\s+KEY\s*\(|UNIQUE\s+KEY\b|VALUES\s*\(|SIGNAL\s+SQLSTATE\b|DELIMITER\b)|^[`"]?[a-z_][a-z0-9_]*[`"]?\s+(?:INT|TINYINT|BIGINT|SMALLINT|VARCHAR|CHAR|TEXT|DECIMAL|NUMERIC|DATETIME|TIMESTAMP|BOOLEAN|ENUM|FLOAT|DOUBLE)\s*(?:\(|NOT\s+NULL|UNSIGNED|AUTO_INCREMENT|PRIMARY\s+KEY|DEFAULT)|^(?:const|let|var|function|async\s+function|class|interface|type|import|export|def|public|private|protected)\s+[^\n.]{1,140}[;{:)]\s*$|^(?:if|else\s+if|for|while|switch|catch)\s*\([^)\n]+\)\s*\{\s*$|^}\s*(?:else|catch|finally)\b.*\{\s*$|^[`"\w$.\[\]]+\s*(?:=|:=|\+=|-=)\s*[^.!?\n]+;\s*$|^[a-z_][\w.]*\([^)\n]*\)\s*[;{]\s*$/i;
+
+export function isStandaloneCodeOrSqlText(txt: string): boolean {
+  const clean = txt.trim();
+  if (!clean) return false;
+  return STRICT_UNSHADED_CODE_LINE_RE.test(clean);
+}
 
 function getParagraphShadingFill(pPr: Element | null): string {
   if (!pPr) return "";
@@ -272,6 +281,49 @@ function getParagraphShadingFill(pPr: Element | null): string {
     return "";
   }
   return fill;
+}
+
+export function getParagraphDominantMonospaceFont(
+  el: Element,
+  pPr: Element | null,
+  pStyleVal: string,
+  styleCtx?: ResolvedStyleContext
+): string | null {
+  const pRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  const pRFonts = pRPr ? findDirectChild(pRPr, "rFonts") : null;
+  const pStyleFont = styleCtx ? resolveStyleProp(styleCtx, pStyleVal, "font") : undefined;
+  const paraDefaultFont =
+    getWAttr(pRFonts, "ascii") ??
+    getWAttr(pRFonts, "hAnsi") ??
+    getWAttr(pRFonts, "cs") ??
+    pStyleFont ??
+    "";
+
+  const runs = getParagraphVisibleRuns(el).filter(
+    (r) => getRunText(r).trim().length > 0
+  );
+  if (runs.length === 0) {
+    return MONOSPACE_FONT_RE.test(paraDefaultFont) ? paraDefaultFont : null;
+  }
+  let monoChars = 0;
+  let totalChars = 0;
+  let firstMonoFont: string | null = null;
+  for (const r of runs) {
+    const t = getRunText(r).trim();
+    const rPr = findDirectChild(r, "rPr");
+    const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+    const fontName =
+      getWAttr(rf, "ascii") ??
+      getWAttr(rf, "hAnsi") ??
+      getWAttr(rf, "cs") ??
+      paraDefaultFont;
+    totalChars += t.length;
+    if (MONOSPACE_FONT_RE.test(fontName)) {
+      monoChars += t.length;
+      if (!firstMonoFont) firstMonoFont = fontName;
+    }
+  }
+  return totalChars > 0 && monoChars >= totalChars * 0.7 ? firstMonoFont : null;
 }
 
 function isCodeParagraph(
@@ -295,33 +347,20 @@ function isCodeParagraph(
     return false;
   }
 
-  const runs = getParagraphVisibleRuns(el).filter(
-    (r) => getRunText(r).trim().length > 0
-  );
-  if (runs.length > 0) {
-    let monoChars = 0;
-    let totalChars = 0;
-    for (const r of runs) {
-      const t = getRunText(r).trim();
-      const rPr = findDirectChild(r, "rPr");
-      const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
-      const fontName =
-        getWAttr(rf, "ascii") ??
-        getWAttr(rf, "hAnsi") ??
-        resolveStyleProp(styleCtx, pStyleVal, "font") ??
-        "";
-      totalChars += t.length;
-      if (MONOSPACE_FONT_RE.test(fontName)) monoChars += t.length;
-    }
-    if (totalChars > 0 && monoChars >= totalChars * 0.7) {
-      return true;
-    }
+  if (getParagraphDominantMonospaceFont(el, pPr, pStyleVal, styleCtx) !== null) {
+    return true;
+  }
+
+  if (isStandaloneCodeOrSqlText(txt)) {
+    return true;
   }
 
   const shdFill = getParagraphShadingFill(pPr);
   if (shdFill) {
     if (CODE_LINE_RE.test(txt)) return true;
     if (prevWasCode) return true;
+  } else if (prevWasCode && CODE_LINE_RE.test(txt)) {
+    return true;
   }
   return false;
 }
@@ -392,7 +431,7 @@ const TITLE_CASE_H1_WORDS = new Set([
   "bibliography",
 ]);
 
-const TOC_DOTS_RE = /\.{3,}\s*([ivxlcdm]+|\d+)\s*$/i;
+const TOC_DOTS_RE = /(?:\.{3,}|(?:\.\s){3,})\s*(?:[ivxlcdm]+|\d+)?\s*$/i;
 const TOC_TAB_PAGE_RE = /\t\s*([ivxlcdm]+|\d+)\s*$/i;
 
 const SIGNATURE_DATE_MONTH_RE =
@@ -472,6 +511,11 @@ function isTocLine(
   inTocBlock: boolean
 ): boolean {
   if (/^toc\d*$/i.test(pStyleVal) || /daftar\s*isi/i.test(pStyleVal)) return true;
+  const fldSimples = p.getElementsByTagNameNS(W_NS, "fldSimple");
+  for (let i = 0; i < fldSimples.length; i++) {
+    const instr = getWAttr(fldSimples[i], "instr") ?? "";
+    if (/\b(?:TOC|PAGEREF|HYPERLINK\s+\\l)\b/i.test(instr)) return true;
+  }
   const instrs = p.getElementsByTagNameNS(
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "instrText"
@@ -985,8 +1029,16 @@ export function classifyDocumentBlocks(
     }
     protectedEmptyStreak = 0;
 
-    // Persamaan matematika bernomor singkat (mis. <m:oMath> + "(1)")
-    if (hasMath && txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) {
+    // Persamaan matematika (<m:oMathPara> atau <m:oMath> bernomor/pendek)
+    if (
+      hasMath &&
+      (el.getElementsByTagNameNS(
+        "http://schemas.openxmlformats.org/officeDocument/2006/math",
+        "oMathPara"
+      ).length > 0 ||
+        (txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) ||
+        /^\s*\(?(?:persamaan|equation|eq\.?)?\s*[\d.]+\)?\s*$/i.test(txt))
+    ) {
       push("equation");
       continue;
     }

@@ -2465,10 +2465,10 @@ async function verifyHybridAiMode() {
       "Indonesian words (tanggal, Motto, Pendamping, pelanggan, anggaran, tunggal, massal, daring, saling) must yield 0 foreign spans in Local Mode"
     );
 
-    // B. Route Handler: 413 on oversized paragraph count (> 80) and oversized chars (> 25,000)
+    // B. Route Handler: 413 on oversized paragraph count (> 95) and oversized chars (> 26,000)
     process.env.GEMINI_API_KEY = "dummy-test-key";
     process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
-    const tooMany = Array.from({ length: 81 }, (_, idx) => ({
+    const tooMany = Array.from({ length: 96 }, (_, idx) => ({
       index: idx,
       text: "Paragraf uji.",
       localRole: "body",
@@ -2480,7 +2480,7 @@ async function verifyHybridAiMode() {
         body: JSON.stringify({ paragraphs: tooMany }),
       })
     );
-    assert.equal(res413Count.status, 413, `Expected 413 for 81 paragraphs, got ${res413Count.status}`);
+    assert.equal(res413Count.status, 413, `Expected 413 for 96 paragraphs, got ${res413Count.status}`);
 
     const tooLongTotal = Array.from({ length: 20 }, (_, idx) => ({
       index: idx,
@@ -4427,6 +4427,45 @@ async function verifyTwoPassAiAndVerifier() {
     // When GEMINI_MODEL=gemini-3.7-flash: Pass 1 tries 3.7-flash (timeout -> immediately switches to 3.5-flash-lite),
     // and Pass 2 batches pack 71 paragraphs cleanly into 2 adaptive batches (<=65 each) directly on gemini-3.5-flash-lite with ZERO 3.7-flash wait!
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
+    // 3. End-to-end Hybrid 2-Model Routing + Pass 1 10s Timeout recovery + Adaptive -lite batching (<=90) + Partial Batch Resilience (1/2):
+    // Build a 108-paragraph variant so adaptive -lite (<=90/batch) produces 2 batches cleanly (0..89, 90..).
+    const partialBodyParts = bodyParts.slice(0, -3);
+    for (let i = 60; i < 100; i++) {
+      partialBodyParts.push(
+        `<w:p><w:r><w:t>Paragraf pembuktian tambahan ke-${i + 1} menjaga konsistensi akademik.</w:t></w:r></w:p>`
+      );
+    }
+    partialBodyParts.push(
+      `<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>Brown, A. et al. (2023). Academic Methods.</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>`,
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`
+    );
+    const partialZip2Pass = new JSZip();
+    partialZip2Pass.file(
+      "[Content_Types].xml",
+      await zip2Pass.file("[Content_Types].xml").async("text")
+    );
+    partialZip2Pass.file(
+      "_rels/.rels",
+      await zip2Pass.file("_rels/.rels").async("text")
+    );
+    partialZip2Pass.file(
+      "word/styles.xml",
+      await zip2Pass.file("word/styles.xml").async("text")
+    );
+    partialZip2Pass.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${partialBodyParts.join("")}</w:body></w:document>`
+    );
+    const partialFile2Pass = new File(
+      [await partialZip2Pass.generateAsync({ type: "nodebuffer" })],
+      "twopass-partial.docx",
+      { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    );
+    const partialBlocks2Pass = await classifyDocxBlocksForAnalysis(partialFile2Pass, skripsiRule);
+
+    process.env.GEMINI_MODEL = "gemini-3.7-flash";
     let upstreamBatchCallIndex = 0;
     const upstreamBatchModelsByPhase = [];
     globalThis.fetch = async (url, init) => {
@@ -4456,15 +4495,15 @@ async function verifyTwoPassAiAndVerifier() {
         }
         return new Response(
           JSON.stringify({
-            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: [0, 2], frontMatterRange: [3, 6], tocRange: [5, 6], bab1StartIndex: 7, bibliographyHeadingIndex: 68, appendixHeadingIndex: 70, chapterIndices: [3, 5, 7, 68, 70], detectedProperNouns: [] }) }] } }],
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: [0, 2], frontMatterRange: [3, 6], tocRange: [5, 6], bab1StartIndex: 7, bibliographyHeadingIndex: 108, appendixHeadingIndex: 110, chapterIndices: [3, 5, 7, 108, 110], detectedProperNouns: [] }) }] } }],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
 
-      // Final batch (2nd adaptive Pass 2 batch on -lite, starting >= index 65) fails hard on all models to verify partial batch retention (1/2)!
+      // Final batch (2nd adaptive Pass 2 batch on -lite, starting >= index 90) fails hard on all models to verify partial batch retention (1/2)!
       const firstIdx = userJson.paragraphs?.[0]?.index ?? 0;
-      if (firstIdx >= 65) {
+      if (firstIdx >= 90) {
         return new Response(
           JSON.stringify({ error: { status: "INTERNAL", message: "Simulated partial batch outage" } }),
           { status: 500 }
@@ -4479,13 +4518,13 @@ async function verifyTwoPassAiAndVerifier() {
       );
     };
 
-    const partialRes = await analyzeDocumentWithAi(file2Pass, blocks2Pass, undefined, skripsiRule);
+    const partialRes = await analyzeDocumentWithAi(partialFile2Pass, partialBlocks2Pass, undefined, skripsiRule);
     delete process.env.GEMINI_MODEL;
     assert.equal(partialRes.source, "ai", "Partial batch failure must preserve AI results from successful batches instead of 0 heading/struktur fallback");
     assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite");
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
     assert.equal(partialRes.batchesCompleted, 1, `Expected 1/2 adaptive batches completed, got ${partialRes.batchesCompleted}`);
-    assert.equal(partialRes.batchesTotal, 2, `Expected adaptive -lite batchesTotal=2 for 71 paras, got ${partialRes.batchesTotal}`);
+    assert.equal(partialRes.batchesTotal, 2, `Expected adaptive -lite batchesTotal=2 for 110 paras, got ${partialRes.batchesTotal}`);
     assert.ok(partialRes.fallbackReason?.includes("gemini-3.7-flash: Timeout"), `Expected concise Timeout in fallbackReason, got ${partialRes.fallbackReason}`);
 
     const pass2SuccessCalls = upstreamBatchModelsByPhase.filter(
@@ -5283,7 +5322,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
       `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
     ];
-    for (let i = 0; i < 294; i++) {
+    for (let i = 0; i < 405; i++) {
       longParts.push(
         `<w:p><w:r><w:t>Paragraf isi ke-${i + 1} menggunakan tools dan framework akademik yang terukur.</w:t></w:r></w:p>`
       );
@@ -5293,12 +5332,12 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       "word/document.xml",
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${longParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
     );
-    const longFile = new File([await longZip.generateAsync({ type: "nodebuffer" })], "long-300.docx", { type: DOCX_MIME });
+    const longFile = new File([await longZip.generateAsync({ type: "nodebuffer" })], "long-410.docx", { type: DOCX_MIME });
     const longBlocks = await classifyDocxBlocksForAnalysis(longFile, idSkripsiRule);
 
     const prevFetchLong = globalThis.fetch;
     try {
-      // Case A: 300 paragraphs on gemini-3.5-flash-lite -> <= 6 Pass 2 batches + >= 1500ms RPM pacing
+      // Case A: 410 prose paragraphs on gemini-3.5-flash-lite -> 5 Pass 2 batches (<=90 each) + >=2000ms RPM pacing
       const pass2Lengths = [];
       const pass2Starts = [];
       globalThis.fetch = async (_url, init) => {
@@ -5312,9 +5351,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
                 frontMatterRange: [2, 3],
                 tocRange: [3, 3],
                 bab1StartIndex: 4,
-                bibliographyHeadingIndex: 299,
+                bibliographyHeadingIndex: 410,
                 appendixHeadingIndex: null,
-                chapterIndices: [2, 3, 4, 299],
+                chapterIndices: [2, 3, 4, 410],
                 detectedProperNouns: [],
               },
               requestedModel: "gemini-3.5-flash-lite",
@@ -5348,17 +5387,17 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       const res300 = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
       assert.ok(
         pass2Lengths.length >= 4 && pass2Lengths.length <= 6,
-        `300-paragraph doc on gemini-3.5-flash-lite must fit in <=6 Pass 2 batches (got ${pass2Lengths.length}: ${JSON.stringify(pass2Lengths)})`
+        `410-paragraph doc on gemini-3.5-flash-lite must fit in 4-6 Pass 2 batches (got ${pass2Lengths.length}: ${JSON.stringify(pass2Lengths)})`
       );
-      assert.equal(Math.max(...pass2Lengths) <= 65, true, `Each -lite batch must be <=65 paragraphs; got ${JSON.stringify(pass2Lengths)}`);
+      assert.equal(Math.max(...pass2Lengths) <= 90, true, `Each -lite batch must be <=90 paragraphs; got ${JSON.stringify(pass2Lengths)}`);
       assert.equal(res300.batchesCompleted, pass2Lengths.length);
       assert.equal(res300.batchesTotal, pass2Lengths.length);
       assert.ok(
-        pass2Starts[1] - pass2Starts[0] >= 1400,
-        `Large multi-batch doc (>4 batches) must pace >=1500ms between Pass 2 batches; got ${pass2Starts[1] - pass2Starts[0]}ms`
+        pass2Starts[1] - pass2Starts[0] >= 1900,
+        `Large multi-batch doc (>=5 batches) must pace >=2000ms between Pass 2 batches; got ${pass2Starts[1] - pass2Starts[0]}ms`
       );
 
-      // Case B: All-models 429 Quota Wall on Batch 2 MUST immediately break remaining Pass 2 batches and keep documentMap
+      // Case B: Persistent All-models 429 Quota Wall on Batch 2 MUST stop remaining Pass 2 batches after max cooldowns and keep documentMap
       let wallPass2Calls = 0;
       globalThis.fetch = async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? "{}"));
@@ -5371,9 +5410,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
                 frontMatterRange: [2, 3],
                 tocRange: [3, 3],
                 bab1StartIndex: 4,
-                bibliographyHeadingIndex: 299,
+                bibliographyHeadingIndex: 410,
                 appendixHeadingIndex: null,
-                chapterIndices: [2, 3, 4, 299],
+                chapterIndices: [2, 3, 4, 410],
                 detectedProperNouns: [],
               },
               requestedModel: "gemini-3.5-flash-lite",
@@ -5415,8 +5454,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         );
       };
 
-      const resQuotaWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
-      assert.equal(wallPass2Calls, 2, `429 Quota Wall must STOP loop immediately after failing batch (2 calls instead of ${pass2Lengths.length}); got ${wallPass2Calls}`);
+      const resQuotaWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule, { cooldownMs: 25 });
+      // Batch 1 ok (1) + Batch 2 initial (1) + 2 cooldown retries (2) = 4 calls total; Batches 3..5 never touched
+      assert.equal(wallPass2Calls, 4, `Persistent 429 Quota Wall must retry max 2 cooldowns then stop before remaining batches; got ${wallPass2Calls}`);
       assert.equal(resQuotaWall.source, "ai", "Quota wall with Pass 1 documentMap must preserve source='ai'");
       assert.ok(resQuotaWall.documentMap, "Quota wall result must retain Pass 1 documentMap");
       assert.equal(resQuotaWall.batchesCompleted, 1);
@@ -5435,9 +5475,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
                 frontMatterRange: [2, 3],
                 tocRange: [3, 3],
                 bab1StartIndex: 4,
-                bibliographyHeadingIndex: 299,
+                bibliographyHeadingIndex: 410,
                 appendixHeadingIndex: null,
-                chapterIndices: [2, 3, 4, 299],
+                chapterIndices: [2, 3, 4, 410],
                 detectedProperNouns: [],
               },
               requestedModel: "gemini-3.5-flash-lite",
@@ -5460,8 +5500,8 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           { status: 429, headers: { "Content-Type": "application/json" } }
         );
       };
-      const resZeroWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
-      assert.equal(zeroBatchPass2Calls, 1, "0/N Quota Wall must immediately stop after Batch 1");
+      const resZeroWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule, { cooldownMs: 25 });
+      assert.equal(zeroBatchPass2Calls, 3, "0/N Persistent Quota Wall stops cleanly after Batch 1 + 2 cooldown retries");
       assert.equal(resZeroWall.source, "ai");
       assert.ok(resZeroWall.documentMap);
       let zeroWallStats = null;
@@ -5736,6 +5776,46 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(resAllKeys429.status, 429);
       const rawAllKeys429 = JSON.stringify(await resAllKeys429.json());
       assert.equal(rawAllKeys429.includes("AIzaTestSecretKey"), false, "429 error response must never expose API key values");
+
+      // Server route accepts mode: "pass1" & "pass2_batch" aliases cleanly
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        coverRange: null,
+                        frontMatterRange: null,
+                        tocRange: null,
+                        bab1StartIndex: 0,
+                        bibliographyHeadingIndex: null,
+                        appendixHeadingIndex: null,
+                        chapterIndices: [0],
+                        detectedProperNouns: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      const resPass1Alias = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.4" },
+          body: JSON.stringify({
+            mode: "pass1",
+            outline: [{ index: 0, text: "BAB I PENDAHULUAN", localRole: "h1" }],
+          }),
+        })
+      );
+      assert.equal(resPass1Alias.status, 200);
     } finally {
       globalThis.fetch = prevFetchKeys;
       if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
@@ -5744,6 +5824,278 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       else process.env.GEMINI_API_KEYS = prevKeysEnv;
       if (prevModelEnv === undefined) delete process.env.GEMINI_MODEL;
       else process.env.GEMINI_MODEL = prevModelEnv;
+    }
+
+    // Case F: Mixed Document Pre-Filtering (500 monospace/SQL + TOC/fldSimple/oMath + 300 prose)
+    // Excludes ALL code/SQL/TOC/math paragraphs from Pass 2 payloads, preserves original monospace font + indent + single spacing
+    {
+      const mixedZip = new JSZip();
+      mixedZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      mixedZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      mixedZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Code"><w:name w:val="Code"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+      );
+      const mixedParts = [
+        `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>ANALISIS BASIS DATA</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+        `<w:p><w:fldSimple w:instr="TOC \\o &quot;1-3&quot;"><w:r><w:t>BAB I PENDAHULUAN.....1</w:t></w:r></w:fldSimple></w:p>`,
+        `<w:p><w:r><w:t xml:space="preserve">BAB II METODE..........12</w:t></w:r></w:p>`,
+        `<w:p><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t> (Persamaan 1.1)</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+      ];
+      for (let i = 0; i < 300; i++) {
+        mixedParts.push(
+          `<w:p><w:r><w:t>Paragraf prosa ke-${i + 1} menganalisis tools dan framework basis data di perusahaan.</w:t></w:r></w:p>`
+        );
+      }
+      mixedParts.push(`<w:p><w:r><w:t>LAMPIRAN A</w:t></w:r></w:p>`);
+      for (let i = 0; i < 500; i++) {
+        if (i % 4 === 0) {
+          mixedParts.push(
+            `<w:p><w:pPr><w:ind w:left="720"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>-- === SQL Query Block ${i + 1} ===</w:t></w:r></w:p>`
+          );
+        } else if (i % 4 === 1) {
+          mixedParts.push(
+            `<w:p><w:r><w:t>SELECT framework_id, tools_name FROM systems_log_${i + 1} WHERE status = 'ok';</w:t></w:r></w:p>`
+          );
+        } else if (i % 4 === 2) {
+          mixedParts.push(
+            `<w:p><w:pPr><w:pStyle w:val="Code"/></w:pPr><w:r><w:t>CREATE TABLE tbl_audit_${i + 1} (id INT NOT NULL PRIMARY KEY);</w:t></w:r></w:p>`
+          );
+        } else {
+          mixedParts.push(
+            `<w:p><w:r><w:t>INSERT INTO tbl_audit_${i + 1} VALUES (${i + 1}, 'tools'); END;</w:t></w:r></w:p>`
+          );
+        }
+      }
+      mixedZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${mixedParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+      );
+      const mixedFile = new File([await mixedZip.generateAsync({ type: "nodebuffer" })], "mixed-code-prose.docx", { type: DOCX_MIME });
+      const mixedBlocks = await classifyDocxBlocksForAnalysis(mixedFile, idSkripsiRule);
+
+      const prevFetchMixed = globalThis.fetch;
+      let pass2UploadedCount = 0;
+      const uploadedPass2Texts = [];
+      let mixedBatchCount = 0;
+      try {
+        globalThis.fetch = async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          if (body.mode === "pass1-map") {
+            return new Response(
+              JSON.stringify({
+                documentMap: {
+                  documentLanguage: "id",
+                  coverRange: [0, 1],
+                  frontMatterRange: [2, 5],
+                  tocRange: [2, 4],
+                  bab1StartIndex: 6,
+                  bibliographyHeadingIndex: null,
+                  appendixHeadingIndex: 307,
+                  chapterIndices: [2, 6, 307],
+                  detectedProperNouns: [],
+                },
+                requestedModel: "gemini-3.5-flash-lite",
+                modelUsed: "gemini-3.5-flash-lite",
+                winningModel: "gemini-3.5-flash-lite",
+                fallbackOccurred: false,
+                source: "ai",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          mixedBatchCount++;
+          pass2UploadedCount += body.paragraphs.length;
+          for (const p of body.paragraphs) uploadedPass2Texts.push(p.text);
+          return new Response(
+            JSON.stringify({
+              documentLanguage: "id",
+              detectedProperNouns: [],
+              bab1StartIndex: 6,
+              paragraphDecisions: [],
+              editorialWarnings: [],
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+
+        const mixedAiRes = await analyzeDocumentWithAi(mixedFile, mixedBlocks, undefined, idSkripsiRule);
+        assert.ok(mixedBatchCount <= 4, `500 code/SQL + 300 prose must pack into <=4 Pass 2 batches (got ${mixedBatchCount})`);
+        assert.ok(pass2UploadedCount <= 310, `All 500 code/SQL + TOC/math lines must be excluded from Pass 2 (uploaded ${pass2UploadedCount})`);
+        assert.equal(
+          uploadedPass2Texts.some((t) => /SQL Query Block|SELECT framework_id|CREATE TABLE|INSERT INTO|Persamaan 1\.1|BAB II METODE\.{5}/i.test(t)),
+          false,
+          "No monospace, SQL/code, TOC dot-leader, fldSimple, or oMath paragraphs may be uploaded to Pass 2"
+        );
+
+        // Even if forced patches/italics target code paragraph index, docxEngine must preserve Courier New, left indent, single spacing, and apply ZERO italics/patches
+        const hostileMixedAi = {
+          ...mixedAiRes,
+          paragraphDecisions: [
+            {
+              index: 308,
+              role: "body",
+              italicTerms: ["SQL", "Query", "Block"],
+              textPatches: [{ find: "Query", replace: "Kueri", reason: "test" }],
+            },
+            {
+              index: 309,
+              role: "body",
+              italicTerms: ["framework_id", "tools_name", "SELECT"],
+              textPatches: [{ find: "tools_name", replace: "nama_alat" }],
+            },
+          ],
+        };
+        const fixedMixedBlob = await autoFixDocx(mixedFile, idSkripsiRule, {
+          mode: "ai",
+          aiAnalysis: hostileMixedAi,
+        });
+        const fixedMixedDoc = parser.parseFromString(
+          await (await JSZip.loadAsync(await fixedMixedBlob.arrayBuffer())).file("word/document.xml").async("text"),
+          "application/xml"
+        );
+        const mixedOutPs = Array.from(fixedMixedDoc.getElementsByTagNameNS(W_NS, "p"));
+        const courierCodeP = mixedOutPs.find((p) => getParaText(p).includes("SQL Query Block 1"));
+        assert.ok(courierCodeP, "Courier New SQL paragraph missing after autoFixDocx");
+        assert.equal(getParaText(courierCodeP).includes("Query"), true, "textPatches must NEVER alter code paragraph");
+        const courierRuns = directChildren(courierCodeP, "r");
+        assert.equal(
+          attrW(directChild(directChild(courierRuns[0], "rPr"), "rFonts"), "ascii"),
+          "Courier New",
+          "Original monospace font (Courier New) must be preserved on code blocks"
+        );
+        for (const r of courierRuns) {
+          const iEl = directChild(directChild(r, "rPr"), "i");
+          assert.ok(!iEl || attrW(iEl, "val") === "0", "Code runs must NEVER be italicized");
+        }
+        const courierPPr = directChild(courierCodeP, "pPr");
+        assert.equal(attrW(directChild(courierPPr, "spacing"), "line"), "240", "Code paragraph must maintain single spacing (line=240)");
+        assert.ok(Number(attrW(directChild(courierPPr, "ind"), "left") ?? 0) >= 720, "Code paragraph left indentation must be preserved");
+        assert.equal(attrW(directChild(courierPPr, "ind"), "firstLine"), "0", "Code paragraph must not receive prose firstLine indent");
+
+        const unshadedSqlP = mixedOutPs.find((p) => getParaText(p).includes("SELECT framework_id"));
+        assert.ok(unshadedSqlP);
+        assert.equal(getParaText(unshadedSqlP).includes("tools_name"), true, "SQL line must remain unpatched");
+        for (const r of directChildren(unshadedSqlP, "r")) {
+          const iEl = directChild(directChild(r, "rPr"), "i");
+          assert.ok(!iEl || attrW(iEl, "val") === "0", "SQL line must NEVER receive EYD italics");
+        }
+
+        // Case G: HTTP 429 Cooldown Retry & Resume (waits cooldown with live progress, clears exhaustedModels, completes 3/3 batches cleanly)
+        const cooldownZip = new JSZip();
+        cooldownZip.file("[Content_Types].xml", await mixedZip.file("[Content_Types].xml").async("text"));
+        cooldownZip.file("_rels/.rels", await mixedZip.file("_rels/.rels").async("text"));
+        cooldownZip.file("word/styles.xml", await mixedZip.file("word/styles.xml").async("text"));
+        const cdParts = [
+          `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+          `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+        ];
+        for (let i = 0; i < 190; i++) {
+          cdParts.push(`<w:p><w:r><w:t>Paragraf uji cooldown ke-${i + 1} pada dokumen akademik.</w:t></w:r></w:p>`);
+        }
+        cooldownZip.file(
+          "word/document.xml",
+          `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${cdParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+        );
+        const cdFile = new File([await cooldownZip.generateAsync({ type: "nodebuffer" })], "cooldown-test.docx", { type: DOCX_MIME });
+        const cdBlocks = await classifyDocxBlocksForAnalysis(cdFile, idSkripsiRule);
+
+        let cdBatchCalls = 0;
+        let hitBatch2Cooldown = false;
+        let exhaustedModelsClearedOnResume = false;
+        const cdProgressEvents = [];
+        globalThis.fetch = async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          if (body.mode === "pass1-map") {
+            return new Response(
+              JSON.stringify({
+                documentMap: {
+                  documentLanguage: "id",
+                  coverRange: [0, 0],
+                  frontMatterRange: null,
+                  tocRange: null,
+                  bab1StartIndex: 1,
+                  bibliographyHeadingIndex: null,
+                  appendixHeadingIndex: null,
+                  chapterIndices: [1],
+                  detectedProperNouns: [],
+                },
+                requestedModel: "gemini-3.5-flash-lite",
+                modelUsed: "gemini-3.5-flash-lite",
+                winningModel: "gemini-3.5-flash-lite",
+                fallbackOccurred: false,
+                source: "ai",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          cdBatchCalls++;
+          if (cdBatchCalls === 2 && !hitBatch2Cooldown) {
+            hitBatch2Cooldown = true;
+            return new Response(
+              JSON.stringify({
+                error: "AI_UPSTREAM_ERROR",
+                status: 429,
+                reason: "gemini-3.5-flash-lite: 429 (kuota)",
+                exhaustedModels: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"],
+              }),
+              { status: 429, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          if (hitBatch2Cooldown && cdBatchCalls === 3) {
+            exhaustedModelsClearedOnResume = !body.exhaustedModels || body.exhaustedModels.length === 0;
+          }
+          return new Response(
+            JSON.stringify({
+              documentLanguage: "id",
+              detectedProperNouns: [],
+              bab1StartIndex: 1,
+              paragraphDecisions: [],
+              editorialWarnings: [],
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+
+        const cdStart = Date.now();
+        const resCooldownResume = await analyzeDocumentWithAi(
+          cdFile,
+          cdBlocks,
+          (ev) => cdProgressEvents.push(ev),
+          idSkripsiRule
+        );
+        const cdElapsed = Date.now() - cdStart;
+        assert.ok(cdElapsed >= 14_800, `Production default 429 cooldown must wait ~15000ms; waited ${cdElapsed}ms`);
+        assert.equal(exhaustedModelsClearedOnResume, true, "exhaustedModels must be cleared after 15s cooldown before retrying resumed batch");
+        assert.equal(resCooldownResume.source, "ai");
+        assert.equal(resCooldownResume.batchesCompleted, 3, `Expected 3/3 batches completed after cooldown resume, got ${resCooldownResume.batchesCompleted}`);
+        assert.equal(resCooldownResume.batchesTotal, 3);
+        assert.ok(
+          cdProgressEvents.some((e) => e.phase === "cooldown" && /Menunggu jeda kuota AI \(15 dtk\) untuk melanjutkan batch 2\/3/.test(e.message ?? "")),
+          `Expected live cooldown progress notice 'Menunggu jeda kuota AI (15 dtk) untuk melanjutkan batch 2/3'; got ${JSON.stringify(cdProgressEvents)}`
+        );
+      } finally {
+        globalThis.fetch = prevFetchMixed;
+      }
     }
   }
 }

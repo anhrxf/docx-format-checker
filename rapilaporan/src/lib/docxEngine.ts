@@ -70,6 +70,7 @@ import {
   TEMPLATE_PLACEHOLDER_RE,
   NumberingLevelSpec,
   classifyDocumentBlocks,
+  getParagraphDominantMonospaceFont,
   isManualListText,
   parseNumberingMap,
 } from "./docxClassifier";
@@ -3543,8 +3544,11 @@ function collectForeignEligibleBlocks(
       blk.role === "toc-heading" ||
       blk.role === "toc-entry" ||
       blk.role === "toc" ||
+      blk.role === "code" ||
+      blk.role === "equation" ||
       blk.role === "bibliography" ||
-      blk.role === "signature"
+      blk.role === "signature" ||
+      hasParagraphMath(blk.el)
     ) {
       if (blk.role === "toc-heading" || blk.role === "bibliography") {
         inBoilerplateZone = true;
@@ -6293,7 +6297,7 @@ export async function autoFixDocx(
       continue;
     }
 
-    // Blok Kode / SQL: jaga spasi indentasi awal, font monospace, rata kiri, tanpa justify/firstLine
+    // Blok Kode / SQL: jaga font monospace asli, spasi indentasi awal, rata kiri, spasi tunggal 1.0, tanpa justify/firstLine/EYD
     if (blk.role === "code") {
       if (autoCorrect) {
         clearHeadingStyle(pPr);
@@ -6301,11 +6305,25 @@ export async function autoFixDocx(
         removeDirectChildren(pPr, "pageBreakBefore");
         removeDirectChildren(pPr, "keepNext");
         setAlignment(doc, pPr, aiRequestedAlign ?? "left");
-        setIndent(doc, pPr, { left: currentSectionLeftIndent, firstLine: 0 });
+        const existingInd = findDirectChild(pPr, "ind");
+        const existingLeftAttr = existingInd ? getWAttr(existingInd, "left") : null;
+        const parsedLeft = existingLeftAttr !== null ? Number(existingLeftAttr) : NaN;
+        const preservedCodeLeft =
+          Number.isFinite(parsedLeft) && parsedLeft >= 0
+            ? Math.max(currentSectionLeftIndent, parsedLeft)
+            : currentSectionLeftIndent;
+        setIndent(doc, pPr, { left: preservedCodeLeft, firstLine: 0 });
         setSpacing(doc, pPr, 240, 0, 40);
+        const origMonoFont = getParagraphDominantMonospaceFont(
+          el,
+          pPr,
+          blk.pStyleVal,
+          styleCtx
+        );
+        const origCodeSz = getExplicitParaSizeHalfPt(el, blk.pStyleVal, styleCtx);
         applyRunFormatting(doc, el, {
-          font: "Consolas",
-          sizeHalfPt: 19,
+          font: origMonoFont ?? "Consolas",
+          sizeHalfPt: origCodeSz && origCodeSz <= 24 ? origCodeSz : 19,
           color: "000000",
           bold: false,
           italic: false,

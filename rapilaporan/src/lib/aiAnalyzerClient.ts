@@ -12,7 +12,11 @@ import {
   type AiParagraphItalicDecision,
   type AiRoleSuggestion,
 } from "./aiAnalyzerTypes";
-import type { ClassifiedBlock } from "./docxClassifier";
+import {
+  type ClassifiedBlock,
+  getParagraphDominantMonospaceFont,
+  isStandaloneCodeOrSqlText,
+} from "./docxClassifier";
 import {
   W_NS,
   findDirectChild,
@@ -27,8 +31,8 @@ import {
 
 const MAX_SINGLE_CALL_PARAGRAPHS = 20;
 const MAX_SINGLE_CALL_CHARS = 7_000;
-const MAX_LITE_BATCH_PARAGRAPHS = 65;
-const MAX_LITE_BATCH_CHARS = 20_000;
+const MAX_LITE_BATCH_PARAGRAPHS = 90;
+const MAX_LITE_BATCH_CHARS = 24_000;
 const MAX_THINKING_BATCH_PARAGRAPHS = 25;
 const MAX_THINKING_BATCH_CHARS = 8_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
@@ -36,9 +40,52 @@ const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
 const PASS2_CONCURRENCY = 1;
 const PASS2_BATCH_GAP_MS = 350;
-const PASS2_LARGE_DOC_GAP_MS = 1_500;
+const PASS2_LARGE_DOC_GAP_MS = 2_000;
+const QUOTA_COOLDOWN_MS = 15_000;
+const MAX_QUOTA_COOLDOWNS = 2;
 const CLIENT_TRANSIENT_RETRY_DELAY_MS = 1_200;
 const FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+
+const CODE_STYLE_OR_MONO_RE = /code|source|listing|preformatted|verbatim/i;
+const PASS2_TOC_DOT_LEADER_RE = /(?:\.{3,}|(?:\.\s){3,})\s*(?:[ivxlcdm]+|\d+)?\s*$/i;
+
+function isProtectedFieldOrTocForPass2(
+  el: Element,
+  pStyleVal: string,
+  tabText: string,
+  role: string
+): boolean {
+  if (role === "toc" || role === "toc-entry") return true;
+  if (/^toc\d*$/i.test(pStyleVal) || /daftar\s*isi/i.test(pStyleVal)) return true;
+  if (PASS2_TOC_DOT_LEADER_RE.test(tabText)) return true;
+  if (el.getElementsByTagNameNS(W_NS, "fldSimple").length > 0) return true;
+  const instrs = el.getElementsByTagNameNS(W_NS, "instrText");
+  for (let i = 0; i < instrs.length; i++) {
+    if (/\b(?:TOC|PAGEREF)\b/i.test(instrs[i].textContent ?? "")) return true;
+  }
+  return false;
+}
+
+function isProtectedCodeBoxOrSqlForPass2(
+  el: Element,
+  pStyleVal: string,
+  txt: string,
+  role: string
+): boolean {
+  if (role === "code") return true;
+  if (CODE_STYLE_OR_MONO_RE.test(pStyleVal)) return true;
+  const pPr = findDirectChild(el, "pPr");
+  if (getParagraphDominantMonospaceFont(el, pPr, pStyleVal) !== null) return true;
+  if (isStandaloneCodeOrSqlText(txt)) return true;
+  const shd = pPr ? findDirectChild(pPr, "shd") : null;
+  const fill = (getWAttr(shd, "fill") ?? "").toUpperCase();
+  if (fill && fill !== "AUTO" && fill !== "FFFFFF" && fill !== "CLEAR") {
+    if (/^(?:--|\/\/|\/\*|SELECT\b|CREATE\b|INSERT\b|UPDATE\b|DELETE\b|[{}();]+$)/i.test(txt)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const FRONT_PRIVATE_ZONE_START_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?)\b/i;
@@ -466,15 +513,67 @@ async function postAiAnalyzeWithRetry(
  * atau Pass 1 + Pass 2 sekuensial (jeda 350ms antar batch) untuk dokumen panjang,
  * dengan fallback lokal otomatis bila server AI tidak tersedia.
  */
+async function waitForQuotaCooldown(
+  cooldownMs: number,
+  currentBatch: number,
+  totalBatches: number,
+  onProgress?: (progress: {
+    currentBatch: number;
+    totalBatches: number;
+    phase?: "mapping" | "auditing" | "cooldown";
+    message?: string;
+  }) => void,
+  customMessagePrefix?: string
+): Promise<void> {
+  const totalSec = Math.max(1, Math.round(cooldownMs / 1000));
+  const formatMsg = (sec: number) =>
+    customMessagePrefix
+      ? `${customMessagePrefix} (${sec} dtk)...`
+      : `Menunggu jeda kuota AI (${sec} dtk) untuk melanjutkan batch ${currentBatch}/${totalBatches}...`;
+
+  if (cooldownMs < 2_000) {
+    onProgress?.({
+      currentBatch,
+      totalBatches,
+      phase: "cooldown",
+      message: formatMsg(totalSec),
+    });
+    if (cooldownMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, cooldownMs));
+    }
+    return;
+  }
+
+  const deadline = Date.now() + cooldownMs;
+  for (let rem = totalSec; rem > 0; rem--) {
+    onProgress?.({
+      currentBatch,
+      totalBatches,
+      phase: "cooldown",
+      message: formatMsg(rem),
+    });
+    const waitSlice = Math.min(1_000, Math.max(0, deadline - Date.now()));
+    if (waitSlice > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitSlice));
+    }
+  }
+  const leftover = deadline - Date.now();
+  if (leftover > 0) {
+    await new Promise((resolve) => setTimeout(resolve, leftover));
+  }
+}
+
 export async function analyzeDocumentWithAi(
   docxBlob: Blob,
   classifiedBlocks: ClassifiedBlock[],
   onProgress?: (progress: {
     currentBatch: number;
     totalBatches: number;
-    phase?: "mapping" | "auditing";
+    phase?: "mapping" | "auditing" | "cooldown";
+    message?: string;
   }) => void,
-  rule?: FormatRule
+  rule?: FormatRule,
+  options?: { cooldownMs?: number }
 ): Promise<AiDocumentAnalysis> {
   try {
     let bodyEl = classifiedBlocks.find(
@@ -509,6 +608,7 @@ export async function analyzeDocumentWithAi(
 
     const activeRules = buildAiActiveRulesSummary(rule);
     const inputs: AiParagraphInput[] = [];
+    const pass2Inputs: AiParagraphInput[] = [];
     const originalTextByIndex = new Map<number, string>();
     let inPengesahanOrPernyataanZone = false;
 
@@ -535,8 +635,24 @@ export async function analyzeDocumentWithAi(
       }
       if (inPengesahanOrPernyataanZone) continue;
 
-      if (hasParagraphMath(blk.el) && txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) {
+      const hasMath = hasParagraphMath(blk.el);
+      if (hasMath && txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) {
         continue;
+      }
+
+      if (isProtectedCodeBoxOrSqlForPass2(blk.el, blk.pStyleVal, txt, blk.role)) {
+        blk.role = "code";
+        continue;
+      }
+
+      const isProtectedTocOrField = isProtectedFieldOrTocForPass2(
+        blk.el,
+        blk.pStyleVal,
+        blk.tabText,
+        blk.role
+      );
+      if (isProtectedTocOrField && blk.role !== "toc-heading" && blk.role !== "toc-entry") {
+        blk.role = "toc";
       }
 
       const paragraphIndex = directParaIndexMap.get(blk.el);
@@ -556,7 +672,7 @@ export async function analyzeDocumentWithAi(
       const inTable = isElementInsideTable(blk.el);
       const hasProtectedMedia = hasProtectedMediaInParagraph(blk.el);
 
-      inputs.push({
+      const nodeInput: AiParagraphInput = {
         index: paragraphIndex,
         text: clippedText,
         localRole: blk.role,
@@ -569,11 +685,17 @@ export async function analyzeDocumentWithAi(
         isLandscape,
         inTable,
         hasProtectedMedia,
-      });
+      };
+      inputs.push(nodeInput);
       originalTextByIndex.set(paragraphIndex, clippedText);
+
+      // Filter Pass 2: keluarkan seluruh paragraf terproteksi (kode/SQL/monospace, persamaan <m:oMath>, field <w:fldSimple> & baris TOC)
+      if (!isProtectedTocOrField && !hasMath) {
+        pass2Inputs.push(nodeInput);
+      }
     }
 
-    if (inputs.length === 0) {
+    if (inputs.length === 0 || pass2Inputs.length === 0) {
       return {
         documentLanguage: "id",
         detectedProperNouns: [],
@@ -588,10 +710,10 @@ export async function analyzeDocumentWithAi(
       };
     }
 
-    const totalInputChars = inputs.reduce((sum, p) => sum + p.text.length, 0);
+    const totalPass2Chars = pass2Inputs.reduce((sum, p) => sum + p.text.length, 0);
     const useSingleCombinedCall =
-      inputs.length <= MAX_SINGLE_CALL_PARAGRAPHS &&
-      totalInputChars <= MAX_SINGLE_CALL_CHARS;
+      pass2Inputs.length <= MAX_SINGLE_CALL_PARAGRAPHS &&
+      totalPass2Chars <= MAX_SINGLE_CALL_CHARS;
 
     let documentMap: AiDocumentMap | undefined;
     let requestedModel: string | undefined;
@@ -600,9 +722,11 @@ export async function analyzeDocumentWithAi(
     const fallbackReasonParts: string[] = [];
     const exhaustedModels = new Set<string>();
     let preferredKeyIndex: number | undefined;
+    const cooldownMs = options?.cooldownMs ?? QUOTA_COOLDOWN_MS;
+    let quotaCooldownsUsed = 0;
     const estimatedLiteBatches = Math.max(
       1,
-      Math.ceil(inputs.length / MAX_LITE_BATCH_PARAGRAPHS)
+      Math.ceil(pass2Inputs.length / MAX_LITE_BATCH_PARAGRAPHS)
     );
 
     if (!useSingleCombinedCall) {
@@ -615,25 +739,51 @@ export async function analyzeDocumentWithAi(
           phase: "mapping",
         });
 
-        let pass1Res: Response;
-        try {
-          pass1Res = await postAiAnalyzeWithRetry({
-            mode: "pass1-map",
-            outline: outlineInputs,
-            ...(activeRules ? { activeRules } : {}),
-            totalParagraphCount: totalDirectParagraphs,
-          });
-        } catch (err) {
-          const netReason =
-            err instanceof Error &&
-            (err.name === "TimeoutError" || err.name === "AbortError")
-              ? "Timeout koneksi ke server AI"
-              : "Server API AI tidak terjangkau";
-          return makeFallbackAnalysis(netReason, 0, estimatedLiteBatches);
+        let pass1Res: Response | undefined;
+        for (let p1Try = 0; p1Try < 2; p1Try++) {
+          try {
+            pass1Res = await postAiAnalyzeWithRetry({
+              mode: "pass1-map",
+              outline: outlineInputs,
+              ...(activeRules ? { activeRules } : {}),
+              totalParagraphCount: totalDirectParagraphs,
+            });
+          } catch (err) {
+            const netReason =
+              err instanceof Error &&
+              (err.name === "TimeoutError" || err.name === "AbortError")
+                ? "Timeout koneksi ke server AI"
+                : "Server API AI tidak terjangkau";
+            return makeFallbackAnalysis(netReason, 0, estimatedLiteBatches);
+          }
+
+          if (
+            !pass1Res.ok &&
+            pass1Res.status === 429 &&
+            quotaCooldownsUsed < MAX_QUOTA_COOLDOWNS
+          ) {
+            quotaCooldownsUsed++;
+            await waitForQuotaCooldown(
+              cooldownMs,
+              0,
+              estimatedLiteBatches,
+              onProgress,
+              "Menunggu jeda kuota AI"
+            );
+            onProgress?.({
+              currentBatch: 0,
+              totalBatches: estimatedLiteBatches,
+              phase: "mapping",
+            });
+            continue;
+          }
+          break;
         }
 
-        if (!pass1Res.ok) {
-          const { reason } = await extractHttpErrorMeta(pass1Res);
+        if (!pass1Res || !pass1Res.ok) {
+          const { reason } = pass1Res
+            ? await extractHttpErrorMeta(pass1Res)
+            : { reason: "Server AI tidak merespons" };
           return makeFallbackAnalysis(reason, 0, estimatedLiteBatches);
         }
 
@@ -683,9 +833,9 @@ export async function analyzeDocumentWithAi(
       pass2PreferredModel && !/-lite(?:-|$)/i.test(pass2PreferredModel)
     );
     const batches: AiParagraphInput[][] = useSingleCombinedCall
-      ? [inputs]
+      ? [pass2Inputs]
       : buildAdaptiveBatches(
-          inputs,
+          pass2Inputs,
           isThinkingPass2Model
             ? MAX_THINKING_BATCH_PARAGRAPHS
             : MAX_LITE_BATCH_PARAGRAPHS,
@@ -770,16 +920,18 @@ export async function analyzeDocumentWithAi(
     };
 
     const interBatchGapMs =
-      batches.length > 4 ? PASS2_LARGE_DOC_GAP_MS : PASS2_BATCH_GAP_MS;
+      batches.length >= 5 ? PASS2_LARGE_DOC_GAP_MS : PASS2_BATCH_GAP_MS;
+    let justFinishedCooldown = false;
 
     for (
       let idx = 0;
       idx < batches.length && !stopRemainingBatches && PASS2_CONCURRENCY >= 1;
       idx++
     ) {
-      if (idx > 0) {
+      if (idx > 0 && !justFinishedCooldown) {
         await new Promise((resolve) => setTimeout(resolve, interBatchGapMs));
       }
+      justFinishedCooldown = false;
 
       if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
         pass2PreferredModel = undefined;
@@ -829,6 +981,28 @@ export async function analyzeDocumentWithAi(
       }
 
       if (!result.ok) {
+        if (result.isQuotaWall && quotaCooldownsUsed < MAX_QUOTA_COOLDOWNS) {
+          quotaCooldownsUsed++;
+          await waitForQuotaCooldown(
+            cooldownMs,
+            idx + 1,
+            batches.length,
+            onProgress
+          );
+          exhaustedModels.clear();
+          pass2PreferredModel = FAST_FALLBACK_MODEL;
+          preferredKeyIndex = 0;
+          justFinishedCooldown = true;
+          onProgress?.({
+            currentBatch: idx + 1,
+            totalBatches: batches.length,
+            phase: "auditing",
+            message: `Melanjutkan analisis konteks & audit editorial (${idx + 1}/${batches.length})...`,
+          });
+          idx--;
+          continue;
+        }
+
         failedBatchReasons.push(result.reason);
         if (result.isConfigOrAuthError || result.isQuotaWall) {
           if (result.isQuotaWall) hitQuotaWallStop = true;
