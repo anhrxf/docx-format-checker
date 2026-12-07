@@ -1,10 +1,14 @@
 import type { FormatRule } from "@/types/format";
 import {
+  BODY_CHAPTER_ONE_HEADING_RE,
   computePageNumberPlacements,
+  doesCandidateMatchAnchor,
   extractDocxPaginationPlan,
+  findFirstBodyDecimalSectionIndex,
   formatDocxPageNumber,
   mapDocxFontToJsPdf,
   mapRenderedSectionsToOoxmlIndex,
+  renderedSectionHasBodyChapterOne,
   type ComputedPageNumberPlacement,
   type DocxPaginationPlan,
   type DocxTocTabSpec,
@@ -229,6 +233,10 @@ async function applyResolvedNumbering(
   wrapper: HTMLElement,
   docxBlob: Blob
 ): Promise<void> {
+  container
+    .querySelectorAll("style[data-docx-preview-counter-fix]")
+    .forEach((style) => style.remove());
+
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
   const documentFile = zip.file("word/document.xml");
@@ -512,14 +520,18 @@ function patchPageNumberTokenInContainer(
   containerEl: HTMLElement,
   replacementLabel: string
 ): boolean {
-  const doc = containerEl.ownerDocument;
-  const walker = doc.createTreeWalker(containerEl, NodeFilter.SHOW_TEXT);
   const textNodes: Text[] = [];
-  let node = walker.nextNode();
-  while (node) {
-    textNodes.push(node as Text);
-    node = walker.nextNode();
-  }
+  const collectTextNodes = (root: Node) => {
+    for (let i = 0; i < root.childNodes.length; i++) {
+      const child = root.childNodes[i];
+      if (child.nodeType === 3) {
+        textNodes.push(child as Text);
+      } else if (child.nodeType === 1) {
+        collectTextNodes(child);
+      }
+    }
+  };
+  collectTextNodes(containerEl);
 
   for (let i = textNodes.length - 1; i >= 0; i--) {
     const tNode = textNodes[i];
@@ -551,17 +563,29 @@ function isPageNumberOnlyContainer(el: HTMLElement): boolean {
   );
 }
 
-function applyResolvedPageNumbersToDom(
+function queryDirectSections(wrapper: Element): HTMLElement[] {
+  return Array.from(wrapper.childNodes).filter(
+    (node): node is HTMLElement =>
+      node.nodeType === 1 && (node as Element).tagName.toLowerCase() === "section"
+  );
+}
+
+export function applyResolvedPageNumbersToDom(
   wrapper: HTMLElement,
-  plan: DocxPaginationPlan
+  plan: DocxPaginationPlan,
+  fallbackRule?: FormatRule
 ): ComputedPageNumberPlacement[] {
-  const sections = Array.from(wrapper.querySelectorAll<HTMLElement>(":scope > section"));
+  const sections = queryDirectSections(wrapper);
   if (sections.length === 0) return [];
 
   const ooxmlIndices = mapRenderedSectionsToOoxmlIndex(sections, plan);
   const placements = computePageNumberPlacements(
     plan,
-    ooxmlIndices.map((sectionIndex) => ({ sectionIndex }))
+    ooxmlIndices.map((sectionIndex, idx) => ({
+      sectionIndex,
+      hasBodyChapterStart: renderedSectionHasBodyChapterOne(sections[idx]),
+    })),
+    fallbackRule
   );
 
   for (let i = 0; i < sections.length; i++) {
@@ -570,9 +594,9 @@ function applyResolvedPageNumbersToDom(
     if (!place) continue;
 
     if (place.placement === "none" || !place.label) {
-      for (const footer of Array.from(sec.querySelectorAll<HTMLElement>("footer"))) {
+      for (const footer of Array.from(sec.getElementsByTagName("footer") as HTMLCollectionOf<HTMLElement>)) {
         patchPageNumberTokenInContainer(footer, "");
-        if (isPageNumberOnlyContainer(footer)) {
+        if (isPageNumberOnlyContainer(footer) && footer.style) {
           footer.style.visibility = "hidden";
         }
       }
@@ -580,11 +604,13 @@ function applyResolvedPageNumbersToDom(
     }
 
     if (place.placement === "footer") {
-      for (const footer of Array.from(sec.querySelectorAll<HTMLElement>("footer"))) {
+      for (const footer of Array.from(sec.getElementsByTagName("footer") as HTMLCollectionOf<HTMLElement>)) {
+        if (footer.style) footer.style.visibility = "";
         patchPageNumberTokenInContainer(footer, place.label);
       }
     } else if (place.placement === "header") {
-      for (const header of Array.from(sec.querySelectorAll<HTMLElement>("header"))) {
+      for (const header of Array.from(sec.getElementsByTagName("header") as HTMLCollectionOf<HTMLElement>)) {
+        if (header.style) header.style.visibility = "";
         patchPageNumberTokenInContainer(header, place.label);
       }
     }
@@ -695,21 +721,34 @@ function findOoxmlSectionForSlice(
   plan: DocxPaginationPlan,
   fallbackSectionIdx: number
 ): number {
-  const firstInSlice = blockBounds.find(
+  const sliceBlocks = blockBounds.filter(
     (b) => b.hasContent && b.bottom > yStart + 2 && b.top < yEnd - 2 && b.text.length >= 4
   );
-  if (!firstInSlice) return fallbackSectionIdx;
-  const cand = normalizeTocMatchText(firstInSlice.text);
-  for (const anchor of plan.paragraphAnchors) {
-    if (anchor.sectionIndex < fallbackSectionIdx) continue;
+  if (sliceBlocks.length === 0) return fallbackSectionIdx;
+
+  const firstBodyDecimalIdx = findFirstBodyDecimalSectionIndex(plan);
+  for (const blk of sliceBlocks) {
+    const candText = normalizeTocMatchText(blk.text);
+    const cand = {
+      textNorm: candText,
+      compactNorm: candText.replace(/\s+/g, ""),
+      isTocLike: blk.isTocOrLink,
+      kind: (blk.element.tagName === "TABLE" ? "tbl" : "p") as "p" | "tbl",
+    };
     if (
-      anchor.textNorm === cand ||
-      (cand.length >= 8 &&
-        anchor.textNorm.length >= 8 &&
-        (anchor.textNorm.startsWith(cand.slice(0, 28)) ||
-          cand.startsWith(anchor.textNorm.slice(0, 28))))
+      firstBodyDecimalIdx >= 0 &&
+      fallbackSectionIdx < firstBodyDecimalIdx &&
+      !blk.isTocOrLink &&
+      cand.kind === "p" &&
+      BODY_CHAPTER_ONE_HEADING_RE.test(candText)
     ) {
-      return anchor.sectionIndex;
+      return firstBodyDecimalIdx;
+    }
+    for (const anchor of plan.paragraphAnchors) {
+      if (anchor.sectionIndex < fallbackSectionIdx) continue;
+      if (doesCandidateMatchAnchor(cand, anchor)) {
+        return anchor.sectionIndex;
+      }
     }
   }
   return fallbackSectionIdx;

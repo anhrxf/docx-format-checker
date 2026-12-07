@@ -39,6 +39,9 @@ export interface DocxSectionPaginationRule {
 export interface DocxParagraphSectionAnchor {
   textNorm: string;
   sectionIndex: number;
+  isTocEntry?: boolean;
+  isChapterOneHeading?: boolean;
+  kind?: "p" | "tbl";
 }
 
 export interface DocxTocTabSpec {
@@ -58,6 +61,7 @@ export interface DocxPaginationPlan {
 export interface RenderedPageDescriptor {
   sectionIndex: number;
   isContinuationOfPreviousPage?: boolean;
+  hasBodyChapterStart?: boolean;
 }
 
 export interface ComputedPageNumberPlacement {
@@ -354,13 +358,24 @@ function paragraphHasTabXml(p: Element): boolean {
   return false;
 }
 
+const TOC_SECTION_HEADING_RE =
+  /^(?:DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES))\b/i;
+export const BODY_CHAPTER_ONE_HEADING_RE = /^\s*BAB\s+(?:I|1)\b/i;
+const BODY_CHAPTER_ANY_HEADING_RE = /^\s*BAB\s+(?:[IVXLCDM]+|[1-9]\d*)\b/i;
+const TRAILING_PAGE_TOKEN_RE = /\s+(?:\d+|[ivxlcdm]+)\s*$/i;
+const DOT_LEADER_PAGE_RE = /\.{3,}\s*(?:\d+|[ivxlcdm]+)\s*$/i;
+
+function compactTextForMatch(raw: string): string {
+  return raw.replace(/\s+/g, "").trim();
+}
+
 function collectTableText(tbl: Element): string {
   const parts: string[] = [];
   const tNodes = tbl.getElementsByTagNameNS(W_NS, "t");
   for (let i = 0; i < tNodes.length; i++) {
     const val = tNodes[i].textContent ?? "";
     if (val) parts.push(val);
-    if (parts.length >= 24) break;
+    if (parts.length >= 48) break;
   }
   return normalizeTextForMatch(parts.join(" "));
 }
@@ -511,40 +526,101 @@ export async function extractDocxPaginationPlan(
   const paragraphAnchors: DocxParagraphSectionAnchor[] = [];
   const tocTabs: DocxTocTabSpec[] = [];
   let currSect = 0;
+  let inTocZone = false;
 
-  const bodyNodes = Array.from(body.childNodes);
-  for (const node of bodyNodes) {
-    if (node.nodeType !== 1) continue;
-    const el = node as Element;
+  // OOXML rule: <w:pPr><w:sectPr> applies strictly to the blocks preceding it (up to and
+  // including that paragraph), while trailing <w:body><w:sectPr> defines the final section.
+  const visitBodyContainer = async (container: Element): Promise<void> => {
+    const childNodes = Array.from(container.childNodes);
+    for (const node of childNodes) {
+      if (node.nodeType !== 1) continue;
+      const el = node as Element;
 
-    if (el.localName === "p") {
-      const textNorm = normalizeTextForMatch(getParagraphText(el));
-      if (textNorm) {
-        paragraphAnchors.push({ textNorm, sectionIndex: currSect });
-        if (paragraphHasTabXml(el)) {
-          const pPr = findDirectChild(el, "pPr");
-          const directTabs = pPr ? findDirectChild(pPr, "tabs") : null;
-          const pStyleVal = pPr ? getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "" : "";
-          const styleTabs = pStyleVal ? styleDefaults.styleTabsById.get(pStyleVal) ?? null : null;
-          const tabSpec =
-            (directTabs && extractRightTabFromTabsEl(directTabs, textNorm)) ||
-            (styleTabs && extractRightTabFromTabsEl(styleTabs, textNorm));
-          if (tabSpec) tocTabs.push(tabSpec);
+      if (el.localName === "p") {
+        const pPr = findDirectChild(el, "pPr");
+        const pStyleVal = pPr ? getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "" : "";
+        const textNorm = normalizeTextForMatch(getParagraphText(el));
+        if (textNorm) {
+          const hasTab = paragraphHasTabXml(el);
+          const hasHyperlink = el.getElementsByTagNameNS(W_NS, "hyperlink").length > 0;
+          const isTocHeading = TOC_SECTION_HEADING_RE.test(textNorm);
+          const isExplicitHeading =
+            /^heading\s*1$/i.test(pStyleVal) ||
+            getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val") === "0";
+
+          if (isTocHeading) {
+            inTocZone = true;
+          } else if (
+            inTocZone &&
+            !hasTab &&
+            !hasHyperlink &&
+            !/^toc/i.test(pStyleVal) &&
+            !DOT_LEADER_PAGE_RE.test(textNorm) &&
+            (isExplicitHeading ||
+              (BODY_CHAPTER_ANY_HEADING_RE.test(textNorm) &&
+                !TRAILING_PAGE_TOKEN_RE.test(textNorm)))
+          ) {
+            inTocZone = false;
+          }
+
+          const hasTocFormatting =
+            hasTab ||
+            hasHyperlink ||
+            /^toc/i.test(pStyleVal) ||
+            DOT_LEADER_PAGE_RE.test(textNorm) ||
+            (inTocZone &&
+              !isTocHeading &&
+              TRAILING_PAGE_TOKEN_RE.test(textNorm) &&
+              /[A-Za-z].*\s+(?:\d+|[ivxlcdm]+)\s*$/i.test(textNorm));
+
+          const isChapterOneHeading =
+            !hasTocFormatting &&
+            !isTocHeading &&
+            BODY_CHAPTER_ONE_HEADING_RE.test(textNorm);
+
+          paragraphAnchors.push({
+            textNorm,
+            sectionIndex: currSect,
+            isTocEntry: hasTocFormatting,
+            isChapterOneHeading,
+            kind: "p",
+          });
+
+          if (hasTab) {
+            const directTabs = pPr ? findDirectChild(pPr, "tabs") : null;
+            const styleTabs = pStyleVal ? styleDefaults.styleTabsById.get(pStyleVal) ?? null : null;
+            const tabSpec =
+              (directTabs && extractRightTabFromTabsEl(directTabs, textNorm)) ||
+              (styleTabs && extractRightTabFromTabsEl(styleTabs, textNorm));
+            if (tabSpec) tocTabs.push(tabSpec);
+          }
+        }
+        const sectPr = pPr ? findDirectChild(pPr, "sectPr") : null;
+        if (sectPr) {
+          sections.push(await parseSectPrRule(sectPr, currSect));
+          currSect++;
+          inTocZone = false;
+        }
+      } else if (el.localName === "tbl") {
+        const tblText = collectTableText(el);
+        if (tblText) {
+          paragraphAnchors.push({
+            textNorm: tblText,
+            sectionIndex: currSect,
+            isTocEntry: inTocZone,
+            kind: "tbl",
+          });
+        }
+      } else if (el.localName === "sdt") {
+        const sdtContent = findDirectChild(el, "sdtContent");
+        if (sdtContent) {
+          await visitBodyContainer(sdtContent);
         }
       }
-      const pPr = findDirectChild(el, "pPr");
-      const sectPr = pPr ? findDirectChild(pPr, "sectPr") : null;
-      if (sectPr) {
-        sections.push(await parseSectPrRule(sectPr, currSect));
-        currSect++;
-      }
-    } else if (el.localName === "tbl") {
-      const tblText = collectTableText(el);
-      if (tblText) {
-        paragraphAnchors.push({ textNorm: tblText, sectionIndex: currSect });
-      }
     }
-  }
+  };
+
+  await visitBodyContainer(body);
 
   const finalSectPr = findDirectChild(body, "sectPr");
   if (finalSectPr) {
@@ -595,13 +671,16 @@ export function computePageNumberPlacements(
 
     const isFirstInSection = !page.isContinuationOfPreviousPage && !seenSections.has(secIdx);
     if (isFirstInSection) {
-      // Warisi aturan format/start dari section sebelumnya jika digabung oleh continuous break di halaman yang sama
-      if (secRule?.sectionBreakType === "continuous" && secIdx > lastSeenSection + 1) {
+      // Warisi format/start dari section perantara yang tidak menghasilkan elemen halaman sendiri
+      if (secIdx > lastSeenSection + 1) {
         for (let mid = lastSeenSection + 1; mid < secIdx; mid++) {
           const midRule = plan.sections[mid];
           if (midRule?.pgNumFmt) activeFmt = midRule.pgNumFmt;
-          if (midRule && midRule.pgNumStart !== null && secRule.pgNumStart === null) {
-            pageCounter = midRule.pgNumStart - 1;
+          if (midRule && midRule.pgNumStart !== null && secRule?.pgNumStart === null) {
+            pageCounter =
+              secRule.sectionBreakType === "continuous"
+                ? midRule.pgNumStart - 1
+                : midRule.pgNumStart;
           }
           seenSections.add(mid);
         }
@@ -635,8 +714,15 @@ export function computePageNumberPlacements(
           rightMarginMm: fallbackRightMm,
         };
       }
+      if (page.hasBodyChapterStart && activeFmt !== "decimal") {
+        activeFmt = "decimal";
+        pageCounter = 1;
+      } else if (idx === 0 || (!seenSections.has(0) && activeFmt === "decimal" && fallbackRule.pageNumbering.mode === "kampus")) {
+        activeFmt = fallbackRule.pageNumbering.mode === "kampus" ? "lowerRoman" : "decimal";
+      }
       const isSuppressFirst = fallbackRule.pageNumbering.suppressCover && idx === 0;
-      const fallbackFmt = fallbackRule.pageNumbering.mode === "kampus" ? "lowerRoman" : "decimal";
+      const fallbackFmt =
+        fallbackRule.pageNumbering.mode === "kampus" ? activeFmt : "decimal";
       const placement =
         fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
       return {
@@ -700,27 +786,232 @@ export function computePageNumberPlacements(
   });
 }
 
-function getSectionContentTextCandidates(sectionEl: Element): string[] {
-  const out: string[] = [];
-  const articles = Array.from(sectionEl.querySelectorAll(":scope > article"));
-  const roots = articles.length > 0 ? articles : [sectionEl];
-  for (const root of roots) {
-    const blocks = Array.from(root.querySelectorAll("p, table"));
-    for (const blk of blocks) {
-      if (blk.tagName === "P" && blk.closest("table") !== null) continue;
-      const txt = normalizeTextForMatch(blk.textContent ?? "");
-      if (txt) {
-        out.push(txt);
-        if (out.length >= 6) return out;
-      }
+export interface RenderedSectionCandidate {
+  textNorm: string;
+  compactNorm: string;
+  isTocLike: boolean;
+  isChapterOneHeading: boolean;
+  kind: "p" | "tbl";
+}
+
+function extractDomBlockTextWithBreaks(el: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const val = node.nodeValue ?? node.textContent ?? "";
+      if (val) parts.push(val.replace(/\u2003/g, " "));
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node as Element).tagName.toUpperCase();
+    if (tag === "BR") {
+      parts.push(" ");
+      return;
+    }
+    for (let i = 0; i < node.childNodes.length; i++) {
+      walk(node.childNodes[i]);
+    }
+    if (tag === "TD" || tag === "TH" || tag === "P" || tag === "LI" || tag === "DIV") {
+      parts.push(" ");
+    }
+  };
+  walk(el);
+  return normalizeTextForMatch(parts.join(""));
+}
+
+function hasAncestorTag(el: Element, stopAt: Element | null, tagUpperSet: Set<string>): boolean {
+  let curr: Node | null = el;
+  while (curr && curr.nodeType === 1) {
+    const elem = curr as Element;
+    if (tagUpperSet.has(elem.tagName.toUpperCase())) return true;
+    if (curr === stopAt) break;
+    curr = elem.parentNode;
+  }
+  return false;
+}
+
+function hasDescendantLinkOrLeader(el: Element): boolean {
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const ce = child as Element;
+    if (
+      ce.tagName.toUpperCase() === "A" ||
+      ce.getAttribute("data-docx-tab-leader") !== null ||
+      hasDescendantLinkOrLeader(ce)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getDirectChildrenByTag(parent: Element, tagLower: string): Element[] {
+  const out: Element[] = [];
+  for (let i = 0; i < parent.childNodes.length; i++) {
+    const child = parent.childNodes[i];
+    if (child.nodeType === 1 && (child as Element).tagName.toLowerCase() === tagLower) {
+      out.push(child as Element);
     }
   }
   return out;
 }
 
+function getFirstDescendantByTag(root: Element, tagLower: string): Element | null {
+  for (let i = 0; i < root.childNodes.length; i++) {
+    const child = root.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const elem = child as Element;
+    if (elem.tagName.toLowerCase() === tagLower) return elem;
+    const nested = getFirstDescendantByTag(elem, tagLower);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function collectContentBlocks(root: Element): Element[] {
+  const out: Element[] = [];
+  const walk = (node: Element) => {
+    const tag = node.tagName.toUpperCase();
+    if (tag === "HEADER" || tag === "FOOTER") return;
+    if (tag === "TABLE") {
+      out.push(node);
+      return;
+    }
+    if (tag === "P") {
+      out.push(node);
+    }
+    for (let i = 0; i < node.childNodes.length; i++) {
+      const child = node.childNodes[i];
+      if (child.nodeType === 1) {
+        walk(child as Element);
+      }
+    }
+  };
+  for (let i = 0; i < root.childNodes.length; i++) {
+    const child = root.childNodes[i];
+    if (child.nodeType === 1) {
+      walk(child as Element);
+    }
+  }
+  return out;
+}
+
+export function isDomElementTocLike(blk: Element, textNorm: string): boolean {
+  if (
+    hasAncestorTag(blk, null, new Set(["A"])) ||
+    hasDescendantLinkOrLeader(blk)
+  ) {
+    return true;
+  }
+  const className = (blk.getAttribute("class") ?? "").toString();
+  if (/(?:^|[_\s-])toc\d*(?:$|[_\s-])/i.test(className)) return true;
+  const rawText = blk.textContent ?? "";
+  if (/(?:\t|\u2003)\s*(?:\d+|[ivxlcdm]+)\s*$/i.test(rawText)) return true;
+  return DOT_LEADER_PAGE_RE.test(textNorm);
+}
+
+function getSectionContentCandidates(sectionEl: Element): RenderedSectionCandidate[] {
+  const out: RenderedSectionCandidate[] = [];
+  const articles = getDirectChildrenByTag(sectionEl, "article");
+  const roots = articles.length > 0 ? articles : [sectionEl];
+  let inDomTocZone = false;
+
+  for (const root of roots) {
+    const blocks = collectContentBlocks(root);
+    for (const blk of blocks) {
+      if (hasAncestorTag(blk, sectionEl, new Set(["HEADER", "FOOTER"]))) continue;
+      const textNorm = extractDomBlockTextWithBreaks(blk);
+      if (!textNorm) continue;
+
+      const kind: "p" | "tbl" = blk.tagName.toUpperCase() === "TABLE" ? "tbl" : "p";
+      const explicitToc = isDomElementTocLike(blk, textNorm);
+      const isTocHeading = kind === "p" && TOC_SECTION_HEADING_RE.test(textNorm);
+      if (isTocHeading) {
+        inDomTocZone = true;
+      } else if (
+        inDomTocZone &&
+        kind === "p" &&
+        !explicitToc &&
+        BODY_CHAPTER_ANY_HEADING_RE.test(textNorm) &&
+        !TRAILING_PAGE_TOKEN_RE.test(textNorm)
+      ) {
+        inDomTocZone = false;
+      }
+
+      const isTocLike =
+        explicitToc ||
+        (inDomTocZone &&
+          kind === "p" &&
+          !isTocHeading &&
+          TRAILING_PAGE_TOKEN_RE.test(textNorm) &&
+          /[A-Za-z].*\s+(?:\d+|[ivxlcdm]+)\s*$/i.test(textNorm));
+
+      const isChapterOneHeading =
+        kind === "p" &&
+        !isTocLike &&
+        !isTocHeading &&
+        BODY_CHAPTER_ONE_HEADING_RE.test(textNorm);
+
+      out.push({
+        textNorm,
+        compactNorm: compactTextForMatch(textNorm),
+        isTocLike,
+        isChapterOneHeading,
+        kind,
+      });
+    }
+  }
+  return out;
+}
+
+export function doesCandidateMatchAnchor(
+  cand: Pick<RenderedSectionCandidate, "textNorm" | "compactNorm" | "isTocLike" | "kind">,
+  anchor: DocxParagraphSectionAnchor,
+  minPrefixLen = 8
+): boolean {
+  if (anchor.isTocEntry !== undefined && cand.isTocLike !== anchor.isTocEntry) {
+    return false;
+  }
+  if (anchor.textNorm === cand.textNorm) return true;
+  if (
+    (cand.kind === "tbl" || anchor.kind === "tbl") &&
+    cand.compactNorm.length >= 4 &&
+    compactTextForMatch(anchor.textNorm) === cand.compactNorm
+  ) {
+    return true;
+  }
+  if (cand.textNorm.length >= minPrefixLen && anchor.textNorm.length >= minPrefixLen) {
+    return (
+      anchor.textNorm.startsWith(cand.textNorm.slice(0, 28)) ||
+      cand.textNorm.startsWith(anchor.textNorm.slice(0, 28))
+    );
+  }
+  return false;
+}
+
+export function findFirstBodyDecimalSectionIndex(plan: DocxPaginationPlan): number {
+  let sawRomanSection = false;
+  for (let i = 0; i < plan.sections.length; i++) {
+    const sec = plan.sections[i];
+    if (sec.pgNumFmt === "lowerRoman" || sec.pgNumFmt === "upperRoman") {
+      sawRomanSection = true;
+      continue;
+    }
+    if (sec.pgNumFmt === "decimal" && (sawRomanSection || sec.pgNumStart === 1)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function renderedSectionHasBodyChapterOne(sectionEl: Element): boolean {
+  return getSectionContentCandidates(sectionEl).some((c) => c.isChapterOneHeading);
+}
+
 /**
  * Maps rendered `docx-preview` `<section>` elements back to OOXML `<w:sectPr>` indices
- * by aligning block text anchors sequentially (handles multi-page sections and page breaks).
+ * by aligning block text anchors sequentially without truncating dense pages or false-matching TOC entries.
  */
 export function mapRenderedSectionsToOoxmlIndex(
   renderedSections: Element[],
@@ -732,43 +1023,92 @@ export function mapRenderedSectionsToOoxmlIndex(
   }
 
   const anchors = plan.paragraphAnchors;
+  const firstBodyDecimalIdx = findFirstBodyDecimalSectionIndex(plan);
   let anchorCursor = 0;
   let lastSectionIdx = 0;
 
   return renderedSections.map((secEl, secPos) => {
-    const candidates = getSectionContentTextCandidates(secEl);
-    let firstMatchSec: number | null = null;
+    const candidates = getSectionContentCandidates(secEl);
     let lastMatchSec: number | null = null;
+    let scanCursor = anchorCursor;
 
+    const nearLimit = Math.min(
+      anchors.length,
+      scanCursor + Math.max(40, candidates.length * 4)
+    );
     for (const cand of candidates) {
-      const lookaheadEnd = Math.min(anchors.length, anchorCursor + 25);
-      for (let i = anchorCursor; i < lookaheadEnd; i++) {
-        const anchor = anchors[i];
-        const exact = anchor.textNorm === cand;
-        const prefix =
-          !exact &&
-          cand.length >= 8 &&
-          anchor.textNorm.length >= 8 &&
-          (anchor.textNorm.startsWith(cand.slice(0, 28)) ||
-            cand.startsWith(anchor.textNorm.slice(0, 28)));
-        if (exact || prefix) {
-          if (firstMatchSec === null) firstMatchSec = anchor.sectionIndex;
-          lastMatchSec = anchor.sectionIndex;
-          anchorCursor = i + 1;
+      for (let i = scanCursor; i < nearLimit; i++) {
+        if (doesCandidateMatchAnchor(cand, anchors[i])) {
+          lastMatchSec = anchors[i].sectionIndex;
+          scanCursor = i + 1;
+          break;
+        }
+      }
+    }
+
+    // Recovery pass: jika anchorCursor tertinggal di halaman sebelumnya (>40 blok non-match),
+    // cari maju ke sisa dokumen dengan kecocokan kuat dan perbarui scanCursor.
+    if (lastMatchSec === null && candidates.length > 0 && anchorCursor < anchors.length) {
+      let recoveryStart = -1;
+      for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+        const cand = candidates[cIdx];
+        if (cand.textNorm.length < 6) continue;
+        for (let i = anchorCursor; i < anchors.length; i++) {
+          const anchor = anchors[i];
+          if (doesCandidateMatchAnchor(cand, anchor, 12)) {
+            recoveryStart = i;
+            lastMatchSec = anchor.sectionIndex;
+            scanCursor = i + 1;
+            break;
+          }
+        }
+        if (recoveryStart >= 0) {
+          for (let k = cIdx + 1; k < candidates.length; k++) {
+            const nextCand = candidates[k];
+            const remLimit = Math.min(anchors.length, scanCursor + 30);
+            for (let i = scanCursor; i < remLimit; i++) {
+              if (doesCandidateMatchAnchor(nextCand, anchors[i])) {
+                lastMatchSec = anchors[i].sectionIndex;
+                scanCursor = i + 1;
+                break;
+              }
+            }
+          }
           break;
         }
       }
     }
 
     if (lastMatchSec !== null) {
-      lastSectionIdx = lastMatchSec;
-      return lastMatchSec;
+      anchorCursor = scanCursor;
+    }
+
+    const hasBodyChapOne = candidates.some((c) => c.isChapterOneHeading);
+    if (
+      firstBodyDecimalIdx >= 0 &&
+      hasBodyChapOne &&
+      (lastMatchSec === null || lastMatchSec < firstBodyDecimalIdx)
+    ) {
+      lastMatchSec = firstBodyDecimalIdx;
+      const firstBodyAnchorIdx = anchors.findIndex(
+        (a, idx) => idx >= anchorCursor && a.sectionIndex >= firstBodyDecimalIdx
+      );
+      if (firstBodyAnchorIdx >= 0) {
+        anchorCursor = firstBodyAnchorIdx + 1;
+      }
+    }
+
+    if (lastMatchSec !== null) {
+      lastSectionIdx = Math.max(lastSectionIdx, lastMatchSec);
+      return lastSectionIdx;
     }
 
     // Fallback heuristik jika halaman hanya berisi gambar (mis. Cover bergambar / lampiran gambar)
+    const footerEl = getFirstDescendantByTag(secEl, "footer");
+    const headerEl = getFirstDescendantByTag(secEl, "header");
     const hasFooterOrHeader =
-      Boolean((secEl.querySelector("footer")?.textContent ?? "").trim()) ||
-      Boolean((secEl.querySelector("header")?.textContent ?? "").trim());
+      Boolean((footerEl?.textContent ?? "").trim()) ||
+      Boolean((headerEl?.textContent ?? "").trim());
     if (secPos === 0 && !hasFooterOrHeader && plan.sections[0]?.titlePg) {
       return 0;
     }

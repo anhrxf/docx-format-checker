@@ -89,6 +89,12 @@ class DOMText extends DOMNode {
     super(3);
     this.data = data;
   }
+  get nodeValue() {
+    return this.data;
+  }
+  set nodeValue(val) {
+    this.data = String(val ?? "");
+  }
   cloneNode() {
     return new DOMText(this.data);
   }

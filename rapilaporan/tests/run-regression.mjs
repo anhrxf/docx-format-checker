@@ -71,7 +71,10 @@ const {
   computePageNumberPlacements,
   formatDocxPageNumber,
   mapDocxFontToJsPdf,
+  mapRenderedSectionsToOoxmlIndex,
+  renderedSectionHasBodyChapterOne,
 } = require(path.join(PROJECT_ROOT, "src/lib/docxPagination.ts"));
+const { applyResolvedPageNumbersToDom } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
@@ -7442,6 +7445,155 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         assert.equal(runs.length, 1, `Already fully-italicized caption '${prefix}' must skip EYD run-splitting; got ${runs.length} runs`);
         assert.equal(isRunItalicOn(runs[0]), true, `Already fully-italicized caption '${prefix}' must keep <w:i/> intact`);
       }
+    }
+
+    // Case M: Preview Section-to-Page Pagination Mapping (dense DAFTAR ISI -> BAB I -> BAB II 2.2-2.5 decimal, never Roman iv)
+    {
+      const tocLinesXml = [];
+      for (let tIdx = 1; tIdx <= 38; tIdx++) {
+        const label =
+          tIdx === 1
+            ? "BAB 1 PENDAHULUAN"
+            : tIdx === 2
+              ? "1.1 Latar Belakang"
+              : tIdx === 20
+                ? "BAB 2 TINJAUAN PUSTAKA"
+                : tIdx === 30
+                  ? "2.2 Deskripsi Sistem"
+                  : tIdx === 35
+                    ? "2.5 Kesimpulan Teori"
+                    : `Subbagian Daftar Isi ${tIdx}`;
+        tocLinesXml.push(
+          `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr>` +
+            `<w:r><w:t>${label}</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>${Math.ceil(tIdx / 8)}</w:t></w:r></w:p>`
+        );
+      }
+
+      const previewSyncZip = new JSZip();
+      previewSyncZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      previewSyncZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      previewSyncZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+      );
+      previewSyncZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+          `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Tahun 2025</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+          tocLinesXml.join("") +
+          `<w:p><w:r><w:t>DAFTAR GAMBAR</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>` +
+          `<w:p><w:r><w:t>Gambar 1.1 Diagram Arsitektur\t1</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Paragraf pembuka penelitian pada bab pertama.</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 2 TINJAUAN PUSTAKA</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>2.2 Deskripsi Sistem</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>2.5 Ringkasan</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>Akhir tinjauan pustaka sebelum lampiran landscape.</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Tabel lampiran data evaluasi.</w:t></w:r></w:p>` +
+          `<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="2268" w:right="2268" w:bottom="1701" w:left="1701"/></w:sectPr>` +
+          `</w:body></w:document>`
+      );
+
+      const psFile = new File([await previewSyncZip.generateAsync({ type: "nodebuffer" })], "preview-bab2-sync.docx", { type: DOCX_MIME });
+      const fixedPsBlob = await autoFixDocx(psFile, idSkripsiRule, { mode: "ai" });
+      const psPlan = await extractDocxPaginationPlan(fixedPsBlob);
+
+      // 1. Verify OOXML <w:sectPr> boundaries: paragraph carrying sectPr stays in preceding section, never applied to content after it
+      assert.equal(psPlan.sections.length, 4, `Expected 4 OOXML sections (Cover, Front, Body portrait, Landscape), got ${psPlan.sections.length}`);
+      assert.equal(psPlan.sections[0].titlePg, true);
+      assert.equal(psPlan.sections[1].pgNumFmt, "lowerRoman");
+      assert.equal(psPlan.sections[1].pgNumStart, 2);
+      assert.equal(psPlan.sections[2].pgNumFmt, "decimal");
+      assert.equal(psPlan.sections[2].pgNumStart, 1);
+      assert.equal(psPlan.sections[3].pgNumFmt, "decimal");
+      assert.equal(psPlan.sections[3].pgNumStart, null);
+
+      const beforeLampiranAnchor = psPlan.paragraphAnchors.find((a) =>
+        a.textNorm.includes("Akhir tinjauan pustaka sebelum lampiran landscape")
+      );
+      const lampiranAnchor = psPlan.paragraphAnchors.find((a) => a.textNorm === "LAMPIRAN");
+      assert.equal(beforeLampiranAnchor?.sectionIndex, 2, "Paragraph carrying <w:sectPr> must keep preceding sectionIndex 2");
+      assert.equal(lampiranAnchor?.sectionIndex, 3, "Content after <w:sectPr> must advance to sectionIndex 3");
+
+      // 2. Simulate rendered docx-preview DOM sections (dense 38-item DAFTAR ISI on one section -> DAFTAR GAMBAR -> BAB I -> BAB II 2.2-2.5 -> LAMPIRAN)
+      const tocDomHtml = Array.from({ length: 38 }, (_unused, idx) => {
+        const num = idx + 1;
+        const label =
+          num === 1
+            ? "BAB I PENDAHULUAN"
+            : num === 2
+              ? "1.1 Latar Belakang"
+              : num === 20
+                ? "BAB II TINJAUAN PUSTAKA"
+                : num === 30
+                  ? "2.2 Deskripsi Sistem"
+                  : num === 35
+                    ? "2.5 Kesimpulan Teori"
+                    : `Subbagian Daftar Isi ${num}`;
+        return `<p>${label}<span data-docx-tab-leader="dot">\t</span><span>${Math.ceil(num / 8)}</span></p>`;
+      }).join("");
+
+      const mockDomXml =
+        `<div class="docx-wrapper">` +
+        `<section class="docx"><article><p>SKRIPSI</p><p>Tahun 2025</p></article></section>` +
+        `<section class="docx"><article><p>DAFTAR ISI</p>${tocDomHtml}</article><footer><p><span>ii</span></p></footer></section>` +
+        `<section class="docx"><article><p>DAFTAR GAMBAR</p><p>Gambar 1.1 Diagram Arsitektur 1</p></article><footer><p><span>ii</span></p></footer></section>` +
+        `<section class="docx"><article><p>BAB I PENDAHULUAN</p><p>1.1 Latar Belakang</p><p>Paragraf pembuka penelitian pada bab pertama.</p></article><footer><p><span>1</span></p></footer></section>` +
+        `<section class="docx"><article><p>BAB II TINJAUAN PUSTAKA</p><p>2.2 Deskripsi Sistem</p><p>2.5 Ringkasan</p><p>Akhir tinjauan pustaka sebelum lampiran landscape.</p></article><footer><p><span>1</span></p></footer></section>` +
+        `<section class="docx"><article><p>LAMPIRAN</p><p>Tabel lampiran data evaluasi.</p></article><footer><p><span>1</span></p></footer></section>` +
+        `</div>`;
+
+      const mockWrapper = parser.parseFromString(mockDomXml, "application/xml").documentElement;
+      const renderedSecs = Array.from(mockWrapper.childNodes).filter(
+        (n) => n.nodeType === 1 && n.tagName.toLowerCase() === "section"
+      );
+
+      const mappedIndices = mapRenderedSectionsToOoxmlIndex(renderedSecs, psPlan);
+      assert.deepEqual(
+        mappedIndices,
+        [0, 1, 1, 2, 2, 3],
+        `Preview section mapping must advance out of Front (1) at BAB I into Body (2) and Landscape (3); got ${JSON.stringify(mappedIndices)}`
+      );
+
+      const domPlacements = applyResolvedPageNumbersToDom(mockWrapper, psPlan);
+      assert.deepEqual(
+        domPlacements.map((p) => p.label),
+        ["", "ii", "iii", "1", "2", "3"],
+        `Preview footer labels must reset at BAB I -> 1, render BAB II (2.2-2.5) as '2' (NEVER 'iv'), and continue landscape as '3'; got ${JSON.stringify(domPlacements.map((p) => p.label))}`
+      );
+      const renderedFooters = renderedSecs.map((sec) => {
+        const f = sec.getElementsByTagName("footer")[0];
+        return f ? (f.textContent ?? "").trim() : "";
+      });
+      assert.deepEqual(
+        renderedFooters,
+        ["", "ii", "iii", "1", "2", "3"],
+        `DOM <footer> elements must contain patched labels ['', 'ii', 'iii', '1', '2', '3']; got ${JSON.stringify(renderedFooters)}`
+      );
+
+      // 3. Verify Arabic 'BAB 1' vs Roman 'BAB I' chapter detection excludes static TOC lines
+      const fallbackCheckDoc = parser.parseFromString(
+        `<div>` +
+          `<section><article><p>DAFTAR ISI</p><p>BAB 1 PENDAHULUAN<span>\u2003</span><span>1</span></p><p><a>BAB I TINJAUAN</a></p></article></section>` +
+          `<section><article><p>BAB 1 PENDAHULUAN</p><p>Uraian isi bab 1.</p></article></section>` +
+          `<section><article><p>BAB I PENDAHULUAN</p><p>Uraian isi bab I.</p></article></section>` +
+        `</div>`,
+        "application/xml"
+      ).documentElement;
+      const fbSecs = Array.from(fallbackCheckDoc.childNodes).filter((n) => n.nodeType === 1);
+      assert.equal(renderedSectionHasBodyChapterOne(fbSecs[0]), false, "TOC entries under DAFTAR ISI (BAB 1 / linked BAB I) must NOT trigger Chapter 1 body detection");
+      assert.equal(renderedSectionHasBodyChapterOne(fbSecs[1]), true, "Standalone Arabic 'BAB 1 PENDAHULUAN' must trigger Chapter 1 body detection");
+      assert.equal(renderedSectionHasBodyChapterOne(fbSecs[2]), true, "Standalone Roman 'BAB I PENDAHULUAN' must trigger Chapter 1 body detection");
     }
   }
 }

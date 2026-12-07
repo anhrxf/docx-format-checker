@@ -176,7 +176,9 @@ export function DocxPreview({
   const isLoading = Boolean(activeBlob) && loading;
   const effectiveEditMode = editMode && canEdit && !showOriginal && Boolean(fixedBlob);
 
-  // Bersihkan pilihan saat dokumen baru dimuat atau hak edit berubah nonaktif
+  // Bersihkan pilihan saat dokumen baru dimuat atau hak edit berubah nonaktif,
+  // serta pastikan tampilan otomatis berpindah ke hasil terbaru setelah auto-formatting.
+  const [prevFixedBlob, setPrevFixedBlob] = useState<Blob | null>(fixedBlob);
   const [prevOriginalBlob, setPrevOriginalBlob] = useState<Blob | null>(originalBlob);
   const [prevCanEdit, setPrevCanEdit] = useState<boolean>(canEdit);
   const [prevFocusNonce, setPrevFocusNonce] = useState<number | null>(
@@ -185,6 +187,13 @@ export function DocxPreview({
   const [pendingFocusIdx, setPendingFocusIdx] = useState<number | null>(
     focusParagraphRequest ? focusParagraphRequest.paragraphIndex : null
   );
+
+  if (fixedBlob !== prevFixedBlob) {
+    setPrevFixedBlob(fixedBlob);
+    if (fixedBlob) {
+      setShowOriginal(false);
+    }
+  }
 
   if (originalBlob !== prevOriginalBlob || (!canEdit && prevCanEdit)) {
     setPrevOriginalBlob(originalBlob);
@@ -280,8 +289,14 @@ export function DocxPreview({
 
     if (!renderContainer || !styleContainer) return;
 
+    const viewportEl = viewportRef.current;
     renderContainer.innerHTML = "";
     styleContainer.innerHTML = "";
+    if (viewportEl) {
+      viewportEl
+        .querySelectorAll("style[data-docx-preview-counter-fix]")
+        .forEach((el) => el.remove());
+    }
     if (sizer) {
       sizer.style.width = "";
       sizer.style.height = "";
