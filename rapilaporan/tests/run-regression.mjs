@@ -3055,6 +3055,197 @@ async function verifyHybridAiMode() {
       (iEl) => attrW(iEl, "val") !== "0" && attrW(iEl, "val") !== "false"
     );
     assert.equal(enItalicNodes.length, 0, "English document must have 0 italicized runs when documentLanguage==='en'");
+
+    // G. Regression check for Cover sectPr placement after "Tahun 2025", zero double break after sectPr,
+    // preset center enforcement for H1/front_matter_title, protected headings (DAFTAR PUSTAKA/LAMPIRAN),
+    // multi-word foreign phrases, and Mode Standar exact 4-4-3-3 cm margins.
+    const layoutFixZip = new JSZip();
+    layoutFixZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    layoutFixZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    layoutFixZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>`
+    );
+    layoutFixZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>ANALISIS SISTEM INFORMASI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Disusun oleh: Budi</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>FAKULTAS ILMU KOMPUTER</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Tahun 2025</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>` +
+        `<w:p/>` +
+        `<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">BAB 1 PENDAHULUAN\t1</w:t></w:r></w:p>` +
+        `<w:p/>` +
+        `<w:p><w:pPr><w:pageBreakBefore/><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">Penelitian memanfaatkan dashboard monitoring serta algoritma machine learning dan raw data pada Gantt chart.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>BAB 2</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>TINJAUAN PUSTAKA</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>[1] Pressman, R. S. (2020). Software Engineering. McGraw-Hill.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2250" w:right="1680" w:bottom="1680" w:left="2250"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+
+    const layoutBuf = await layoutFixZip.generateAsync({ type: "nodebuffer" });
+    const layoutFile = new File([layoutBuf], "layout-regression.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // Mode Standar must apply exact 4-4-3-3 cm (2268/2268/1701/1701 twips) even if initial margin delta <= 60 twips
+    const stdLayoutBlob = await autoFixDocx(layoutFile, rule, { mode: "standard" });
+    const stdLayoutZip = await JSZip.loadAsync(await stdLayoutBlob.arrayBuffer());
+    const stdLayoutDoc = parser.parseFromString(
+      await stdLayoutZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const stdSectPrs = Array.from(stdLayoutDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+    assert.ok(stdSectPrs.length >= 1, "Mode Standar must preserve sectPr");
+    for (const sp of stdSectPrs) {
+      const pgMar = directChild(sp, "pgMar");
+      assert.equal(attrW(pgMar, "top"), "2268", "Mode Standar top margin must be exact 2268 twips (4 cm)");
+      assert.equal(attrW(pgMar, "left"), "2268", "Mode Standar left margin must be exact 2268 twips (4 cm)");
+      assert.equal(attrW(pgMar, "right"), "1701", "Mode Standar right margin must be exact 1701 twips (3 cm)");
+      assert.equal(attrW(pgMar, "bottom"), "1701", "Mode Standar bottom margin must be exact 1701 twips (3 cm)");
+    }
+
+    // Mode AI with adversarial alignment:"left" & role:"bibliography" on major headings
+    const aiLayoutAnalysis = {
+      documentLanguage: "id",
+      detectedProperNouns: [],
+      bab1StartIndex: 9,
+      roleSuggestions: [],
+      source: "ai",
+      modelUsed: "gemini-3.7-flash",
+      paragraphDecisions: [
+        { index: 6, role: "front_matter_title", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+        { index: 9, role: "heading1", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+        {
+          index: 10,
+          role: "body",
+          italicTerms: ["dashboard monitoring", "machine learning", "raw data", "Gantt chart"],
+        },
+        { index: 11, role: "heading1", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+        { index: 12, role: "heading1", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+        { index: 13, role: "bibliography", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+        { index: 14, role: "bibliography", italicTerms: [] },
+        { index: 15, role: "bibliography", pageBreakBefore: true, alignment: "left", italicTerms: [] },
+      ],
+    };
+
+    const fixedLayoutBlob = await autoFixDocx(layoutFile, rule, {
+      mode: "ai",
+      aiAnalysis: aiLayoutAnalysis,
+    });
+    const fixedLayoutZip = await JSZip.loadAsync(await fixedLayoutBlob.arrayBuffer());
+    const fixedLayoutDoc = parser.parseFromString(
+      await fixedLayoutZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixedLayoutPs = Array.from(fixedLayoutDoc.getElementsByTagNameNS(W_NS, "p"));
+
+    const facultyP = fixedLayoutPs.find((p) => getParaText(p) === "FAKULTAS ILMU KOMPUTER");
+    const yearP = fixedLayoutPs.find((p) => getParaText(p) === "Tahun 2025");
+    assert.ok(facultyP && yearP, "Cover faculty & year paragraphs must exist");
+    assert.equal(
+      directChild(directChild(facultyP, "pPr"), "sectPr"),
+      null,
+      "Cover sectPr must NOT precede trailing cover line 'Tahun 2025'"
+    );
+    assert.ok(
+      directChild(directChild(yearP, "pPr"), "sectPr"),
+      "Cover sectPr must be placed AFTER trailing cover line 'Tahun 2025'"
+    );
+
+    const daftarIsiP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR ISI");
+    const bab1P = fixedLayoutPs.find((p) => getParaText(p) === "BAB 1 PENDAHULUAN");
+    const bab2P = fixedLayoutPs.find((p) => getParaText(p) === "BAB 2");
+    const daftarPustakaP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR PUSTAKA");
+    const refItemP = fixedLayoutPs.find((p) => getParaText(p).includes("Pressman"));
+    const lampiranP = fixedLayoutPs.find((p) => getParaText(p) === "LAMPIRAN");
+
+    assert.equal(
+      directChild(directChild(daftarIsiP, "pPr"), "pageBreakBefore"),
+      null,
+      "DAFTAR ISI immediately after Cover sectPr must NOT also have pageBreakBefore"
+    );
+    assert.equal(
+      directChild(directChild(bab1P, "pPr"), "pageBreakBefore"),
+      null,
+      "BAB 1 immediately after TOC sectPr must NOT also have pageBreakBefore"
+    );
+    assert.ok(
+      directChild(directChild(bab2P, "pPr"), "pageBreakBefore"),
+      "BAB 2 not directly after sectPr must keep pageBreakBefore"
+    );
+    assert.ok(
+      directChild(directChild(daftarPustakaP, "pPr"), "pageBreakBefore"),
+      "DAFTAR PUSTAKA not directly after sectPr must receive pageBreakBefore"
+    );
+
+    for (const [label, pEl] of [
+      ["DAFTAR ISI", daftarIsiP],
+      ["BAB 1 PENDAHULUAN", bab1P],
+      ["BAB 2", bab2P],
+      ["DAFTAR PUSTAKA", daftarPustakaP],
+      ["LAMPIRAN", lampiranP],
+    ]) {
+      assert.equal(
+        attrW(directChild(directChild(pEl, "pPr"), "jc"), "val"),
+        "center",
+        `${label} must enforce preset center alignment even if AI suggested left`
+      );
+      assert.equal(
+        attrW(directChild(directChild(pEl, "pPr"), "pStyle"), "val"),
+        "Heading1",
+        `${label} must keep pStyle=Heading1`
+      );
+    }
+
+    for (const [label, hEl] of [
+      ["DAFTAR PUSTAKA", daftarPustakaP],
+      ["LAMPIRAN", lampiranP],
+    ]) {
+      const hPPr = directChild(hEl, "pPr");
+      const hInd = directChild(hPPr, "ind");
+      assert.equal(
+        attrW(hInd, "hanging"),
+        null,
+        `${label} must NEVER receive bibliography hanging indent`
+      );
+      assert.ok(directChild(hPPr, "keepNext"), `${label} must keep anti-orphan keepNext`);
+    }
+    assert.equal(
+      attrW(directChild(directChild(refItemP, "pPr"), "ind"), "hanging"),
+      "720",
+      "Bibliography reference entry after DAFTAR PUSTAKA must get 720 twip hanging indent"
+    );
+
+    const phraseBodyP = fixedLayoutPs.find((p) =>
+      getParaText(p).includes("dashboard monitoring")
+    );
+    const phraseRuns = collectItalicRunsText(phraseBodyP);
+    for (const phrase of [
+      "dashboard monitoring",
+      "machine learning",
+      "raw data",
+      "Gantt chart",
+    ]) {
+      assert.ok(
+        phraseRuns.some(
+          (rs) => rs.italic && rs.text.toLowerCase().includes(phrase.toLowerCase())
+        ),
+        `Expected multi-word foreign phrase '${phrase}' italicized as complete phrase; runs=${JSON.stringify(phraseRuns)}`
+      );
+    }
   } finally {
     globalThis.fetch = origFetch;
     if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;

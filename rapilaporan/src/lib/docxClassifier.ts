@@ -78,7 +78,72 @@ const TOC_HEADING_RE =
   /^(DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS)\b/i;
 
 export const BIB_HEADING_RE =
-  /^(?:(?:\d+|[IVX]+)\.?\s+)?(DAFTAR PUSTAKA|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
+  /^(?:(?:\d+|[IVX]+)\.?\s+)?(DAFTAR PUSTAKA|DAFTAR REFERENSI|REFERENSI|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
+
+function isCoverClosingLine(txt: string): boolean {
+  const clean = txt.trim();
+  if (!clean || clean.length > 90) return false;
+  if (
+    /^(?:tahun\s*(?:ajaran|akademik)?\s*)?(?:19|20)\d{2}(?:\s*[\/–-]\s*(?:19|20)\d{2})?$/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:19|20)\d{2}$/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s.-]{1,38},?\s*(?:19|20)\d{2}$/i.test(clean) &&
+    !/^(?:bab|bagian|pasal|subbab|daftar|tabel|gambar)\b/i.test(clean)
+  ) {
+    return true;
+  }
+  if (
+    /^(?:program\s+studi|prodi|jurusan|departemen|fakultas|universitas|institut|politeknik|sekolah\s+tinggi|akademi)\b/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasInlinePageBreakBeforeText(p: Element): boolean {
+  let sawText = false;
+  let foundBreakBefore = false;
+  const walk = (node: Element) => {
+    if (foundBreakBefore || sawText) return;
+    for (let i = 0; i < node.childNodes.length; i++) {
+      const child = node.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      const name = el.localName;
+      if (name === "pPr" || name === "sectPr" || name === "rPr") continue;
+      if (name === "br") {
+        const brType = el.getAttribute("w:type") ?? el.getAttribute("type");
+        if (brType === "page") {
+          foundBreakBefore = true;
+          return;
+        }
+      } else if (name === "t") {
+        if ((el.textContent ?? "").trim().length > 0) {
+          sawText = true;
+          return;
+        }
+      } else {
+        walk(el);
+        if (foundBreakBefore || sawText) return;
+      }
+    }
+  };
+  walk(p);
+  return foundBreakBefore;
+}
 
 const FRONT_MATTER_H1_RE =
   /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN)\s*$/i;
@@ -689,18 +754,28 @@ function findCoverEndIndex(
     if (
       nonEmptyCoverLines >= 1 &&
       explicitLvl === 1 &&
+      !isCoverClosingLine(txt) &&
       !hasNearbyClosingCoverSect(i)
     ) {
       return i;
     }
 
     // Halaman 2 APA / cover yang berakhir dengan pageBreakBefore pada judul ulang atau paragraf isi
+    const hasPPrBreak = Boolean(pPr && findDirectChild(pPr, "pageBreakBefore"));
     if (
       nonEmptyCoverLines >= 2 &&
       hasExplicitPageBreak(el) &&
       !hasNearbyClosingCoverSect(i)
     ) {
-      return i;
+      if (hasPPrBreak && !isCoverClosingLine(txt)) {
+        return i;
+      }
+      if (hasInlinePageBreakBeforeText(el) && !isCoverClosingLine(txt)) {
+        return i;
+      }
+      // Page break berada di akhir baris penutup cover (mis. "Tahun 2025" + Ctrl+Enter):
+      // cover berakhir SETELAH paragraf ini, bukan sebelumnya.
+      return i + 1;
     }
 
     // Jika muncul paragraf naratif panjang (>160 char) setelah setidaknya 2 baris cover dan rata kiri/justify, cover sudah lewat
@@ -837,7 +912,15 @@ export function classifyDocumentBlocks(
         hasPageBreak,
         precededBySectionBreak,
       });
-      prevWasSectionBreak = hasSect;
+      const isInvisibleAfterBreak =
+        role === "empty" ||
+        role === "hidden-anchor" ||
+        (role === "protected-empty" && !hasMath && !hasDrawing);
+      prevWasSectionBreak = hasSect
+        ? true
+        : isInvisibleAfterBreak
+          ? prevWasSectionBreak
+          : false;
     };
 
     if (txt && isHiddenTocAnchor(el, txt)) {

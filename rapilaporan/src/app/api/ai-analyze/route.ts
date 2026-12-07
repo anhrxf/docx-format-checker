@@ -30,10 +30,14 @@ Analyze ONLY the plain-text paragraphs and formatting cues ("styleName", "isBold
 
 4. Emit items in "paragraphDecisions" matching exact "index" for every paragraph needing structural or EYD guidance:
    - "role": Choose from "cover", "front_matter_title", "front_matter_body", "toc", "heading1", "heading2", "heading3", "heading4", "body", "list_item", "caption_table", "caption_figure", "table_source", "bibliography", "quote", "code", "skip".
+     * Keep trailing cover lines (institution, faculty, city/year like "Tahun 2025") as "cover".
+     * Standalone section headings ("KATA PENGANTAR", "ABSTRAK", "ABSTRACT", "DAFTAR ISI", "DAFTAR TABEL", "DAFTAR GAMBAR") MUST use "front_matter_title". Standalone "DAFTAR PUSTAKA", "REFERENSI", "BIBLIOGRAPHY", "LAMPIRAN" MUST ALWAYS use "heading1" — NEVER mark those standalone headings as "bibliography" or "body". Only reference entries AFTER "DAFTAR PUSTAKA" get "role": "bibliography".
    - "pageBreakBefore": true ONLY for major top-level section starts (front_matter_title like KATA PENGANTAR / ABSTRAK / DAFTAR ISI, BAB I..BAB V / heading1 chapters, DAFTAR PUSTAKA, LAMPIRAN); false otherwise. Never break cover paragraphs.
    - "alignment": "left", "center", "right", "justify", or "keep".
+     * ALWAYS return "alignment": "center" (or "keep") for "cover", "front_matter_title", and "heading1" (chapters/major section titles like BAB I, DAFTAR ISI, DAFTAR PUSTAKA, LAMPIRAN) — NEVER return "left" for them.
    - "numberingFix": ONLY provide when a heading or numbered label has broken mechanical spacing/punctuation (e.g. "BAB IITINJAUAN PUSTAKA" -> "BAB II TINJAUAN PUSTAKA", "1.1Latar Belakang" -> "1.1 Latar Belakang", "1.2.  Tujuan" -> "1.2 Tujuan"). NEVER rewrite, translate, or alter the user's words! Omit or keep empty if spacing is already clean.
    - "italicTerms": Genuine unassimilated foreign terms/phrases (English, Latin, Arabic transliterations, medical/legal/accounting/engineering/IT phrases) that MUST be italicized under EYD/PUEBI.
+     * ALWAYS capture consecutive multi-word foreign phrases as a single full phrase (e.g., "dashboard monitoring", "machine learning", "raw data", "Gantt chart", "user interface", "supply chain") rather than dropping trailing words or splitting adjacent words.
      * NEVER italicize standard Indonesian or KBBI words ("tanggal", "motto", "pendamping", "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain", "modal").
      * NEVER include proper nouns, ALL-CAPS acronyms, URLs, filenames, snake_case/camelCase, or author names in citations (ONLY "et al." may be italicized inside citations).
    - "excludeTerms": Words in that paragraph that look foreign or are homonyms but MUST stay upright in context (e.g. "modal" in "investasi modal").`;
