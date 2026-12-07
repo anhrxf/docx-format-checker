@@ -116,6 +116,9 @@ export interface AiDocumentAnalysis {
   source: "ai" | "fallback-local";
   requestedModel?: string;
   modelUsed?: string;
+  winningModel?: string;
+  batchesCompleted?: number;
+  batchesTotal?: number;
   fallbackOccurred?: boolean;
   warning?: string;
   fallbackReason?: string;
@@ -126,6 +129,9 @@ export type SanitizedAiRawResponse = Omit<
   | "source"
   | "requestedModel"
   | "modelUsed"
+  | "winningModel"
+  | "batchesCompleted"
+  | "batchesTotal"
   | "warning"
   | "fallbackReason"
   | "fallbackOccurred"

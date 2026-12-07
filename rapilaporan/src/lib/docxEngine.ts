@@ -4036,6 +4036,8 @@ function applyAiBlueprintDirectives(
       if (blk.role !== targetRole) {
         blk.role = targetRole;
         headingStructureCount++;
+      } else if (dec?.role && dec.role !== "body" && dec.role !== "skip") {
+        headingStructureCount++;
       }
       if (
         targetRole === "h1" &&
@@ -4065,6 +4067,7 @@ function applyAiBlueprintDirectives(
       if (dec.role === "cover" || dec.role === "toc" || dec.role === "code") {
         if (trimmed.length <= 140) {
           aiSpecialRoleMap.set(blk.el, dec.role);
+          headingStructureCount++;
         }
         continue;
       }
@@ -4098,7 +4101,10 @@ function applyAiBlueprintDirectives(
           blk.role = mapped;
           blk.text = trimmed;
           headingStructureCount++;
-        } else if (dec.alignment && dec.alignment !== "keep") {
+        } else if (
+          dec.role !== "body" ||
+          (dec.alignment && dec.alignment !== "keep")
+        ) {
           headingStructureCount++;
         }
       }

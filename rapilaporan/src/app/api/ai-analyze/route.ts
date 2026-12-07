@@ -109,7 +109,11 @@ CORE RULES:
    - "id" or "mixed": Indonesian dominant body -> apply Indonesian EYD V foreign-term italicization rules.
 2. "bab1StartIndex": exact integer index if BAB I / BAB 1 / Chapter 1 main body starts in this batch (else match documentMap or null).
 3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms in ANY domain. NEVER italicize them.
-4. "paragraphDecisions" structural rules (respect activeRules strictly):
+4. SPARSE "paragraphDecisions" OUTPUT RULE (CRITICAL FOR TOKEN SPEED):
+   - Emit an entry in "paragraphDecisions" ONLY for paragraphs that actually need an action: "role" != "body", OR "pageBreakBefore" === true, OR non-empty "italicTerms" / "excludeTerms" / "textPatches", OR explicit "alignment" (not "keep") / "numberingFix".
+   - OMIT ordinary "body" paragraphs that need no edits or italics — any omitted paragraph index defaults safely to "body".
+   - Never emit redundant "italicTerms": [] when no italics apply and another field is unchanged.
+5. "paragraphDecisions" structural rules (respect activeRules strictly):
    - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
    - Keep trailing cover lines (institution, city, year) as "role": "cover".
    - Preserve existing Heading1..Heading3 styles ("heading1" / "heading2" / "heading3" / "front_matter_title") on any short standalone title paragraph (<= 120 chars, not ending in a sentence period) unless clearly misapplied to body prose.
@@ -180,7 +184,7 @@ const PASS2_RESPONSE_SCHEMA = {
       type: "ARRAY",
       items: {
         type: "OBJECT",
-        required: ["index", "italicTerms"],
+        required: ["index"],
         properties: {
           index: { type: "INTEGER" },
           role: {
@@ -254,16 +258,23 @@ const PASS2_RESPONSE_SCHEMA = {
 } as const;
 
 const VALID_GEMINI_MODEL_RE = /^gemini-[\w.-]{3,60}$/i;
-const DEFAULT_PRIMARY_MODEL = "gemini-3.7-flash";
+const DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_MODEL_CHAIN = [
+  "gemini-3.5-flash-lite",
   "gemini-3.7-flash",
   "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
 ] as const;
+const TOTAL_SERVER_BUDGET_MS = 50_000;
+const PRIMARY_TIMEOUT_MS = 14_000;
+const LITE_TIMEOUT_MS = 20_000;
+
+function resolveEnvGeminiModel(): string {
+  const raw = process.env.GEMINI_MODEL?.trim() ?? "";
+  return VALID_GEMINI_MODEL_RE.test(raw) ? raw : "";
+}
 
 function resolvePrimaryGeminiModel(): string {
-  const raw = process.env.GEMINI_MODEL?.trim() ?? "";
-  return VALID_GEMINI_MODEL_RE.test(raw) ? raw : DEFAULT_PRIMARY_MODEL;
+  return resolveEnvGeminiModel() || DEFAULT_PRIMARY_MODEL;
 }
 
 function compactUpstreamErrorMessage(raw: string, maxLen = 180): string {
@@ -608,6 +619,9 @@ export async function POST(req: Request) {
         documentMap: sanitizeRawAiDocumentMap({}),
         requestedModel: primaryModel,
         modelUsed: primaryModel,
+        winningModel: primaryModel,
+        batchesCompleted: 1,
+        batchesTotal: 1,
         fallbackOccurred: false,
         source: "ai" as const,
       });
@@ -621,6 +635,9 @@ export async function POST(req: Request) {
       editorialWarnings: [],
       requestedModel: primaryModel,
       modelUsed: primaryModel,
+      winningModel: primaryModel,
+      batchesCompleted: 1,
+      batchesTotal: 1,
       fallbackOccurred: false,
       source: "ai" as const,
     });
@@ -636,10 +653,15 @@ export async function POST(req: Request) {
     VALID_GEMINI_MODEL_RE.test(bodyObj.preferredModel.trim())
       ? bodyObj.preferredModel.trim()
       : "";
+  const envPrimaryModel = resolveEnvGeminiModel();
   const requestedModel = preferredModel || primaryModel;
   const modelChain = Array.from(
     new Set(
-      [preferredModel, primaryModel, ...FALLBACK_MODEL_CHAIN]
+      [
+        preferredModel,
+        ...(preferredModel ? [] : [envPrimaryModel]),
+        ...FALLBACK_MODEL_CHAIN,
+      ]
         .map((m) => m.trim())
         .filter(Boolean)
     )
@@ -662,7 +684,7 @@ export async function POST(req: Request) {
           ...(activeRules ? { activeRules } : {}),
         };
 
-  const deadlineAt = Date.now() + 45_000;
+  const deadlineAt = Date.now() + TOTAL_SERVER_BUDGET_MS;
   const attemptErrors: string[] = [];
   let lastStatus = 502;
   let lastError = "AI_UPSTREAM_ERROR";
@@ -675,19 +697,20 @@ export async function POST(req: Request) {
       model
     )}:generateContent`;
 
-    const isGemini3Family = /^gemini-3(?:\.\d+)?-/i.test(model);
-    const supportsThinkingLevel =
+    const isLiteModel = /-lite(?:-|$)/i.test(model);
+    const perModelTimeoutMs = isLiteModel ? LITE_TIMEOUT_MS : PRIMARY_TIMEOUT_MS;
+    const supportsMinimalThinking =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
 
-    let omitThinkingConfig = !supportsThinkingLevel;
+    let omitThinkingConfig = !supportsMinimalThinking;
     let retriedThinking400 = false;
     let retriedTransient = false;
 
     for (let attempt = 0; attempt < 3; attempt++) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs < 3_500) {
-        attemptErrors.push(`${model}: Timeout 45 detik`);
+        attemptErrors.push(`${model}: Timeout (batas server 50 detik)`);
         lastError = "AI_TIMEOUT";
         lastStatus = 504;
         lastReason = attemptErrors.join(" | ");
@@ -696,15 +719,19 @@ export async function POST(req: Request) {
       }
 
       const generationConfig: Record<string, unknown> = {
-        ...(isGemini3Family ? {} : { temperature: 0.1 }),
+        temperature: 0,
+        maxOutputTokens: 8192,
         ...(!omitThinkingConfig
-          ? { thinkingConfig: { thinkingLevel: "LOW" } }
+          ? { thinkingConfig: { thinkingLevel: "MINIMAL" } }
           : {}),
         responseMimeType: "application/json",
         responseSchema,
       };
 
-      const attemptTimeoutMs = Math.min(18_000, Math.max(4_000, remainingMs));
+      const attemptTimeoutMs = Math.min(
+        perModelTimeoutMs,
+        Math.max(4_000, remainingMs)
+      );
 
       try {
         const geminiRes = await fetch(endpoint, {
@@ -744,9 +771,13 @@ export async function POST(req: Request) {
             continue;
           }
 
+          // Hanya retry 1200ms pada model yang sama jika ini model -lite atau model terakhir;
+          // jika model non-lite lambat mengalami 503/429 sementara fallback -lite tersedia, langsung promosi ke model berikutnya!
+          const hasFallbackModel = mIdx + 1 < modelChain.length;
           if (
             (status === 429 || status === 503) &&
             !retriedTransient &&
+            (isLiteModel || !hasFallbackModel) &&
             deadlineAt - Date.now() > 5_200
           ) {
             retriedTransient = true;
@@ -794,7 +825,7 @@ export async function POST(req: Request) {
           lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
           if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
-            await new Promise((resolve) => setTimeout(resolve, 350));
+            // Langsung coba model cadangan berikutnya
           } else {
             stopChain = true;
           }
@@ -818,6 +849,9 @@ export async function POST(req: Request) {
             documentMap: sanitizedMap,
             requestedModel,
             modelUsed: model,
+            winningModel: model,
+            batchesCompleted: 1,
+            batchesTotal: 1,
             fallbackOccurred,
             ...(fallbackReason ? { fallbackReason } : {}),
             source: "ai" as const,
@@ -834,6 +868,9 @@ export async function POST(req: Request) {
           ...sanitized,
           requestedModel,
           modelUsed: model,
+          winningModel: model,
+          batchesCompleted: 1,
+          batchesTotal: 1,
           fallbackOccurred,
           ...(fallbackReason ? { fallbackReason } : {}),
           source: "ai" as const,
@@ -844,7 +881,7 @@ export async function POST(req: Request) {
           (err.name === "TimeoutError" || err.name === "AbortError");
         const isJsonErr = err instanceof SyntaxError;
         const errDetail = isTimeout
-          ? "Timeout 45 detik"
+          ? `Timeout (${Math.round(perModelTimeoutMs / 1000)} detik)`
           : isJsonErr
             ? "Format JSON respons AI tidak valid"
             : compactUpstreamErrorMessage(
@@ -859,7 +896,9 @@ export async function POST(req: Request) {
         lastReason = attemptErrors.join(" | ");
 
         if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
+          if (!isTimeout) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
         } else {
           stopChain = true;
         }
@@ -875,6 +914,8 @@ export async function POST(req: Request) {
       reason: attemptErrors.length > 0 ? attemptErrors.join(" | ") : lastReason,
       requestedModel,
       attemptErrors,
+      batchesCompleted: 0,
+      batchesTotal: 1,
     },
     { status: lastStatus }
   );

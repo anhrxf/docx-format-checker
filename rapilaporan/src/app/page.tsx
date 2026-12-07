@@ -85,6 +85,9 @@ export default function HomePage() {
     source: "ai" | "fallback-local";
     requestedModel?: string;
     modelUsed?: string;
+    winningModel?: string;
+    batchesCompleted?: number;
+    batchesTotal?: number;
     fallbackOccurred?: boolean;
     fallbackReason?: string;
     editorialWarnings?: AiEditorialWarning[];
@@ -512,6 +515,9 @@ export default function HomePage() {
             source: "ai",
             requestedModel: aiAnalysis.requestedModel,
             modelUsed: aiAnalysis.modelUsed,
+            winningModel: aiAnalysis.winningModel,
+            batchesCompleted: aiAnalysis.batchesCompleted,
+            batchesTotal: aiAnalysis.batchesTotal,
             fallbackOccurred: aiAnalysis.fallbackOccurred,
             fallbackReason: aiAnalysis.fallbackReason,
             editorialWarnings: aiAnalysis.editorialWarnings ?? [],
@@ -525,6 +531,8 @@ export default function HomePage() {
           });
           setAiResultStatus({
             source: "fallback-local",
+            batchesCompleted: aiAnalysis.batchesCompleted,
+            batchesTotal: aiAnalysis.batchesTotal,
             fallbackReason: aiAnalysis.fallbackReason,
             stats: {
               mode: "standard",
@@ -579,18 +587,42 @@ export default function HomePage() {
 
   const aiStatusPill = aiResultStatus
     ? aiResultStatus.source === "ai"
-      ? {
-          tone: "ai" as const,
-          label: `Mode AI Aktif (${
+      ? (() => {
+          const isPartialBatches =
+            typeof aiResultStatus.batchesCompleted === "number" &&
+            typeof aiResultStatus.batchesTotal === "number" &&
+            aiResultStatus.batchesCompleted < aiResultStatus.batchesTotal;
+          const activeModelName =
+            aiResultStatus.winningModel || aiResultStatus.modelUsed || "gemini";
+          const modelDisplay =
             aiResultStatus.fallbackReason ||
             (aiResultStatus.fallbackOccurred &&
               aiResultStatus.requestedModel &&
-              aiResultStatus.modelUsed &&
-              aiResultStatus.requestedModel !== aiResultStatus.modelUsed)
-              ? `${aiResultStatus.modelUsed || "gemini"} · fallback dari ${aiResultStatus.requestedModel || "model utama"}: ${aiResultStatus.fallbackReason || "dialihkan ke model cadangan"}`
-              : aiResultStatus.modelUsed || "gemini"
-          }) · ${aiResultStatus.stats.headingStructureCount} heading/struktur · ${aiResultStatus.stats.pageBreakCount} page-break${aiResultStatus.stats.numberingFixCount > 0 ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran` : ""} · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${aiResultStatus.editorialWarnings?.length ?? 0} temuan editorial`,
-        }
+              aiResultStatus.requestedModel !== activeModelName)
+              ? `${activeModelName} · fallback dari ${
+                  aiResultStatus.requestedModel || "model utama"
+                }: ${
+                  aiResultStatus.fallbackReason || "dialihkan ke model cadangan"
+                }`
+              : activeModelName;
+          const partialBatchNote = isPartialBatches
+            ? ` · ${aiResultStatus.batchesCompleted}/${aiResultStatus.batchesTotal} batch berhasil`
+            : "";
+          return {
+            tone: isPartialBatches ? ("fallback" as const) : ("ai" as const),
+            label: `Mode AI Aktif (${modelDisplay}) · ${
+              aiResultStatus.stats.headingStructureCount
+            } heading/struktur · ${
+              aiResultStatus.stats.pageBreakCount
+            } page-break${
+              aiResultStatus.stats.numberingFixCount > 0
+                ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran`
+                : ""
+            } · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${
+              aiResultStatus.editorialWarnings?.length ?? 0
+            } temuan editorial${partialBatchNote}`,
+          };
+        })()
       : {
           tone: "fallback" as const,
           label: `Mode AI tidak tersedia (${
