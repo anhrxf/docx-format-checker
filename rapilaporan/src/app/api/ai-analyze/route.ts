@@ -271,27 +271,42 @@ const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
 const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
 const LITE_TIMEOUT_MS = 15_000;
 
+function sanitizeApiKeyToken(value: string): string {
+  return value.trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
 function resolveGeminiApiKeys(): string[] {
-  const rawCombined = [
-    ...(process.env.GEMINI_API_KEYS?.split(",") ?? []),
+  const rawSources = [
+    process.env.GEMINI_API_KEYS ?? "",
     process.env.GEMINI_API_KEY ?? "",
   ];
   const seen = new Set<string>();
   const keys: string[] = [];
-  for (const candidate of rawCombined) {
-    const trimmed = candidate.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    keys.push(trimmed);
+  for (const source of rawSources) {
+    if (!source.trim()) continue;
+    for (const part of source.split(/[\s,]+/)) {
+      const clean = sanitizeApiKeyToken(part);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      keys.push(clean);
+    }
   }
   return keys;
 }
 
 function redactApiKeys(text: string, apiKeys: string[]): string {
-  let out = text.replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED]");
+  let out = text
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bAQ\.[A-Za-z0-9_.-]{8,}\b/g, "[REDACTED]")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]");
   for (const key of apiKeys) {
-    if (key && out.includes(key)) {
+    if (!key) continue;
+    if (out.includes(key)) {
       out = out.split(key).join("[REDACTED]");
+    }
+    const encoded = encodeURIComponent(key);
+    if (encoded !== key && out.includes(encoded)) {
+      out = out.split(encoded).join("[REDACTED]");
     }
   }
   return out;
@@ -897,6 +912,7 @@ export async function POST(req: Request) {
       ? rawPrefKeyIdx
       : 0;
   const exhaustedKeyIndexes = new Set<number>();
+  const invalidKeyIndexes = new Set<number>();
   let currentKeyIdx = initialKeyIdx;
 
   const ensureLiteNextInQueue = (afterIdx: number) => {
@@ -916,10 +932,15 @@ export async function POST(req: Request) {
     const model = activeModels[mIdx];
     const modelLower = model.toLowerCase();
     if (exhaustedModels.has(modelLower)) continue;
-
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
+    if (invalidKeyIndexes.has(currentKeyIdx)) {
+      const validKeyIdx = findNextAvailableKeyIndex(
+        invalidKeyIndexes,
+        apiKeys.length,
+        currentKeyIdx
+      );
+      if (validKeyIdx === -1) break;
+      currentKeyIdx = validKeyIdx;
+    }
 
     const isLiteModel = /-lite(?:-|$)/i.test(model);
     const perModelTimeoutMs = isLiteModel
@@ -935,7 +956,9 @@ export async function POST(req: Request) {
     let retriedThinking400 = false;
     let retriedLite503 = false;
     let retriedLite429 = false;
-    const maxAttempts = Math.min(20, Math.max(3, apiKeys.length + 3));
+    let vertexApiVersion: "v1" | "v1beta1" = "v1";
+    let retriedVertexBeta404 = false;
+    const maxAttempts = Math.min(24, Math.max(4, apiKeys.length + 4));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const remainingMs = deadlineAt - Date.now();
@@ -949,6 +972,18 @@ export async function POST(req: Request) {
       }
 
       const activeApiKey = apiKeys[currentKeyIdx];
+      const isVertexExpressKey = activeApiKey.startsWith("AQ.");
+      const endpoint = isVertexExpressKey
+        ? `https://aiplatform.googleapis.com/${vertexApiVersion}/publishers/google/models/${encodeURIComponent(
+            model
+          )}:generateContent?key=${encodeURIComponent(activeApiKey)}`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            model
+          )}:generateContent`;
+      const requestHeaders: Record<string, string> = isVertexExpressKey
+        ? { "Content-Type": "application/json" }
+        : { "Content-Type": "application/json", "x-goog-api-key": activeApiKey };
+
       const generationConfig: Record<string, unknown> = {
         temperature: 0,
         maxOutputTokens: 8192,
@@ -967,10 +1002,7 @@ export async function POST(req: Request) {
       try {
         const geminiRes = await fetch(endpoint, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": activeApiKey,
-          },
+          headers: requestHeaders,
           signal: AbortSignal.timeout(attemptTimeoutMs),
           body: JSON.stringify({
             systemInstruction: {
@@ -992,6 +1024,18 @@ export async function POST(req: Request) {
             await parseGeminiErrorBody(geminiRes, apiKeys);
 
           if (
+            status === 404 &&
+            isVertexExpressKey &&
+            vertexApiVersion === "v1" &&
+            !retriedVertexBeta404 &&
+            deadlineAt - Date.now() > 4_000
+          ) {
+            retriedVertexBeta404 = true;
+            vertexApiVersion = "v1beta1";
+            continue;
+          }
+
+          if (
             status === 400 &&
             !omitThinkingConfig &&
             !retriedThinking400 &&
@@ -1006,12 +1050,14 @@ export async function POST(req: Request) {
           if (status === 429) {
             exhaustedKeyIndexes.add(currentKeyIdx);
             const nextKeyIdx = findNextAvailableKeyIndex(
-              exhaustedKeyIndexes,
+              new Set([...exhaustedKeyIndexes, ...invalidKeyIndexes]),
               apiKeys.length,
               currentKeyIdx
             );
             if (nextKeyIdx !== -1) {
               currentKeyIdx = nextKeyIdx;
+              vertexApiVersion = "v1";
+              retriedVertexBeta404 = false;
               if (isLiteModel) {
                 // Langsung rotasi ke API key berikutnya pada gemini-3.5-flash-lite tanpa jeda
                 continue;
@@ -1059,15 +1105,28 @@ export async function POST(req: Request) {
           }
 
           if (status === 401 || status === 403) {
+            invalidKeyIndexes.add(currentKeyIdx);
             exhaustedKeyIndexes.add(currentKeyIdx);
             const nextKeyIdx = findNextAvailableKeyIndex(
-              exhaustedKeyIndexes,
+              new Set([...exhaustedKeyIndexes, ...invalidKeyIndexes]),
               apiKeys.length,
               currentKeyIdx
             );
             if (nextKeyIdx !== -1) {
               currentKeyIdx = nextKeyIdx;
-              continue;
+              vertexApiVersion = "v1";
+              retriedVertexBeta404 = false;
+              if (isLiteModel) {
+                continue;
+              }
+              ensureLiteNextInQueue(mIdx);
+              attemptErrors.push(
+                formatConciseAttemptError(model, status, errorStatus, errorMessage)
+              );
+              lastError = "AI_UPSTREAM_ERROR";
+              lastStatus = status;
+              lastReason = attemptErrors.join(" | ");
+              break;
             }
           }
 
@@ -1078,7 +1137,10 @@ export async function POST(req: Request) {
           lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
 
-          if (status === 401 || status === 403) {
+          if (
+            (status === 401 || status === 403) &&
+            invalidKeyIndexes.size >= apiKeys.length
+          ) {
             stopChain = true;
           }
           break;

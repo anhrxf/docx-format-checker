@@ -5817,6 +5817,188 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         })
       );
       assert.equal(resPass1Alias.status, 200);
+
+      // Quoted / newline / comma-separated keys pasted into GEMINI_API_KEY + HTTP 401 failover -> valid Key #2
+      delete process.env.GEMINI_API_KEYS;
+      process.env.GEMINI_API_KEY = `" 'AIzaBadQuotedKey11111', \n "AIzaValidSecondKey22222"\n'AIzaBadQuotedKey11111' "`;
+      delete process.env.GEMINI_MODEL;
+
+      const authFailoverCalls = [];
+      globalThis.fetch = async (url, init) => {
+        const keyUsed = init?.headers?.["x-goog-api-key"] ?? init?.headers?.get?.("x-goog-api-key") ?? "";
+        authFailoverCalls.push({ url: String(url), keyUsed });
+        if (keyUsed === "AIzaBadQuotedKey11111") {
+          return new Response(
+            JSON.stringify({ error: { status: "UNAUTHENTICATED", message: "API key not valid." } }),
+            { status: 401 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const res401Failover = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.5" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Paragraf uji key dikutip dan 401 failover.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(res401Failover.status, 200);
+      assert.equal(authFailoverCalls.length, 2, `Expected 401 on sanitized Key #1 then immediate 200 on Key #2; got ${JSON.stringify(authFailoverCalls)}`);
+      assert.equal(authFailoverCalls[0].keyUsed, "AIzaBadQuotedKey11111", "Surrounding quotes must be stripped cleanly");
+      assert.equal(authFailoverCalls[1].keyUsed, "AIzaValidSecondKey22222", "Second key in comma/newline GEMINI_API_KEY must be extracted cleanly");
+      const json401Failover = await res401Failover.json();
+      assert.equal(json401Failover.activeKeyIndex, 1);
+      assert.equal(JSON.stringify(json401Failover).includes("AIza"), false, "No API key substring may leak in response");
+
+      // AQ. Vertex AI Express key routing (aiplatform v1 -> v1beta1 404 fallback, role: 'user', systemInstruction parts)
+      // vs AIza legacy key routing (generativelanguage v1beta + x-goog-api-key) + multi-key comma AQ. failover
+      delete process.env.GEMINI_API_KEYS;
+      process.env.GEMINI_API_KEY = '"AQ.AbTestVertexKey11111"';
+      delete process.env.GEMINI_MODEL;
+
+      const vertexRouteCalls = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        vertexRouteCalls.push({ url: u, headers: init?.headers, body });
+        if (u.includes("/v1/publishers/google/models/")) {
+          // Simulate preview model returning 404 on v1 -> must automatically fall back to v1beta1!
+          return new Response(
+            JSON.stringify({ error: { status: "NOT_FOUND", message: "Model preview only in v1beta1" } }),
+            { status: 404 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const resVertexAq = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.6" },
+          body: JSON.stringify({
+            mode: "pass2_batch",
+            paragraphs: [{ index: 0, text: "Uji AQ Vertex AI key.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(resVertexAq.status, 200);
+      assert.equal(vertexRouteCalls.length, 2, `Expected v1 404 fallback to v1beta1; got ${JSON.stringify(vertexRouteCalls)}`);
+      assert.equal(
+        vertexRouteCalls[0].url,
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=AQ.AbTestVertexKey11111"
+      );
+      assert.equal(
+        vertexRouteCalls[1].url,
+        "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=AQ.AbTestVertexKey11111"
+      );
+      assert.equal(vertexRouteCalls[0].headers?.["x-goog-api-key"], undefined, "AQ. key must authenticate via ?key= query param, not x-goog-api-key");
+      assert.equal(vertexRouteCalls[0].body.contents?.[0]?.role, "user", "Vertex payload must explicitly include role: 'user'");
+      assert.ok(Array.isArray(vertexRouteCalls[0].body.systemInstruction?.parts), "Vertex payload must use systemInstruction.parts");
+
+      // Legacy AIza key still routes to generativelanguage v1beta with x-goog-api-key
+      process.env.GEMINI_API_KEY = "AIzaSyLegacyRouteCheck99";
+      const legacyUrls = [];
+      globalThis.fetch = async (url, init) => {
+        legacyUrls.push({ url: String(url), xGoogKey: init?.headers?.["x-goog-api-key"] });
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [], editorialWarnings: [] }) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const resLegacyRoute = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.7" },
+          body: JSON.stringify({ mode: "pass2-audit", paragraphs: [{ index: 0, text: "Uji AIza.", localRole: "body" }] }),
+        })
+      );
+      assert.equal(resLegacyRoute.status, 200);
+      assert.equal(legacyUrls[0].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+      assert.equal(legacyUrls[0].xGoogKey, "AIzaSyLegacyRouteCheck99");
+
+      // Multi-key quoted comma-separated AQ. failover: Key #1 (429/401) -> Key #2 (200), never leaking AQ. tokens
+      delete process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEYS = `"AQ.FirstLimitKey11111", 'AQ.SecondValidKey22222'`;
+      const multiAqCalls = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        multiAqCalls.push(u);
+        if (u.includes("AQ.FirstLimitKey11111")) {
+          return new Response(
+            JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota hit for AQ.FirstLimitKey11111" } }),
+            { status: 429 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }], editorialWarnings: [] }) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const resMultiAq = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.8" },
+          body: JSON.stringify({ mode: "pass2-audit", paragraphs: [{ index: 0, text: "Uji rotasi AQ.", localRole: "body" }] }),
+        })
+      );
+      assert.equal(resMultiAq.status, 200);
+      assert.equal(multiAqCalls.length, 2);
+      assert.ok(multiAqCalls[0].startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=AQ.FirstLimitKey11111"));
+      assert.ok(multiAqCalls[1].startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=AQ.SecondValidKey22222"));
+      const jsonMultiAq = await resMultiAq.json();
+      assert.equal(jsonMultiAq.activeKeyIndex, 1);
+      assert.equal(jsonMultiAq.fallbackOccurred, false);
+      assert.equal(JSON.stringify(jsonMultiAq).includes("AQ."), false, "AQ. keys must NEVER be leaked in response JSON");
     } finally {
       globalThis.fetch = prevFetchKeys;
       if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
