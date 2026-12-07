@@ -58,6 +58,7 @@ const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAna
 const {
   buildAiStatusPillSummary,
   dedupeEditorialWarnings,
+  isSafeTextPatch,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
@@ -6095,6 +6096,186 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         );
       } finally {
         globalThis.fetch = prevFetchMixed;
+      }
+    }
+
+    // Case H: Stress-Test Regression Guards (80-page IS report bugs):
+    // 1. Multi-paragraph <w:tc> table cells NEVER merge (<w:p> attributes & currency lines preserved)
+    // 2. UML/ERD cardinality (0..N, 1..N, 0..1, 1..*), ellipsis (...), ../ paths & snake/camelCase protected in cleanup & textPatches
+    // 3. Single blank separator paragraph between Consolas code/SQL blocks preserved (2+ collapsed to 1)
+    // 4. Hybrid KBBI+acronym ('format CDR', 'sistem CNC', 'file PDF') never italicizes KBBI portion & captions stay clean
+    {
+      const stressZip = new JSZip();
+      stressZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      stressZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      stressZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+      );
+      stressZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+          `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Entitas</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Atribut</w:t></w:r></w:p></w:tc></w:tr>` +
+          `<w:tr><w:tc><w:p><w:r><w:t>Pengguna</w:t></w:r></w:p></w:tc>` +
+          `<w:tc>` +
+            `<w:p><w:r><w:t>id_pengguna (PK)</w:t></w:r></w:p>` +
+            `<w:p><w:r><w:t>nama_pengguna</w:t></w:r></w:p>` +
+            `<w:p><w:r><w:t>username</w:t></w:r></w:p>` +
+            `<w:p><w:r><w:t>kata_sandi</w:t></w:r></w:p>` +
+            `<w:p><w:r><w:t>peran_akses</w:t></w:r></w:p>` +
+            `<w:p><w:r><w:t>(Rp9 juta – Rp12,6 juta / tahun)</w:t></w:r></w:p>` +
+          `</w:tc></w:tr></w:tbl>` +
+          `<w:p><w:r><w:t>Notasi 1 : 0..N dan 1 : 1..N serta 0..1 dan 1..* untuk relasi... lihat ../config/schema atau idPengguna serta stray.. titik.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>CREATE TABLE pengguna (id INT PRIMARY KEY);</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>   </w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>CREATE TABLE transaksi (id INT PRIMARY KEY);</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>CREATE TABLE log_a (id INT);</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t></w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t></w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>CREATE TABLE log_b (id INT);</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Desain disimpan dalam format CDR, diproses sistem CNC, serta diekspor ke file PDF dan modul machine learning.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Gambar 3.1 Struktur desain format CDR dengan sistem CNC</w:t></w:r></w:p>` +
+          `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
+          `</w:body></w:document>`
+      );
+      const stressFile = new File([await stressZip.generateAsync({ type: "nodebuffer" })], "stress-fixes.docx", { type: DOCX_MIME });
+
+      // Check patch sanitizer directly rejects 0..N->0.N, 1..N->1.N, ..., ../, snake_case, camelCase
+      assert.equal(isSafeTextPatch("0..N", "0.N", "Notasi 1 : 0..N dan 1 : 1..N"), false);
+      assert.equal(isSafeTextPatch("1..N", "1.N", "Notasi 1 : 0..N dan 1 : 1..N"), false);
+      assert.equal(isSafeTextPatch("..", ".", "Notasi 1 : 0..N dan 1 : 1..N"), false);
+      assert.equal(isSafeTextPatch("id_pengguna", "id pengguna", "Kolom id_pengguna"), false);
+      assert.equal(isSafeTextPatch("idPengguna", "id pengguna", "Atribut idPengguna"), false);
+      assert.equal(isSafeTextPatch("../config", "./config", "Jalur ../config/schema"), false);
+
+      // Run with AI mode trying bad textPatches & hybrid KBBI+acronym italicTerms
+      // Direct <w:p> indices under <w:body>: 0=BAB I, (<w:tbl> not a <w:p>), 1=Notasi 1, 2..8=code/empty, 9=Desain format CDR..., 10=Gambar 3.1
+      const sanitizedStress = sanitizeRawAiResponse(
+        {
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 0,
+          paragraphDecisions: [
+            {
+              index: 1,
+              role: "body",
+              textPatches: [
+                { find: "0..N", replace: "0.N" },
+                { find: "1..N", replace: "1.N" },
+                { find: "..", replace: "." },
+              ],
+              italicTerms: [],
+            },
+            {
+              index: 9,
+              role: "body",
+              italicTerms: ["format CDR", "sistem CNC", "file PDF", "modul machine learning"],
+            },
+          ],
+          editorialWarnings: [],
+        },
+        new Set([0, 1, 9, 10]),
+        new Map([
+          [1, "Notasi 1 : 0..N dan 1 : 1..N serta 0..1 dan 1..* untuk relasi... lihat ../config/schema atau idPengguna serta stray.. titik."],
+          [9, "Desain disimpan dalam format CDR, diproses sistem CNC, serta diekspor ke file PDF dan modul machine learning."],
+          [10, "Gambar 3.1 Struktur desain format CDR dengan sistem CNC"],
+        ])
+      );
+      assert.equal(
+        sanitizedStress.paragraphDecisions[0].textPatches?.length ?? 0,
+        0,
+        `Bad 0..N/1..N/.. patches must all be rejected; got ${JSON.stringify(sanitizedStress.paragraphDecisions[0].textPatches)}`
+      );
+
+      for (const mode of ["standard", "ai"]) {
+        const outStressBlob = await autoFixDocx(stressFile, idSkripsiRule, {
+          mode,
+          ...(mode === "ai"
+            ? {
+                aiAnalysis: {
+                  ...sanitizedStress,
+                  roleSuggestions: [],
+                  source: "ai",
+                },
+              }
+            : {}),
+        });
+        const outStressDoc = parser.parseFromString(
+          await (await JSZip.loadAsync(await outStressBlob.arrayBuffer())).file("word/document.xml").async("text"),
+          "application/xml"
+        );
+
+        // 1. Check multi-paragraph <w:tc> cell retains all 6 <w:p> attributes intact
+        const outTbl = outStressDoc.getElementsByTagNameNS(W_NS, "tbl")[0];
+        const row2Cells = directChildren(directChildren(outTbl, "tr")[1], "tc");
+        const attrCellPs = directChildren(row2Cells[1], "p");
+        assert.equal(
+          attrCellPs.length,
+          6,
+          `${mode}: Multi-paragraph table cell must retain all 6 <w:p> lines, got ${attrCellPs.length}: ${JSON.stringify(attrCellPs.map((p) => getParaText(p)))}`
+        );
+
+        // 2. Check cardinality (0..N, 1..N, 0..1, 1..*), ellipsis (...), and ../ path stay verbatim while stray.. cleans in AI
+        const outBodyPs = directChildren(outStressDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+        const cardPara = outBodyPs.find((p) => getParaText(p).includes("Notasi 1 :"));
+        assert.ok(cardPara, "Cardinality test paragraph missing");
+        const cardText = getParaText(cardPara);
+        assert.ok(cardText.includes("0..N"), `${mode}: 0..N lost: ${cardText}`);
+        assert.ok(cardText.includes("1..N"), `${mode}: 1..N lost: ${cardText}`);
+        assert.ok(cardText.includes("0..1"), `${mode}: 0..1 lost: ${cardText}`);
+        assert.ok(cardText.includes("1..*"), `${mode}: 1..* lost: ${cardText}`);
+        assert.ok(cardText.includes("relasi..."), `${mode}: ellipsis lost: ${cardText}`);
+        assert.ok(cardText.includes("../config/schema"), `${mode}: ../ path lost: ${cardText}`);
+        if (mode === "ai") {
+          assert.ok(cardText.includes("stray. titik."), `${mode}: genuine stray.. sentence typo should still clean cleanly: ${cardText}`);
+        }
+
+        // 3. Check single blank separator preserved between Consolas SQL blocks, and 2 blanks collapsed to 1
+        const cTable1Idx = outBodyPs.findIndex((p) => getParaText(p).includes("CREATE TABLE pengguna"));
+        const cTable2Idx = outBodyPs.findIndex((p) => getParaText(p).includes("CREATE TABLE transaksi"));
+        assert.equal(cTable2Idx - cTable1Idx, 2, `${mode}: Single blank separator between code blocks must stay (diff=2, got ${cTable2Idx - cTable1Idx})`);
+        if (mode === "ai") {
+          const logAIdx = outBodyPs.findIndex((p) => getParaText(p).includes("CREATE TABLE log_a"));
+          const logBIdx = outBodyPs.findIndex((p) => getParaText(p).includes("CREATE TABLE log_b"));
+          assert.equal(logBIdx - logAIdx, 2, `${mode}: 2 consecutive blanks between code blocks must collapse down to 1 separator (diff=2, got ${logBIdx - logAIdx})`);
+        }
+
+        // 4. Check KBBI + acronym ('format CDR', 'sistem CNC', 'file PDF') never italicizes 'format', while 'machine learning' works cleanly & caption stays clean
+        if (mode === "ai") {
+          const eydPara = outBodyPs.find((p) => getParaText(p).includes("format CDR") && !getParaText(p).startsWith("Gambar 3.1"));
+          assert.ok(eydPara);
+          const italicTexts = directChildren(eydPara, "r")
+            .filter((r) => {
+              const iEl = directChild(directChild(r, "rPr"), "i");
+              return Boolean(iEl && attrW(iEl, "val") !== "0");
+            })
+            .map((r) => getParaText(r).trim())
+            .filter(Boolean);
+          assert.equal(
+            italicTexts.some((t) => /\b(?:format|sistem|file|CDR|CNC|PDF)\b/i.test(t)),
+            false,
+            `Hybrid KBBI+acronym must NEVER italicize 'format', 'sistem', 'file', or acronyms; got italicized runs=${JSON.stringify(italicTexts)}`
+          );
+          assert.ok(
+            italicTexts.some((t) => /machine learning/i.test(t)),
+            `Stripping leading KBBI 'modul' from 'modul machine learning' must still italicize 'machine learning'; got ${JSON.stringify(italicTexts)}`
+          );
+
+          const capPara = outBodyPs.find((p) => getParaText(p).startsWith("Gambar 3.1"));
+          assert.ok(capPara);
+          const capItalics = directChildren(capPara, "r").filter((r) => {
+            const iEl = directChild(directChild(r, "rPr"), "i");
+            return Boolean(iEl && attrW(iEl, "val") !== "0");
+          });
+          assert.equal(capItalics.length, 0, "Caption without explicit AI foreign term must have 0 EYD italics");
+        }
       }
     }
   }

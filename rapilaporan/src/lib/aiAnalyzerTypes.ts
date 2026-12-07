@@ -320,6 +320,9 @@ export function isLatinAcademicTermForEnglishDoc(term: string): boolean {
   return LATIN_IN_ENGLISH_PAPER_RE.test(clean);
 }
 
+const PROTECTED_PATCH_SPAN_RE =
+  /https?:\/\/\S+|www\.\S+|\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+|\.\.\.|(?:\.\.[\/\\])+[\w.\-\/\\]*|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g;
+
 export function isSafeTextPatch(
   find: string,
   replace: string,
@@ -331,7 +334,12 @@ export function isSafeTextPatch(
   if (find.trim().length < 2 || find.length > 80 || replace.length > 100) {
     return false;
   }
-  if (/https?:\/\/|www\.|@/i.test(find) || /[a-z]+_[a-z0-9]+/.test(find)) {
+  if (
+    /https?:\/\/|www\.|@/i.test(find) ||
+    /[A-Za-z0-9]+_[A-Za-z0-9]+/.test(find) ||
+    /[a-z][A-Z]/.test(find) ||
+    /\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+|\.\.\.|(?<![.])\.\.[\/\\]/.test(find)
+  ) {
     return false;
   }
   const findWords = find.trim().split(/\s+/);
@@ -343,8 +351,25 @@ export function isSafeTextPatch(
   ) {
     return false;
   }
-  if (originalText !== undefined && !originalText.includes(find)) {
-    return false;
+  if (originalText !== undefined) {
+    const matchIdx = originalText.indexOf(find);
+    if (matchIdx === -1) return false;
+    const matchEnd = matchIdx + find.length;
+    PROTECTED_PATCH_SPAN_RE.lastIndex = 0;
+    let protMatch: RegExpExecArray | null;
+    while ((protMatch = PROTECTED_PATCH_SPAN_RE.exec(originalText)) !== null) {
+      const pStart = protMatch.index;
+      const pEnd = pStart + protMatch[0].length;
+      if (matchIdx < pEnd && matchEnd > pStart) {
+        return false;
+      }
+    }
+    if (/^\.{2,}$/.test(find.trim())) {
+      PROTECTED_PATCH_SPAN_RE.lastIndex = 0;
+      if (PROTECTED_PATCH_SPAN_RE.test(originalText)) {
+        return false;
+      }
+    }
   }
   return true;
 }

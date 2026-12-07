@@ -1037,11 +1037,7 @@ function clearNonNormalTableCellStyle(pPr: Element): void {
   }
 }
 
-function healTableCellParagraphs(
-  doc: Document,
-  tc: Element,
-  isHeader: boolean
-): void {
+function healTableCellParagraphs(tc: Element): void {
   const rawPs = findDirectChildren(tc, "p");
   if (rawPs.length > 1) {
     for (const cp of rawPs) {
@@ -1049,53 +1045,6 @@ function healTableCellParagraphs(
         tc.removeChild(cp);
       }
     }
-  }
-
-  const ps = findDirectChildren(tc, "p");
-  if (ps.length <= 1) return;
-
-  const toRemove: Element[] = [];
-  let active = ps[0];
-
-  for (let i = 1; i < ps.length; i++) {
-    const cur = ps[i];
-    const activePr = findDirectChild(active, "pPr");
-    const curPr = findDirectChild(cur, "pPr");
-    const hasList =
-      (activePr && findDirectChild(activePr, "numPr") !== null) ||
-      (curPr && findDirectChild(curPr, "numPr") !== null);
-    if (hasList || hasParagraphDrawing(active) || hasParagraphDrawing(cur)) {
-      active = cur;
-      continue;
-    }
-
-    const txtA = getParagraphText(active);
-    const txtB = getParagraphText(cur);
-    if (!txtA || !txtB) {
-      active = cur;
-      continue;
-    }
-
-    const startsNewItem =
-      /^(UC-\d+\b|\d{1,2}[.)]\s+|[a-zA-Z][.)]\s+|[•●○▪▫\-*]\s*|[A-Za-z][A-Za-z0-9 /()-]{1,35}:)/.test(
-        txtB
-      );
-    const shouldMerge =
-      isHeader ||
-      (!startsNewItem &&
-        !/[.!?;:]$/.test(txtA) &&
-        (!/\)$/.test(txtA) || /^[a-z(,–-]/.test(txtB) || txtB.length <= 24));
-
-    if (shouldMerge) {
-      mergeParagraphInto(active, cur, doc);
-      toRemove.push(cur);
-    } else {
-      active = cur;
-    }
-  }
-
-  for (const r of toRemove) {
-    if (r.parentNode === tc) tc.removeChild(r);
   }
 }
 
@@ -1599,11 +1548,10 @@ function normalizeTable(
     }
   }
 
-  // Gabungkan paragraf yang terpotong ganti baris di dalam sel sebelum menghitung lebar optimal kolom
-  rows.forEach((tr, rIdx) => {
-    const isHeader = rIdx < headerRowCount;
+  // Pertahankan setiap paragraf <w:p> di dalam sel tabel agar daftar/atribut & rincian multi-baris tetap terpisah
+  rows.forEach((tr) => {
     for (const tc of findDirectChildren(tr, "tc")) {
-      healTableCellParagraphs(doc, tc, isHeader);
+      healTableCellParagraphs(tc);
     }
   });
 
@@ -3903,11 +3851,13 @@ function applyMechanicalTextDiffToRuns(p: Element, proposedText: string): boolea
 function cleanStrayBodyPunctuationInRuns(p: Element): boolean {
   let changed = false;
   let prevEndedWithSingleDot = false;
+  let prevDotPrecededByAlphaNum = false;
   const visibleTNodes: Element[] = [];
 
   for (const r of getParagraphVisibleRuns(p)) {
     if (isHyperlinkRun(r)) {
       prevEndedWithSingleDot = false;
+      prevDotPrecededByAlphaNum = false;
       continue;
     }
     if (
@@ -3916,6 +3866,7 @@ function cleanStrayBodyPunctuationInRuns(p: Element): boolean {
       findDirectChild(r, "fldChar")
     ) {
       prevEndedWithSingleDot = false;
+      prevDotPrecededByAlphaNum = false;
       continue;
     }
     for (const t of findDirectChildren(r, "t")) {
@@ -3927,24 +3878,50 @@ function cleanStrayBodyPunctuationInRuns(p: Element): boolean {
     let val = tEl.textContent ?? "";
     if (!val) continue;
 
-    if (prevEndedWithSingleDot && /^\s*\.(?!\.)/.test(val)) {
-      const nextVal = val.replace(/^\s*\.(?!\.)/, "");
-      if (nextVal !== val) {
-        val = nextVal;
-        changed = true;
+    if (prevEndedWithSingleDot && /^\s*\.(?![.*/\\])/.test(val)) {
+      const charAfterCrossDot = val.replace(/^\s*\./, "")[0] ?? "";
+      if (!(prevDotPrecededByAlphaNum && /[0-9a-zA-Z*]/.test(charAfterCrossDot))) {
+        const nextVal = val.replace(/^\s*\.(?![.*/\\])/, "");
+        if (nextVal !== val) {
+          val = nextVal;
+          changed = true;
+        }
       }
     }
 
     const cleaned = val
-      .replace(/(?<!\.)\.\s+\.(?!\.)/g, ".")
-      .replace(/(?<!\.)\.\.(?!\.)/g, ".")
+      .replace(/(?<!\.)\.\s+\.(?!\.)/g, (m, offset: number, str: string) => {
+        const chBefore = offset > 0 ? str[offset - 1] : "";
+        const chAfter = offset + m.length < str.length ? str[offset + m.length] : "";
+        if (chBefore === "." || chAfter === ".") return m;
+        if (/[0-9a-zA-Z]/.test(chBefore) && /[0-9a-zA-Z*]/.test(chAfter)) return m;
+        return ".";
+      })
+      .replace(/(?<!\.)\.\.(?!\.)/g, (m, offset: number, str: string) => {
+        const chBefore = offset > 0 ? str[offset - 1] : "";
+        const chAfter = offset + 2 < str.length ? str[offset + 2] : "";
+        // Lindungi notasi kardinalitas/rentang (0..N, 1..N, 0..1, 1..*, a..z) dan path relatif (../, ..\)
+        if (
+          (/[0-9a-zA-Z]/.test(chBefore) && /[0-9a-zA-Z*]/.test(chAfter)) ||
+          chAfter === "/" ||
+          chAfter === "\\"
+        ) {
+          return m;
+        }
+        return ".";
+      })
       .replace(/ {2,}/g, " ");
     if (cleaned !== val) {
       val = cleaned;
       changed = true;
     }
     tEl.textContent = val;
-    prevEndedWithSingleDot = /(?<!\.)\.$/.test(val.trimEnd());
+    const trimmedRight = val.trimEnd();
+    prevEndedWithSingleDot = /(?<!\.)\.$/.test(trimmedRight);
+    prevDotPrecededByAlphaNum =
+      prevEndedWithSingleDot &&
+      trimmedRight.length >= 2 &&
+      /[0-9a-zA-Z]/.test(trimmedRight[trimmedRight.length - 2]);
   }
 
   return changed;
@@ -4474,10 +4451,12 @@ export function verifyAndConstrainAiBlueprint(
 function buildHybridForeignFinder(
   aiAnalysis: AiDocumentAnalysis | undefined,
   origIndices: number[],
-  dominantLanguage: "id" | "en" | "mixed" = "id"
+  dominantLanguage: "id" | "en" | "mixed" = "id",
+  isCaption = false
 ): (text: string) => ReturnType<typeof findForeignSpans> {
   if (!aiAnalysis || aiAnalysis.source !== "ai") {
-    return findForeignSpans;
+    return (text: string) =>
+      findForeignSpans(text, isCaption ? { aiAuthoritative: true } : undefined);
   }
 
   const decisionMap = new Map<number, AiParagraphItalicDecision>();
@@ -4503,11 +4482,10 @@ function buildHybridForeignFinder(
       ? aiItalicTerms.filter((term) => isLatinAcademicTermForEnglishDoc(term))
       : aiItalicTerms;
 
-  // Bila paragraf Bahasa Indonesia dilewati oleh sparse Pass 2 (!hasExplicitDecision),
-  // jalankan leksikon EYD terkurasi presisi tinggi agar istilah asing tetap dimiringkan
-  // sementara penolakan eksplisit AI (italicTerms: []) pada paragraf yang sudah dinilai tetap otoritatif.
+  // Pada paragraf caption (Gambar/Tabel), hindari heuristik klausa lokal yang terlalu agresif
+  // kecuali istilah teknis asing eksplisit memang diberikan AI.
   const opts: HybridForeignOptions = {
-    aiAuthoritative: dominantLanguage === "en" || hasExplicitDecision,
+    aiAuthoritative: dominantLanguage === "en" || hasExplicitDecision || isCaption,
     aiProperNouns: aiAnalysis.detectedProperNouns,
     aiItalicTerms: effectiveItalicTerms,
     aiExcludeTerms: dominantLanguage === "en" ? [] : aiExcludeTerms,
@@ -5399,6 +5377,7 @@ export async function auditDocx(
   let totalAuditChecks = totalChecks;
   if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis, options?.mode)) {
     totalAuditChecks++;
+    const auditDominantLang = detectDominantBodyLanguage(blocks, options?.aiAnalysis);
     let unitalicizedForeignCount = 0;
     const foreignExamples: string[] = [];
     const seenExamples = new Set<string>();
@@ -5411,7 +5390,9 @@ export async function auditDocx(
       const pIdx = auditDirectParaIndexMap.get(blk.el);
       const finder = buildHybridForeignFinder(
         options?.aiAnalysis,
-        pIdx !== undefined ? [pIdx] : []
+        pIdx !== undefined ? [pIdx] : [],
+        auditDominantLang,
+        blk.role === "caption" || blk.role === "caption-cont"
       );
       const spans = finder(fullText);
       const missing = findUnitalicizedSpansInParagraph(chunks, spans);
@@ -6254,6 +6235,59 @@ export async function autoFixDocx(
     }
 
     if (blk.role === "empty" || blk.role === "pdf-page-artifact") {
+      if (blk.role === "empty") {
+        let alreadyKeptBlankInGap = false;
+        let prevIsCode = false;
+        for (let k = bIdx - 1; k >= 0; k--) {
+          const prevBlk = blocks[k];
+          if (prevBlk.role === "empty") {
+            if (!removedSet.has(prevBlk.el)) {
+              alreadyKeptBlankInGap = true;
+            }
+            continue;
+          }
+          if (
+            prevBlk.role === "code" ||
+            (prevBlk.el.localName === "p" &&
+              getParagraphDominantMonospaceFont(
+                prevBlk.el,
+                findDirectChild(prevBlk.el, "pPr"),
+                prevBlk.pStyleVal,
+                styleCtx
+              ) !== null)
+          ) {
+            prevIsCode = true;
+          }
+          break;
+        }
+        let nextIsCode = false;
+        if (prevIsCode && !alreadyKeptBlankInGap) {
+          for (let m = bIdx + 1; m < blocks.length; m++) {
+            const nextBlk = blocks[m];
+            if (nextBlk.role === "empty") continue;
+            if (
+              nextBlk.role === "code" ||
+              (nextBlk.el.localName === "p" &&
+                getParagraphDominantMonospaceFont(
+                  nextBlk.el,
+                  findDirectChild(nextBlk.el, "pPr"),
+                  nextBlk.pStyleVal,
+                  styleCtx
+                ) !== null)
+            ) {
+              nextIsCode = true;
+            }
+            break;
+          }
+        }
+        if (prevIsCode && nextIsCode && !alreadyKeptBlankInGap) {
+          if (autoCorrect) {
+            const sepPPr = getOrCreateFirstChild(doc, el, "pPr");
+            setSpacing(doc, sepPPr, 240, 0, 40);
+          }
+          continue;
+        }
+      }
       if (autoCorrect && !isStandardMode && !hasParagraphMath(el)) {
         emptyToRemove.push(el);
         removedSet.add(el);
@@ -7280,7 +7314,8 @@ export async function autoFixDocx(
       const finder = buildHybridForeignFinder(
         options?.aiAnalysis,
         origIndices,
-        dominantLang
+        dominantLang,
+        blk.role === "caption" || blk.role === "caption-cont"
       );
       aiForeignItalicCount += applyItalicSpansToParagraph(
         doc,

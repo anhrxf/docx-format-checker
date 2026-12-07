@@ -124,11 +124,11 @@ CORE RULES:
      * Only emit "alignment": "center" when "activeRules.heading1Align === 'center'".
      * On single-section articles without Roman front matter ("activeRules.useRomanFrontMatter === false"), never invent artificial page breaks before Abstract/Introduction/References.
    - "numberingFix": ONLY repair broken mechanical whitespace around numbering/chapter prefixes without altering user words or translating.
-   - "textPatches": Emit concise literal { find, replace, reason } patches for unambiguous typos, split-word/spacing errors, or mechanical punctuation mistakes in ANY domain — strictly in the paragraph's own language (Indonesian fixes for Indonesian prose, English fixes for English prose; never cross-translate). Keep "find" exact and short (<= 6 words); never paraphrase.
+   - "textPatches": Emit concise literal { find, replace, reason } patches for unambiguous typos, split-word/spacing errors, or mechanical punctuation mistakes in ANY domain — strictly in the paragraph's own language (Indonesian fixes for Indonesian prose, English fixes for English prose; never cross-translate). Keep "find" exact and short (<= 6 words); never paraphrase. NEVER touch UML/ERD cardinality or range notations ("0..N", "1..N", "0..1", "1..*"), standard ellipsis ("..."), relative paths ("../"), or technical identifiers (snake_case / camelCase).
 5. EYD V "italicTerms" & "excludeTerms" rules (when body language is "id" / "mixed"):
    - Capture multi-word foreign phrases as a single full phrase; never split or drop trailing words.
-   - Include genuine unassimilated technical English/Latin/foreign terms inside Indonesian sentences.
-   - NEVER italicize assimilated standard Indonesian/KBBI words, proper nouns, ALL-CAPS acronyms, URLs, filenames, code identifiers, or citation author names (only "et al." inside citations).
+   - Include genuine unassimilated technical English/Latin/foreign terms inside Indonesian sentences. Keep captions ("Gambar X.", "Tabel X.") clean unless an explicit foreign technical term is intended.
+   - NEVER italicize assimilated standard Indonesian/KBBI words, KBBI+acronym pairs (e.g. "format CDR", "sistem CNC", "file PDF" -> emit neither "format" nor "CDR"), proper nouns, ALL-CAPS acronyms, URLs, filenames, code identifiers, or citation author names (only "et al." inside citations).
    - Skip italicizing inside cover, approval/signature sheets, declarations, motto, preface, TOC, and bibliography lists unless explicitly "et al.".
 6. "editorialWarnings" (universal read-only review + optional one-click actions):
    - Flag high-signal issues in ANY discipline:

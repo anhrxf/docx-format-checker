@@ -627,6 +627,57 @@ function isCitationAuthorContext(
   return false;
 }
 
+const KBBI_WRAPPER_WITH_ACRONYM_WORDS = new Set([
+  "sistem", "format", "file", "metode", "model", "data", "tipe", "kode",
+  "tabel", "gambar", "berkas", "modul", "proses", "basis", "skema",
+  "standar", "fitur", "aplikasi", "algoritma", "dokumen", "layanan",
+  "server", "media", "menu", "unit", "level", "area", "fase", "status",
+]);
+
+function isLeadingIndonesianOrKbbiToken(wordLower: string): boolean {
+  return (
+    ID_ONLY_WORDS.has(wordLower) ||
+    SHARED_KBBI_LOANWORDS.has(wordLower) ||
+    HARD_KBBI_TRAP_WORDS.has(wordLower) ||
+    KBBI_WRAPPER_WITH_ACRONYM_WORDS.has(wordLower) ||
+    isLikelyIndonesianAffixedWord(wordLower)
+  );
+}
+
+export function sanitizeAiItalicCandidate(term: string): string | null {
+  const parts = term.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return null;
+
+  let startIdx = 0;
+  if (parts.length >= 2) {
+    while (startIdx < parts.length - 1) {
+      const tok = parts[startIdx];
+      const tokClean = tok.toLowerCase().replace(/^[^a-z]+|[^a-z]+$/g, "");
+      const rest = parts.slice(startIdx + 1);
+      const restAllUppercaseAcronyms = rest.every((r) => /^[A-Z0-9._-]+$/.test(r));
+      const isKbbiWithAcronym =
+        tokClean.length >= 2 &&
+        isLeadingIndonesianOrKbbiToken(tokClean) &&
+        restAllUppercaseAcronyms;
+      const isPureIndonesianLeading =
+        tokClean.length >= 2 &&
+        (ID_ONLY_WORDS.has(tokClean) ||
+          isLikelyIndonesianAffixedWord(tokClean) ||
+          tokClean === "sistem" ||
+          tokClean === "metode" ||
+          tokClean === "berkas");
+      if (isKbbiWithAcronym || isPureIndonesianLeading) {
+        startIdx++;
+        continue;
+      }
+      break;
+    }
+  }
+
+  const normalized = parts.slice(startIdx).join(" ");
+  return isValidAiItalicCandidate(normalized) ? normalized : null;
+}
+
 export function isValidAiItalicCandidate(term: string): boolean {
   const trimmed = term.trim();
   if (trimmed.length < 2 || trimmed.length > 120 || /[\r\n]/.test(trimmed)) {
@@ -640,6 +691,23 @@ export function isValidAiItalicCandidate(term: string): boolean {
   if (/^[A-Z0-9._-]+$/.test(trimmed)) return false;
 
   if (isLatinAcademicTermForEnglishDoc(trimmed)) return true;
+
+  const rawTokens = trimmed.split(/\s+/);
+  if (
+    rawTokens.length >= 2 &&
+    rawTokens.some((tok) => {
+      const tokLower = tok.toLowerCase().replace(/^[^a-z]+|[^a-z]+$/g, "");
+      return tokLower.length >= 2 && isLeadingIndonesianOrKbbiToken(tokLower);
+    }) &&
+    rawTokens
+      .filter((tok) => {
+        const tokLower = tok.toLowerCase().replace(/^[^a-z]+|[^a-z]+$/g, "");
+        return !(tokLower.length >= 2 && isLeadingIndonesianOrKbbiToken(tokLower));
+      })
+      .every((tok) => /^[A-Z0-9._-]+$/.test(tok))
+  ) {
+    return false;
+  }
 
   const words = trimmed.toLowerCase().match(/[a-z]+/g);
   if (!words || words.length === 0) return false;
@@ -824,8 +892,8 @@ export function findForeignSpans(
   const validAiTerms = Array.from(
     new Set(
       (hybridOpts?.aiItalicTerms ?? [])
-        .map((t) => t.trim())
-        .filter((t) => isValidAiItalicCandidate(t))
+        .map((t) => sanitizeAiItalicCandidate(t))
+        .filter((t): t is string => t !== null)
     )
   ).sort((a, b) => b.length - a.length);
 
