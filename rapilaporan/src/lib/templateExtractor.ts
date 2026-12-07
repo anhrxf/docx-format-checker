@@ -7,6 +7,7 @@ import type {
 } from "@/types/format";
 import { classifyDocumentBlocks, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE } from "./docxClassifier";
 import { auditDocx, getBodyChildren, getEffectiveRunProps } from "./docxEngine";
+import { extractDocxPaginationPlan } from "./docxPagination";
 import { isIndonesianText } from "./foreignDetector";
 import {
   W_NS,
@@ -32,10 +33,12 @@ interface SectionSpec {
   paper: PaperSize;
   customPaperTwip?: { w: number; h: number; label?: string };
   paperLabel: string;
+  isLandscape: boolean;
   marginsCm: { top: number; bottom: number; left: number; right: number };
   columns: 1 | 2;
   columnGapCm: number;
   charWeight: number;
+  hasBabHeading: boolean;
 }
 
 const DECORATIVE_FONTS = new Set([
@@ -144,10 +147,16 @@ function classifyPaperTwips(
   };
 }
 
-function parseSectPrProps(sectPr: Element, index: number, charWeight: number): SectionSpec {
+function parseSectPrProps(
+  sectPr: Element,
+  index: number,
+  charWeight: number,
+  hasBabHeading: boolean
+): SectionSpec {
   const pgSz = findDirectChild(sectPr, "pgSz");
   const wRaw = Number(getWAttr(pgSz, "w") ?? 0);
   const hRaw = Number(getWAttr(pgSz, "h") ?? 0);
+  const isLandscape = getWAttr(pgSz, "orient") === "landscape" || (wRaw > hRaw * 1.15 && hRaw > 2000);
   const paperInfo =
     wRaw > 2000 && hRaw > 2000
       ? classifyPaperTwips(wRaw, hRaw)
@@ -170,10 +179,12 @@ function parseSectPrProps(sectPr: Element, index: number, charWeight: number): S
     paper: paperInfo.paper,
     customPaperTwip: paperInfo.customPaperTwip,
     paperLabel: paperInfo.label,
+    isLandscape,
     marginsCm: { top, bottom, left, right },
     columns,
     columnGapCm,
     charWeight,
+    hasBabHeading,
   };
 }
 
@@ -331,17 +342,29 @@ function measureParagraphTextMetrics(
   };
 }
 
-function computeSectionCharWeights(bodyChildren: Element[]): Map<Element, number> {
+function computeSectionMetrics(
+  bodyChildren: Element[]
+): { weights: Map<Element, number>; hasBabMap: Map<Element, boolean> } {
   const weights = new Map<Element, number>();
+  const hasBabMap = new Map<Element, boolean>();
   let currentChars = 0;
+  let currentHasBab = false;
   for (const el of bodyChildren) {
     if (el.localName === "p") {
       const pPr = findDirectChild(el, "pPr");
       const sectPr = pPr ? findDirectChild(pPr, "sectPr") : null;
-      currentChars += getParagraphText(el).trim().length;
+      const txt = getParagraphText(el).trim();
+      currentChars += txt.length;
+      if (
+        /^(?:BAB\s+[IVXLCDM0-9]+\b|CHAPTER\s+[IVXLCDM0-9]+\b|PENDAHULUAN\b)/i.test(txt)
+      ) {
+        currentHasBab = true;
+      }
       if (sectPr) {
         weights.set(sectPr, currentChars);
+        hasBabMap.set(sectPr, currentHasBab);
         currentChars = 0;
+        currentHasBab = false;
       }
     } else if (el.localName === "tbl") {
       const ps = el.getElementsByTagNameNS(W_NS, "p");
@@ -350,10 +373,12 @@ function computeSectionCharWeights(bodyChildren: Element[]): Map<Element, number
       }
     } else if (el.localName === "sectPr") {
       weights.set(el, currentChars);
+      hasBabMap.set(el, currentHasBab);
       currentChars = 0;
+      currentHasBab = false;
     }
   }
-  return weights;
+  return { weights, hasBabMap };
 }
 
 function normalizeCleanTemplateName(fileName: string): string {
@@ -404,25 +429,23 @@ export async function extractRuleFromTemplate(
     ? parser.parseFromString(await themeEntry.async("string"), "application/xml")
     : null;
   const styleCtx = parseStylesContext(stylesDoc, themeDoc);
-  let docDefaultsFont = "";
-  if (stylesDoc) {
-    const docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0];
-    const rPrDefault = docDefaults ? findDirectChild(docDefaults, "rPrDefault") : null;
-    const rPr = rPrDefault ? findDirectChild(rPrDefault, "rPr") : null;
-    const rFonts = rPr ? findDirectChild(rPr, "rFonts") : null;
-    docDefaultsFont =
-      getWAttr(rFonts, "ascii") ??
-      getWAttr(rFonts, "hAnsi") ??
-      getWAttr(rFonts, "eastAsia") ??
-      "";
-  }
-  if (docDefaultsFont) {
-    styleCtx.defaultFont = docDefaultsFont;
-  }
 
-  const detectedHeadersFooters = Object.keys(zip.files).some((name) =>
-    /^word\/(?:header|footer)\d*\.xml$/i.test(name)
-  );
+  // Resolve Normal style inheritance from word/styles.xml BEFORE document sampling
+  const baseNormalStyleId = styleCtx.defaultParagraphStyleId || "Normal";
+  const normalFont = resolveStyleProp(styleCtx, baseNormalStyleId, "font") ?? styleCtx.defaultFont;
+  const normalSizePt = resolveStyleProp(styleCtx, baseNormalStyleId, "sizePt") ?? styleCtx.defaultSizePt;
+  const normalLineSpacing =
+    resolveStyleProp(styleCtx, baseNormalStyleId, "lineSpacing") ?? styleCtx.defaultLineSpacing;
+  const normalSpaceAfterPt =
+    resolveStyleProp(styleCtx, baseNormalStyleId, "spaceAfterPt") ?? styleCtx.defaultSpaceAfterPt;
+  const normalFirstLineCm =
+    resolveStyleProp(styleCtx, baseNormalStyleId, "firstLineCm") ?? styleCtx.defaultFirstLineCm;
+  const normalJc = resolveStyleProp(styleCtx, baseNormalStyleId, "jc") ?? styleCtx.defaultJc;
+
+  const paginationPlan = await extractDocxPaginationPlan(buf);
+  const detectedHeadersFooters =
+    paginationPlan.hasAnyPageNumbering ||
+    Object.keys(zip.files).some((name) => /^word\/(?:header|footer)\d*\.xml$/i.test(name));
 
   const body = docXml.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) {
@@ -434,8 +457,8 @@ export async function extractRuleFromTemplate(
   const corrections: TemplateCorrectionItem[] = [];
   const seenFields = new Set<string>();
 
-  // 1. Collect all sections & weight them by text length
-  const sectionWeights = computeSectionCharWeights(bodyChildren);
+  // 1. Collect all sections & weight them by text length, preferring main-body portrait sections
+  const { weights: sectionWeights, hasBabMap } = computeSectionMetrics(bodyChildren);
   const sectionDomList: Element[] = [];
   for (const el of bodyChildren) {
     if (el.localName === "p") {
@@ -448,21 +471,39 @@ export async function extractRuleFromTemplate(
   }
 
   const sections: SectionSpec[] = sectionDomList.map((sectPr, idx) =>
-    parseSectPrProps(sectPr, idx, Math.max(1, sectionWeights.get(sectPr) ?? 0))
+    parseSectPrProps(
+      sectPr,
+      idx,
+      Math.max(1, sectionWeights.get(sectPr) ?? 0),
+      hasBabMap.get(sectPr) ?? false
+    )
   );
 
-  // Content sections: skip tiny cover section (#0 when later sections carry real content)
-  const contentSections =
+  // Content portrait sections: exclude cover (#0 when later sections carry real content) & landscape sections
+  const contentPortraitSections = sections.filter(
+    (s, idx) =>
+      !s.isLandscape &&
+      !(sections.length > 1 && idx === 0 && !s.hasBabHeading && (sectionWeights.get(sectionDomList[0]) ?? 0) < 1200)
+  );
+  const nonCoverSections =
     sections.length > 1
-      ? sections.filter((s, idx) => !(idx === 0 && (sectionWeights.get(sectionDomList[0]) ?? 0) < 1200))
+      ? sections.filter((s, idx) => !(idx === 0 && !s.hasBabHeading && (sectionWeights.get(sectionDomList[0]) ?? 0) < 1200))
       : sections;
-  const activeSections = contentSections.length > 0 ? contentSections : sections;
+  const activeSections =
+    contentPortraitSections.length > 0
+      ? contentPortraitSections
+      : nonCoverSections.length > 0
+        ? nonCoverSections
+        : sections;
 
   const paperMode = weightedMode(
     activeSections.map((s) => ({ value: s.paperLabel, weight: s.charWeight }))
   );
   const chosenPaperSpec =
-    activeSections.find((s) => s.paperLabel === paperMode.value) ?? activeSections[0];
+    activeSections.find((s) => s.hasBabHeading) ??
+    activeSections.find((s) => s.paperLabel === paperMode.value) ??
+    activeSections[activeSections.length - 1] ??
+    sections[0];
   const paper: PaperSize = chosenPaperSpec?.paper ?? "A4";
   const customPaperTwip = chosenPaperSpec?.customPaperTwip;
 
@@ -474,18 +515,28 @@ export async function extractRuleFromTemplate(
     });
   }
 
+  const marginCandidateSections =
+    contentPortraitSections.length > 0 ? contentPortraitSections : activeSections;
   const marginSignatureMode = weightedMode(
-    activeSections.map((s) => ({
+    marginCandidateSections.map((s) => ({
       value: `${s.marginsCm.top}-${s.marginsCm.left}-${s.marginsCm.bottom}-${s.marginsCm.right}`,
       weight: s.charWeight,
     }))
   );
+  const babBodySection = marginCandidateSections.find((s) => s.hasBabHeading);
+  const lastPortraitBodySection =
+    marginCandidateSections.length > 0
+      ? marginCandidateSections[marginCandidateSections.length - 1]
+      : undefined;
   const chosenMarginSection =
-    activeSections.find(
+    babBodySection ??
+    marginCandidateSections.find(
       (s) =>
         `${s.marginsCm.top}-${s.marginsCm.left}-${s.marginsCm.bottom}-${s.marginsCm.right}` ===
         marginSignatureMode.value
-    ) ?? activeSections[0];
+    ) ??
+    lastPortraitBodySection ??
+    activeSections[0];
 
   const marginsCm = {
     top: chosenMarginSection?.marginsCm.top ?? 3,
@@ -497,8 +548,8 @@ export async function extractRuleFromTemplate(
   if ((marginSignatureMode.distinctValues.length ?? 0) > 1) {
     addCorrectionUnique(corrections, seenFields, {
       field: "Margin Antar-Section",
-      issue: `Ditemukan ${marginSignatureMode.distinctValues.length} kombinasi margin berbeda pada section template.`,
-      resolution: `Menggunakan margin konten mayoritas (Atas ${marginsCm.top}, Kiri ${marginsCm.left}, Bawah ${marginsCm.bottom}, Kanan ${marginsCm.right} cm).`,
+      issue: `Ditemukan ${marginSignatureMode.distinctValues.length} kombinasi margin berbeda pada section portrait template.`,
+      resolution: `Menggunakan margin konten utama (Atas ${marginsCm.top}, Kiri ${marginsCm.left}, Bawah ${marginsCm.bottom}, Kanan ${marginsCm.right} cm).`,
     });
   }
 
@@ -527,7 +578,12 @@ export async function extractRuleFromTemplate(
   );
   const columnGapCm = columns === 2 ? (colGapMode.value ?? 0.64) : undefined;
 
-  // 2. Initial classification pass using probe rule
+  // 2. Initial classification pass using resolved styles.xml probe rule
+  const styleH1Pt = resolveStyleProp(styleCtx, "Heading1", "sizePt") ?? normalSizePt;
+  const styleH2Pt = resolveStyleProp(styleCtx, "Heading2", "sizePt") ?? normalSizePt;
+  const styleH3Pt = resolveStyleProp(styleCtx, "Heading3", "sizePt") ?? normalSizePt;
+  const styleH4Pt = resolveStyleProp(styleCtx, "Heading4", "sizePt") ?? styleH3Pt;
+
   const probeRule: FormatRule = {
     id: "probe-template",
     name: "Probe",
@@ -537,18 +593,19 @@ export async function extractRuleFromTemplate(
     columns,
     columnGapCm,
     marginsCm,
-    fontFamily: styleCtx.defaultFont || "Times New Roman",
-    fontSizePt: styleCtx.defaultSizePt || 12,
-    lineSpacing: styleCtx.defaultLineSpacing || 1.5,
-    spaceAfterPt: styleCtx.defaultSpaceAfterPt || 0,
-    justifyBody: true,
-    firstLineIndentCm: 0,
+    fontFamily: normalFont || "Times New Roman",
+    fontSizePt: normalSizePt || 12,
+    lineSpacing: normalLineSpacing || 1.5,
+    spaceAfterPt: normalSpaceAfterPt ?? 0,
+    justifyBody: normalJc ? normalJc === "both" || normalJc === "distribute" : true,
+    firstLineIndentCm: normalFirstLineCm ?? 0,
     abstractNoIndent: true,
     headings: {
-      h1Pt: Math.max(12, styleCtx.defaultSizePt || 12),
-      h2Pt: styleCtx.defaultSizePt || 12,
-      h3Pt: styleCtx.defaultSizePt || 12,
-      h1Center: true,
+      h1Pt: styleH1Pt,
+      h2Pt: styleH2Pt,
+      h3Pt: styleH3Pt,
+      h4Pt: styleH4Pt,
+      h1Center: resolveStyleProp(styleCtx, "Heading1", "jc") === "center",
     },
   };
 
@@ -604,9 +661,36 @@ export async function extractRuleFromTemplate(
 
   let currentHeadingDepth = 0;
   let prevWasHeading = false;
+  const FRONT_MATTER_BOILERPLATE_HEADING_RE =
+    /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN|MOTTO|PERSEMBAHAN|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN.*)?|KATA\s+PENGANTAR|PRAKATA|UCAPAN\s+TERIMA\s+KASIH|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|ABSTRAK|ABSTRACT|RINGKASAN)\b/i;
+  const MAIN_CHAPTER_HEADING_RE =
+    /^(?:BAB\s+[IVXLCDM0-9]+\b|CHAPTER\s+[IVXLCDM0-9]+\b|BAGIAN\s+[IVXLCDM0-9]+\b|PENDAHULUAN\b|INTRODUCTION\b)/i;
+  const BACK_MATTER_HEADING_RE =
+    /^(?:DAFTAR\s+PUSTAKA|REFERENSI|REFERENCES|BIBLIOGRAPHY|WORKS\s+CITED|LAMPIRAN)\b/i;
+  const NON_BODY_STYLE_RE =
+    /^(?:No\s*Spacing|Title|Subtitle|Header|Footer|BalloonText|TOC\d*|Caption|FootnoteText|EndnoteText|MacroText|Code)$/i;
+
+  const hasMainChapterHeading = contentBlocks.some(
+    (b) => b.role === "h1" && MAIN_CHAPTER_HEADING_RE.test(b.text.trim())
+  );
+  let enteredMainChapters = !hasMainChapterHeading;
+  let inFrontMatterBoilerplate = false;
+  let inBackMatter = false;
 
   for (const blk of contentBlocks) {
     if (blk.role === "h1") {
+      const hTxt = blk.text.trim();
+      if (MAIN_CHAPTER_HEADING_RE.test(hTxt)) {
+        enteredMainChapters = true;
+        inFrontMatterBoilerplate = false;
+        inBackMatter = false;
+      } else if (BACK_MATTER_HEADING_RE.test(hTxt)) {
+        inBackMatter = true;
+      } else if (FRONT_MATTER_BOILERPLATE_HEADING_RE.test(hTxt)) {
+        inFrontMatterBoilerplate = true;
+      } else {
+        inFrontMatterBoilerplate = false;
+      }
       currentHeadingDepth = 1;
       prevWasHeading = true;
     } else if (blk.role === "h2") {
@@ -620,6 +704,14 @@ export async function extractRuleFromTemplate(
     }
 
     if (blk.role !== "body") continue;
+    if (!enteredMainChapters || inFrontMatterBoilerplate || inBackMatter) {
+      prevWasHeading = false;
+      continue;
+    }
+    if (NON_BODY_STYLE_RE.test(blk.pStyleVal.trim())) {
+      prevWasHeading = false;
+      continue;
+    }
     if (blk.text.length < 25 || TEMPLATE_NOTE_RE.test(blk.text) || TEMPLATE_PLACEHOLDER_RE.test(blk.text)) {
       prevWasHeading = false;
       continue;
@@ -698,19 +790,22 @@ export async function extractRuleFromTemplate(
   const spacingMode = weightedMode(bodySpacingVotes);
   const afterMode = weightedMode(bodyAfterVotes);
 
-  const fontFamily = fontMode.value ?? (styleCtx.defaultFont || "Times New Roman");
-  const defaultFontSize = styleCtx.defaultSizePt || 12;
+  const fontFamily = fontMode.value ?? (normalFont || "Times New Roman");
+  const defaultFontSize = normalSizePt || 12;
   const fontSizePt =
     sizeMode.value ??
     (autoCorrect ? roundHalfPt(defaultFontSize) : defaultFontSize);
-  const defaultLineSpacing = styleCtx.defaultLineSpacing || 1.5;
+  const defaultLineSpacing = normalLineSpacing || 1.5;
   const lineSpacing =
     spacingMode.value ??
     (autoCorrect ? snapLineSpacing(defaultLineSpacing) : defaultLineSpacing);
-  const defaultSpaceAfter = styleCtx.defaultSpaceAfterPt ?? 0;
+  const defaultSpaceAfter = normalSpaceAfterPt ?? 0;
   const spaceAfterPt =
-    afterMode.value ??
-    (autoCorrect ? Math.round(defaultSpaceAfter) : defaultSpaceAfter);
+    afterMode.value !== undefined
+      ? afterMode.value
+      : autoCorrect
+        ? Math.round(defaultSpaceAfter * 10) / 10
+        : defaultSpaceAfter;
 
   if ((fontMode.distinctValues.length ?? 0) > 1 && fontMode.topShare < 0.94) {
     const minorFonts = fontMode.distinctValues
@@ -765,7 +860,9 @@ export async function extractRuleFromTemplate(
       : 0;
   const justifyBody =
     justifyMode.totalWeight === 0
-      ? true
+      ? normalJc
+        ? normalJc === "both" || normalJc === "distribute"
+        : true
       : bothShare >= 0.45 || (explicitBothShare >= 0.5 && explicitBothWeight >= 600);
 
   if (justifyMode.totalWeight > 0 && ((bothShare >= 0.12 && bothShare < 0.88) || (bothShare < 0.45 && justifyBody))) {
@@ -791,7 +888,7 @@ export async function extractRuleFromTemplate(
       ? continuationIndentMode
       : weightedMode(indentPositiveVotes);
   const indentedRatio = longBodyCount > 0 ? longIndentedCount / longBodyCount : 0;
-  let firstLineIndentCm = 0;
+  let firstLineIndentCm = normalFirstLineCm ?? 0;
   let noFirstLineIndentAfterHeading = false;
   if (
     indentMode.value &&
@@ -830,12 +927,15 @@ export async function extractRuleFromTemplate(
         resolution: `Semua paragraf narasi diseragamkan ke First Line Indent ${firstLineIndentCm} cm.`,
       });
     }
-  } else if (indentedRatio > 0.08 && spaceAfterPt >= 6) {
-    addCorrectionUnique(corrections, seenFields, {
-      field: "Campuran Block & Indentasi",
-      issue: `Template memakai spasi antar-paragraf (${spaceAfterPt} pt), namun ${longIndentedCount} paragraf tetap memakai indentasi awal.`,
-      resolution: "Diseragamkan ke gaya paragraf blok (0 cm indent) agar rapi.",
-    });
+  } else if (longBodyCount > 0 && indentedRatio < 0.28) {
+    firstLineIndentCm = 0;
+    if (indentedRatio > 0.08 && spaceAfterPt >= 6) {
+      addCorrectionUnique(corrections, seenFields, {
+        field: "Campuran Block & Indentasi",
+        issue: `Template memakai spasi antar-paragraf (${spaceAfterPt} pt), namun ${longIndentedCount} paragraf tetap memakai indentasi awal.`,
+        resolution: "Diseragamkan ke gaya paragraf blok (0 cm indent) agar rapi.",
+      });
+    }
   }
 
   if (manualTabBodyCount > 0) {
@@ -880,15 +980,35 @@ export async function extractRuleFromTemplate(
   const rawH3Mode = weightedMode(h3SizeVotes);
   const rawH4Mode = weightedMode(h4SizeVotes);
 
-  let h1Pt = rawH1Mode.value ?? fontSizePt;
-  let h2Pt = rawH2Mode.value ?? fontSizePt;
-  let h3Pt = rawH3Mode.value ?? fontSizePt;
-  let h4Pt = rawH4Mode.value ?? h3Pt;
+  let h1Pt =
+    rawH1Mode.value ??
+    resolveStyleProp(styleCtx, "Heading1", "sizePt") ??
+    fontSizePt;
+  let h2Pt =
+    rawH2Mode.value ??
+    resolveStyleProp(styleCtx, "Heading2", "sizePt") ??
+    fontSizePt;
+  let h3Pt =
+    rawH3Mode.value ??
+    resolveStyleProp(styleCtx, "Heading3", "sizePt") ??
+    fontSizePt;
+  let h4Pt =
+    rawH4Mode.value ??
+    resolveStyleProp(styleCtx, "Heading4", "sizePt") ??
+    h3Pt;
   if (autoCorrect) {
     h1Pt = roundHalfPt(h1Pt);
     h2Pt = roundHalfPt(Math.min(h1Pt, h2Pt) < fontSizePt ? fontSizePt : h2Pt);
-    h3Pt = roundHalfPt(rawH3Mode.value ?? Math.min(h2Pt, fontSizePt));
-    h4Pt = roundHalfPt(rawH4Mode.value ?? h3Pt);
+    h3Pt = roundHalfPt(
+      rawH3Mode.value ??
+        resolveStyleProp(styleCtx, "Heading3", "sizePt") ??
+        Math.min(h2Pt, fontSizePt)
+    );
+    h4Pt = roundHalfPt(
+      rawH4Mode.value ??
+        resolveStyleProp(styleCtx, "Heading4", "sizePt") ??
+        h3Pt
+    );
   }
 
   if ((rawH1Mode.distinctValues.length ?? 0) > 1 && rawH1Mode.topShare < 0.85) {
@@ -977,9 +1097,27 @@ export async function extractRuleFromTemplate(
   }
 
   const h1Count = h1Blocks.length;
-  const h1Center = h1Count > 0 ? h1CenterVotes / h1Count >= 0.45 : true;
-  const h1Uppercase = h1Count > 0 ? h1UpperVotes / h1Count >= 0.5 : true;
-  const h1Bold = h1Count > 0 ? h1BoldVotes / h1Count >= 0.5 : true;
+  const styleH1Jc = resolveStyleProp(styleCtx, "Heading1", "jc");
+  const styleH1Bold = resolveStyleProp(styleCtx, "Heading1", "bold");
+  const styleH1Caps = resolveStyleProp(styleCtx, "Heading1", "caps");
+  const h1Center =
+    h1Count > 0
+      ? h1CenterVotes / h1Count >= 0.45
+      : styleH1Jc
+        ? styleH1Jc === "center"
+        : true;
+  const h1Uppercase =
+    h1Count > 0
+      ? h1UpperVotes / h1Count >= 0.5
+      : styleH1Caps !== undefined
+        ? styleH1Caps
+        : true;
+  const h1Bold =
+    h1Count > 0
+      ? h1BoldVotes / h1Count >= 0.5
+      : styleH1Bold !== undefined
+        ? styleH1Bold
+        : true;
   const h1PageBreak =
     h1BreakEligible > 0 ? h1BreakVotes / h1BreakEligible >= 0.45 : hasCoverPage;
 
@@ -1155,6 +1293,52 @@ export async function extractRuleFromTemplate(
       )
       .map((b) => b.text)
   );
+  const hasRomanFrontMatter = paginationPlan.sections.some(
+    (s) => s.pgNumFmt === "lowerRoman" || s.pgNumFmt === "upperRoman"
+  );
+  const hasDecimalBody = paginationPlan.sections.some(
+    (s) =>
+      s.pgNumFmt === "decimal" ||
+      Boolean(s.defaultFooter?.hasPageField) ||
+      Boolean(s.defaultHeader?.hasPageField)
+  );
+  const hasFooterPageNum = paginationPlan.sections.some(
+    (s) => Boolean(s.defaultFooter?.hasPageField) || Boolean(s.firstFooter?.hasPageField)
+  );
+  const hasHeaderPageNum = paginationPlan.sections.some(
+    (s) => Boolean(s.defaultHeader?.hasPageField) || Boolean(s.firstHeader?.hasPageField)
+  );
+  const firstSec = paginationPlan.sections[0];
+  const coverSuppressesNumbering = Boolean(
+    hasCoverPage &&
+      firstSec &&
+      (firstSec.titlePg ||
+        (!firstSec.defaultFooter?.hasPageField &&
+          !firstSec.defaultHeader?.hasPageField))
+  );
+  const extractedPageNumbering: FormatRule["pageNumbering"] | undefined =
+    hasRomanFrontMatter && hasDecimalBody
+      ? {
+          mode: "kampus",
+          position: "bottom-center",
+          suppressCover: hasCoverPage,
+          frontMatterRoman: true,
+          restartBodyAtOne: true,
+        }
+      : hasHeaderPageNum && !hasFooterPageNum
+        ? {
+            mode: "international",
+            position: "top-right",
+            suppressCover: hasApaCaptionStyle ? false : coverSuppressesNumbering,
+          }
+        : hasFooterPageNum
+          ? {
+              mode: "standard",
+              position: "bottom-center",
+              suppressCover: coverSuppressesNumbering,
+            }
+          : undefined;
+
   const extractedRule: FormatRule = {
     id: `custom-template-${Date.now()}`,
     name: `Template: ${cleanName}`,
@@ -1175,6 +1359,7 @@ export async function extractRuleFromTemplate(
     ...(abstractNoIndent ? { abstractNoIndent: true } : {}),
     ...(hasApaCaptionStyle ? { captionStyle: "apa" as const } : {}),
     hasCoverPage,
+    ...(extractedPageNumbering ? { pageNumbering: extractedPageNumbering } : {}),
     headings: {
       h1Pt,
       h2Pt,
@@ -1192,7 +1377,8 @@ export async function extractRuleFromTemplate(
     bibliography: {
       fontSizePt: weightedMode(bibSizeVotes).value ?? fontSizePt,
       lineSpacing: weightedMode(bibSpacingVotes).value ?? Math.min(lineSpacing, 1.5),
-      spaceAfterPt: weightedMode(bibAfterVotes).value ?? 6,
+      spaceAfterPt:
+        weightedMode(bibAfterVotes).value ?? (spaceAfterPt === 0 ? 0 : 6),
       pageBreakBefore: bibPageBreakBefore,
     },
     table: {

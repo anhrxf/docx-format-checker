@@ -1480,6 +1480,8 @@ export interface ResolvedStyleContext {
   defaultSizePt: number;
   defaultLineSpacing: number;
   defaultSpaceAfterPt: number;
+  defaultFirstLineCm: number;
+  defaultJc?: string;
   defaultParagraphStyleId: string;
   styles: Map<string, StyleEntry>;
 }
@@ -1541,6 +1543,8 @@ export function parseStylesContext(
   let defaultSizePt = 11;
   let defaultLineSpacing = 1.15;
   let defaultSpaceAfterPt = 0;
+  let defaultFirstLineCm = 0;
+  let defaultJc: string | undefined;
   let defaultParagraphStyleId = "Normal";
   const styles = new Map<string, StyleEntry>();
 
@@ -1550,6 +1554,8 @@ export function parseStylesContext(
       defaultSizePt,
       defaultLineSpacing,
       defaultSpaceAfterPt,
+      defaultFirstLineCm,
+      defaultJc,
       defaultParagraphStyleId,
       styles,
     };
@@ -1576,6 +1582,13 @@ export function parseStylesContext(
       if (aft !== null && !Number.isNaN(Number(aft))) {
         defaultSpaceAfterPt = Number((Number(aft) / 20).toFixed(2));
       }
+      const indEl = findDirectChild(pPr, "ind");
+      const fl = getWAttr(indEl, "firstLine");
+      if (fl !== null && !Number.isNaN(Number(fl))) {
+        defaultFirstLineCm = twipToCm(Number(fl));
+      }
+      const jcVal = getWAttr(findDirectChild(pPr, "jc"), "val");
+      if (jcVal) defaultJc = jcVal;
     }
   }
 
@@ -1663,20 +1676,32 @@ export function parseStylesContext(
     });
   }
 
-  const normal = styles.get(defaultParagraphStyleId) ?? styles.get("Normal");
-  if (normal?.font) defaultFont = normal.font;
-  if (normal?.sizePt) defaultSizePt = normal.sizePt;
-  if (normal?.lineSpacing) defaultLineSpacing = normal.lineSpacing;
-  if (normal?.spaceAfterPt !== undefined) defaultSpaceAfterPt = normal.spaceAfterPt;
-
-  return {
+  const ctx: ResolvedStyleContext = {
     defaultFont,
     defaultSizePt,
     defaultLineSpacing,
     defaultSpaceAfterPt,
+    defaultFirstLineCm,
+    defaultJc,
     defaultParagraphStyleId,
     styles,
   };
+
+  // Resolve full w:basedOn inheritance for Normal/default style (falling back to docDefaults)
+  const resolvedFont = resolveStyleProp(ctx, defaultParagraphStyleId, "font");
+  if (resolvedFont) ctx.defaultFont = resolvedFont;
+  const resolvedSize = resolveStyleProp(ctx, defaultParagraphStyleId, "sizePt");
+  if (resolvedSize !== undefined && resolvedSize > 0) ctx.defaultSizePt = resolvedSize;
+  const resolvedLs = resolveStyleProp(ctx, defaultParagraphStyleId, "lineSpacing");
+  if (resolvedLs !== undefined && resolvedLs > 0) ctx.defaultLineSpacing = resolvedLs;
+  const resolvedAfter = resolveStyleProp(ctx, defaultParagraphStyleId, "spaceAfterPt");
+  if (resolvedAfter !== undefined) ctx.defaultSpaceAfterPt = resolvedAfter;
+  const resolvedFl = resolveStyleProp(ctx, defaultParagraphStyleId, "firstLineCm");
+  if (resolvedFl !== undefined) ctx.defaultFirstLineCm = resolvedFl;
+  const resolvedJc = resolveStyleProp(ctx, defaultParagraphStyleId, "jc");
+  if (resolvedJc) ctx.defaultJc = resolvedJc;
+
+  return ctx;
 }
 
 export function resolveStyleProp<K extends keyof StyleEntry>(

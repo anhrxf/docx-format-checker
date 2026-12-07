@@ -194,6 +194,169 @@ function stripLeadingPageBreakRuns(p: Element): void {
   }
 }
 
+function hasPrecedingManualOrSectionBreak(
+  blocks: ClassifiedBlock[],
+  bIdx: number,
+  removedSet: Set<Element>,
+  includeEmptyManualBreakSpacer: boolean
+): boolean {
+  const cur = blocks[bIdx];
+  if (!cur) return false;
+  if (isImmediatelyAfterSectionBreak(blocks, bIdx, removedSet)) return true;
+  if (cur.el.localName === "p" && hasInlinePageBreakBeforeText(cur.el)) {
+    return true;
+  }
+  for (let k = bIdx - 1; k >= 0; k--) {
+    const prev = blocks[k];
+    if (prev.el.localName === "p") {
+      const prevPr = findDirectChild(prev.el, "pPr");
+      if (prevPr && findDirectChild(prevPr, "sectPr")) return true;
+    }
+    if (removedSet.has(prev.el)) continue;
+    const isEmptyLike =
+      prev.role === "empty" ||
+      prev.role === "hidden-anchor" ||
+      (prev.role === "protected-empty" &&
+        !hasParagraphMath(prev.el) &&
+        !hasParagraphDrawing(prev.el));
+    if (prev.el.localName === "p" && hasExplicitPageBreak(prev.el)) {
+      if (!isEmptyLike || includeEmptyManualBreakSpacer) {
+        return true;
+      }
+      continue;
+    }
+    if (isEmptyLike) {
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+function hasInlinePageBreakBeforeText(p: Element): boolean {
+  let sawText = false;
+  let found = false;
+  const walk = (node: Element) => {
+    if (found || sawText) return;
+    for (let i = 0; i < node.childNodes.length; i++) {
+      const child = node.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      const name = el.localName;
+      if (name === "pPr" || name === "sectPr" || name === "rPr") continue;
+      if (name === "br" && getWAttr(el, "type") === "page") {
+        found = true;
+        return;
+      } else if (name === "t" && (el.textContent ?? "").trim().length > 0) {
+        sawText = true;
+        return;
+      } else {
+        walk(el);
+        if (found || sawText) return;
+      }
+    }
+  };
+  walk(p);
+  return found;
+}
+
+function syncSectionPaperAndMargins(
+  doc: Document,
+  sectPr: Element,
+  rule: FormatRule,
+  targetPaper: { w: number; h: number },
+  exactMargins: boolean
+): { sectW: number; leftTwip: number; rightTwip: number } {
+  const pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
+  const isLandscape = getWAttr(pgSz, "orient") === "landscape";
+  const curW = Number(getWAttr(pgSz, "w") ?? 0);
+  const curH = Number(getWAttr(pgSz, "h") ?? 0);
+  const wantW = isLandscape ? targetPaper.h : targetPaper.w;
+  const wantH = isLandscape ? targetPaper.w : targetPaper.h;
+  if (exactMargins || Math.abs(curW - wantW) > 60 || Math.abs(curH - wantH) > 60) {
+    setWAttr(pgSz, "w", String(wantW));
+    setWAttr(pgSz, "h", String(wantH));
+  }
+
+  const pgMar = getOrCreateOrderedChild(doc, sectPr, "pgMar", SECTPR_SEQUENCE);
+  const curTop = Number(getWAttr(pgMar, "top") ?? 0);
+  const curBottom = Number(getWAttr(pgMar, "bottom") ?? 0);
+  const curLeft = Number(getWAttr(pgMar, "left") ?? 0);
+  const curRight = Number(getWAttr(pgMar, "right") ?? 0);
+
+  const portraitTop = cmToTwip(rule.marginsCm.top);
+  const portraitBottom = cmToTwip(rule.marginsCm.bottom);
+  const portraitLeft = cmToTwip(rule.marginsCm.left);
+  const portraitRight = cmToTwip(rule.marginsCm.right);
+
+  let appliedLeft = portraitLeft;
+  let appliedRight = portraitRight;
+
+  if (isLandscape) {
+    // Pertahankan margin landscape yang sudah terrotasi bila valid; jika kosong, rotasikan margin portrait 90 derajat
+    const hasValidLandscapeMargins =
+      curTop >= 300 &&
+      curTop <= 4500 &&
+      curBottom >= 300 &&
+      curBottom <= 4500 &&
+      curLeft >= 300 &&
+      curLeft <= 4500 &&
+      curRight >= 300 &&
+      curRight <= 4500;
+    if (hasValidLandscapeMargins) {
+      appliedLeft = curLeft;
+      appliedRight = curRight;
+    } else {
+      const rotTop = portraitLeft;
+      const rotBottom = portraitRight;
+      const rotLeft = portraitBottom;
+      const rotRight = portraitTop;
+      setWAttr(pgMar, "top", String(rotTop));
+      setWAttr(pgMar, "bottom", String(rotBottom));
+      setWAttr(pgMar, "left", String(rotLeft));
+      setWAttr(pgMar, "right", String(rotRight));
+      appliedLeft = rotLeft;
+      appliedRight = rotRight;
+    }
+  } else if (
+    exactMargins ||
+    Math.abs(curTop - portraitTop) > 60 ||
+    Math.abs(curBottom - portraitBottom) > 60 ||
+    Math.abs(curLeft - portraitLeft) > 60 ||
+    Math.abs(curRight - portraitRight) > 60
+  ) {
+    setWAttr(pgMar, "top", String(portraitTop));
+    setWAttr(pgMar, "bottom", String(portraitBottom));
+    setWAttr(pgMar, "left", String(portraitLeft));
+    setWAttr(pgMar, "right", String(portraitRight));
+  }
+
+  if (getWAttr(pgMar, "header") === null) setWAttr(pgMar, "header", "720");
+  if (getWAttr(pgMar, "footer") === null) setWAttr(pgMar, "footer", "720");
+  if (getWAttr(pgMar, "gutter") === null) setWAttr(pgMar, "gutter", "0");
+
+  return {
+    sectW: Number(getWAttr(pgSz, "w") ?? wantW),
+    leftTwip: appliedLeft,
+    rightTwip: appliedRight,
+  };
+}
+
+function getExplicitParaSizeHalfPt(
+  el: Element,
+  pStyleVal: string,
+  styleCtx: ResolvedStyleContext
+): number | undefined {
+  for (const r of getParagraphVisibleRuns(el)) {
+    const rPr = findDirectChild(r, "rPr");
+    const sz = rPr ? findDirectChild(rPr, "sz") : null;
+    const val = Number(getWAttr(sz, "val") ?? 0);
+    if (val > 0) return val;
+  }
+  const stylePt = resolveStyleProp(styleCtx, pStyleVal, "sizePt");
+  return stylePt && stylePt > 0 ? Math.round(stylePt * 2) : undefined;
+}
+
 function isImmediatelyAfterSectionBreak(
   blocks: ClassifiedBlock[],
   bIdx: number,
@@ -2582,41 +2745,15 @@ async function setupSectionsAndPageNumbering(
       let cols = findDirectChild(sectPr, "cols");
 
       if (mode === "standard" || sectPrs.length === 1) {
-        pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
-        const isLandscape = getWAttr(pgSz, "orient") === "landscape";
-        const curW = Number(getWAttr(pgSz, "w") ?? 0);
-        const curH = Number(getWAttr(pgSz, "h") ?? 0);
-        const wantW = isLandscape ? targetPaper.h : targetPaper.w;
-        const wantH = isLandscape ? targetPaper.w : targetPaper.h;
-        if (mode === "standard" || Math.abs(curW - wantW) > 60 || Math.abs(curH - wantH) > 60) {
-          setWAttr(pgSz, "w", String(wantW));
-          setWAttr(pgSz, "h", String(wantH));
-        }
-
-        pgMar = getOrCreateOrderedChild(doc, sectPr, "pgMar", SECTPR_SEQUENCE);
-        const wantTop = cmToTwip(rule.marginsCm.top);
-        const wantBottom = cmToTwip(rule.marginsCm.bottom);
-        const wantLeft = cmToTwip(rule.marginsCm.left);
-        const wantRight = cmToTwip(rule.marginsCm.right);
-        const curTop = Number(getWAttr(pgMar, "top") ?? 0);
-        const curBottom = Number(getWAttr(pgMar, "bottom") ?? 0);
-        const curLeft = Number(getWAttr(pgMar, "left") ?? 0);
-        const curRight = Number(getWAttr(pgMar, "right") ?? 0);
-        if (
-          mode === "standard" ||
-          Math.abs(curTop - wantTop) > 60 ||
-          Math.abs(curBottom - wantBottom) > 60 ||
-          Math.abs(curLeft - wantLeft) > 60 ||
-          Math.abs(curRight - wantRight) > 60
-        ) {
-          setWAttr(pgMar, "top", String(wantTop));
-          setWAttr(pgMar, "bottom", String(wantBottom));
-          setWAttr(pgMar, "left", String(wantLeft));
-          setWAttr(pgMar, "right", String(wantRight));
-        }
-        if (getWAttr(pgMar, "header") === null) setWAttr(pgMar, "header", "720");
-        if (getWAttr(pgMar, "footer") === null) setWAttr(pgMar, "footer", "720");
-        if (getWAttr(pgMar, "gutter") === null) setWAttr(pgMar, "gutter", "0");
+        const synced = syncSectionPaperAndMargins(
+          doc,
+          sectPr,
+          rule,
+          targetPaper,
+          mode === "standard"
+        );
+        pgSz = findDirectChild(sectPr, "pgSz");
+        pgMar = findDirectChild(sectPr, "pgMar");
 
         if (mode === "standard" && sectPrs.length === 1 && autoCorrect) {
           cols = getOrCreateOrderedChild(doc, sectPr, "cols", SECTPR_SEQUENCE);
@@ -2625,6 +2762,18 @@ async function setupSectionsAndPageNumbering(
         }
 
         sortChildrenBySequence(sectPr, SECTPR_SEQUENCE);
+        const secCols = Math.max(1, Number(getWAttr(cols, "num") ?? 1));
+        const secGap = Number(getWAttr(cols, "space") ?? 720);
+        const printableTwip =
+          secCols >= 2
+            ? Math.max(
+                2400,
+                Math.floor((synced.sectW - synced.leftTwip - synced.rightTwip - secGap) / secCols)
+              )
+            : Math.max(3600, synced.sectW - synced.leftTwip - synced.rightTwip);
+        sectionPrintableTwip.push(printableTwip);
+        sectionMaxWidthEmu.push(printableTwip * 635);
+        continue;
       }
 
       const rawW = Number(getWAttr(pgSz, "w") ?? targetPaper.w);
@@ -3047,23 +3196,10 @@ async function setupSectionsAndPageNumbering(
             )
         ));
 
-    const pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
-    const isLandscape = getWAttr(pgSz, "orient") === "landscape";
-    const sectW = isLandscape ? targetPaper.h : targetPaper.w;
-    const sectH = isLandscape ? targetPaper.w : targetPaper.h;
-    setWAttr(pgSz, "w", String(sectW));
-    setWAttr(pgSz, "h", String(sectH));
-
-    const pgMar = getOrCreateOrderedChild(doc, sectPr, "pgMar", SECTPR_SEQUENCE);
-    const leftTwip = cmToTwip(rule.marginsCm.left);
-    const rightTwip = cmToTwip(rule.marginsCm.right);
-    setWAttr(pgMar, "top", String(cmToTwip(rule.marginsCm.top)));
-    setWAttr(pgMar, "bottom", String(cmToTwip(rule.marginsCm.bottom)));
-    setWAttr(pgMar, "left", String(leftTwip));
-    setWAttr(pgMar, "right", String(rightTwip));
-    if (!getWAttr(pgMar, "header")) setWAttr(pgMar, "header", "720");
-    if (!getWAttr(pgMar, "footer")) setWAttr(pgMar, "footer", "720");
-    if (!getWAttr(pgMar, "gutter")) setWAttr(pgMar, "gutter", "0");
+    const syncedSec = syncSectionPaperAndMargins(doc, sectPr, rule, targetPaper, true);
+    const sectW = syncedSec.sectW;
+    const leftTwip = syncedSec.leftTwip;
+    const rightTwip = syncedSec.rightTwip;
 
     const targetCols =
       isCoverSec || isContinuous1ColSec || isFrontSec ? 1 : rule.columns;
@@ -5079,6 +5215,7 @@ export async function autoFixDocx(
   const emptyToRemove: Element[] = [];
   const removedSet = new Set<Element>();
   let strictProtectedListZone = false;
+  let inCompactFrontMatterSheet = false;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
@@ -5369,19 +5506,18 @@ export async function autoFixDocx(
       setAlignment(doc, pPr, "center");
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
 
-      // Pertahankan space_before / space_after asli dokumen; zona cover mengikuti lineSpacing preset (mis. 2.0 untuk APA/MLA/Chicago/Skripsi Spasi Ganda)
+      // Pertahankan spasi ringkas lembar cover/judul agar tidak meluber ke halaman kedua (kecuali APA 7th Title Page yang mewajibkan 2.0)
+      const isApaCover = isApaCap || rule.id === "apa-standar";
+      const targetCoverLine = isApaCover
+        ? lineTwip
+        : origCoverLine > 0
+          ? Math.min(origCoverLine, lineTwip)
+          : Math.min(276, lineTwip);
+
       if (origCoverBeforeAttr !== null || origCoverAfterAttr !== null) {
         const spEl = getOrCreateOrderedChild(doc, pPr, "spacing", PPR_SEQUENCE);
-        if (origCoverLine > 0) {
-          setWAttr(
-            spEl,
-            "line",
-            String(
-              rule.lineSpacing >= 2
-                ? lineTwip
-                : Math.min(origCoverLine, lineTwip)
-            )
-          );
+        if (origCoverLine > 0 || isApaCover) {
+          setWAttr(spEl, "line", String(targetCoverLine));
           setWAttr(spEl, "lineRule", "auto");
         }
         if (origCoverBeforeAttr !== null) {
@@ -5392,17 +5528,7 @@ export async function autoFixDocx(
         }
       } else {
         const spEl = getOrCreateOrderedChild(doc, pPr, "spacing", PPR_SEQUENCE);
-        setWAttr(
-          spEl,
-          "line",
-          String(
-            rule.lineSpacing >= 2
-              ? lineTwip
-              : origCoverLine > 0
-              ? Math.min(origCoverLine, lineTwip)
-              : lineTwip
-          )
-        );
+        setWAttr(spEl, "line", String(targetCoverLine));
         setWAttr(spEl, "lineRule", "auto");
         if (isApaCap) {
           setWAttr(spEl, "before", "0");
@@ -5417,13 +5543,17 @@ export async function autoFixDocx(
       const isYearLine = /^(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/.test(txt);
       const preserveBoldVal: boolean | undefined =
         isCoverHeading || isYearLine || origParaBold ? true : undefined;
+      const origCoverRunSz = getExplicitParaSizeHalfPt(el, blk.pStyleVal, styleCtx);
+      const targetCoverHalfPt =
+        isCoverHeading && !isApaCap && rule.headings.h1Pt > rule.fontSizePt
+          ? Math.max(h1HalfPt, 26)
+          : !isCoverHeading && !isApaCover && origCoverRunSz && origCoverRunSz < bodyHalfPt
+            ? origCoverRunSz
+            : bodyHalfPt;
 
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt:
-          isCoverHeading && !isApaCap && rule.headings.h1Pt > rule.fontSizePt
-            ? Math.max(h1HalfPt, 26)
-            : bodyHalfPt,
+        sizeHalfPt: targetCoverHalfPt,
         color: "000000",
         bold: preserveBoldVal,
         italic: isSubtitle ? true : undefined,
@@ -5506,8 +5636,8 @@ export async function autoFixDocx(
           doc,
           pPr,
           Math.min(lineTwip, 300),
-          tocLeftTwip === 0 ? 60 : 0,
-          40
+          tocLeftTwip === 0 ? (rule.spaceAfterPt === 0 ? 0 : 60) : 0,
+          rule.spaceAfterPt === 0 ? 0 : 40
         );
       } else {
         setIndent(doc, pPr, {
@@ -5627,6 +5757,18 @@ export async function autoFixDocx(
         continue;
       }
 
+      inCompactFrontMatterSheet =
+        /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN.*)?)\b/i.test(
+          txt.trim()
+        );
+      const keepExistingManualBreak =
+        isAiMode || rule.id.startsWith("custom-template-");
+      const hasAlreadyBreak = hasPrecedingManualOrSectionBreak(
+        blocks,
+        bIdx,
+        removedSet,
+        keepExistingManualBreak
+      );
       const afterSectionBreak = isImmediatelyAfterSectionBreak(
         blocks,
         bIdx,
@@ -5671,7 +5813,7 @@ export async function autoFixDocx(
       const usePageBreak =
         wantsPageBreak &&
         !prevWasBabOnly &&
-        !afterSectionBreak &&
+        !hasAlreadyBreak &&
         blk.index > 0;
 
       if (usePageBreak) {
@@ -5795,10 +5937,16 @@ export async function autoFixDocx(
           bIdx,
           removedSet
         );
+        const subHasExistingBreak = hasPrecedingManualOrSectionBreak(
+          blocks,
+          bIdx,
+          removedSet,
+          true
+        );
         getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
         if (
           aiDec?.pageBreakBefore === true &&
-          !subAfterSectionBreak &&
+          !subHasExistingBreak &&
           blk.index > 0
         ) {
           const pbb = getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
@@ -6021,12 +6169,18 @@ export async function autoFixDocx(
           : existingJc === "right" || looksLikeRealSig
           ? "right"
           : existingJc;
-      setSpacing(doc, pPr, lineTwip, 40, 80);
+      const sigLineTwip =
+        origCoverLine > 0 ? Math.min(origCoverLine, lineTwip) : Math.min(276, lineTwip);
+      const sigBef = origCoverBeforeAttr !== null ? Number(origCoverBeforeAttr) : 20;
+      const sigAft = origCoverAfterAttr !== null ? Number(origCoverAfterAttr) : 40;
+      const origSigSz = getExplicitParaSizeHalfPt(el, blk.pStyleVal, styleCtx);
+      const sigHalfPt = origSigSz && origSigSz < bodyHalfPt ? origSigSz : bodyHalfPt;
+      setSpacing(doc, pPr, sigLineTwip, sigBef, sigAft);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
       setAlignment(doc, pPr, targetSigJc);
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: bodyHalfPt,
+        sizeHalfPt: sigHalfPt,
         color: "000000",
         caps: false,
       });
@@ -6099,9 +6253,27 @@ export async function autoFixDocx(
       continue;
     }
 
+    const isCompactNoSpacingPara =
+      inCompactFrontMatterSheet || /^no\s*spacing$/i.test(blk.pStyleVal.trim());
+    const compactParaLineTwip =
+      origCoverLine > 0 ? Math.min(origCoverLine, lineTwip) : Math.min(276, lineTwip);
+    const compactParaBefTwip =
+      origCoverBeforeAttr !== null ? Number(origCoverBeforeAttr) : 0;
+    const compactParaAftTwip =
+      origCoverAfterAttr !== null ? Number(origCoverAfterAttr) : 0;
+    const origBodySz = getExplicitParaSizeHalfPt(el, blk.pStyleVal, styleCtx);
+    const compactHalfPt =
+      origBodySz && origBodySz < bodyHalfPt ? origBodySz : bodyHalfPt;
+
     if (specialRole === "front_matter_body") {
       const targetAlign = aiRequestedAlign ?? bodyAlign;
-      setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
+      setSpacing(
+        doc,
+        pPr,
+        isCompactNoSpacingPara ? compactParaLineTwip : lineTwip,
+        isCompactNoSpacingPara ? compactParaBefTwip : 0,
+        isCompactNoSpacingPara ? compactParaAftTwip : spaceAfterTwip
+      );
       setIndent(doc, pPr, {
         left: 0,
         firstLine: targetAlign === "center" ? 0 : firstLineTwip,
@@ -6109,7 +6281,7 @@ export async function autoFixDocx(
       setAlignment(doc, pPr, targetAlign);
       applyRunFormatting(doc, el, {
         font,
-        sizeHalfPt: bodyHalfPt,
+        sizeHalfPt: isCompactNoSpacingPara ? compactHalfPt : bodyHalfPt,
         color: "000000",
         caps: false,
       });
@@ -6122,7 +6294,13 @@ export async function autoFixDocx(
       isFirstAfterHeading,
       rule
     );
-    setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
+    setSpacing(
+      doc,
+      pPr,
+      isCompactNoSpacingPara ? compactParaLineTwip : lineTwip,
+      isCompactNoSpacingPara ? compactParaBefTwip : 0,
+      isCompactNoSpacingPara ? compactParaAftTwip : spaceAfterTwip
+    );
     setIndent(doc, pPr, {
       left: currentSectionLeftIndent,
       firstLine: bodySpec.useFirstLineIndent ? firstLineTwip : 0,
@@ -6130,7 +6308,7 @@ export async function autoFixDocx(
     setAlignment(doc, pPr, aiRequestedAlign ?? bodySpec.align);
     applyRunFormatting(doc, el, {
       font,
-      sizeHalfPt: bodyHalfPt,
+      sizeHalfPt: isCompactNoSpacingPara ? compactHalfPt : bodyHalfPt,
       color: "000000",
       caps: false,
     });

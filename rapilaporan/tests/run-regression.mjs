@@ -2416,7 +2416,10 @@ async function main() {
   console.log("15. Verifying 5-page pagination synchronization (DOCX settings/pgNumType <-> Preview/PDF & TOC tabs)...");
   await verifyPaginationSynchronization();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync).");
+  console.log("16. Verifying Template Style Inheritance & Identity Preservation (styles.xml -> extracted rule -> Mode Standar & Mode AI)...");
+  await verifyTemplateIdentityAndPreservation();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync + template identity).");
 }
 
 async function verifyHybridAiMode() {
@@ -3370,6 +3373,155 @@ async function verifyPaginationSynchronization() {
     assert.ok(tabSpec.posPt > 350, `Expected printable right tab stop > 350pt, got ${tabSpec.posPt}`);
   }
   assert.equal(formatDocxPageNumber(2, "lowerRoman"), "ii");
+}
+
+async function verifyTemplateIdentityAndPreservation() {
+  const tplZip = new JSZip();
+  tplZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`
+  );
+  tplZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  tplZip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`
+  );
+  tplZip.file(
+    "word/footer1.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="${W_NS}"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`
+  );
+  tplZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}">` +
+      `<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>` +
+      `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:ind w:firstLine="720"/><w:jc w:val="both"/></w:pPr></w:style>` +
+      `<w:style w:type="paragraph" w:styleId="NoSpacing"><w:name w:val="No Spacing"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="0"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:style>` +
+      `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/><w:spacing w:line="480" w:lineRule="auto" w:after="0"/></w:pPr><w:rPr><w:b/></w:rPr></w:style>` +
+      `</w:styles>`
+  );
+  tplZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>` +
+      // Cover section (compact margins 2.54 cm = 1440 twips, different from body 4-4-3-3)
+      `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="0"/><w:jc w:val="center"/></w:pPr><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="0"/><w:jc w:val="center"/></w:pPr><w:r><w:t>PERANCANGAN SISTEM AKADEMIK</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="0"/><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Tahun 2025</w:t></w:r></w:p>` +
+      // Front-matter section (lowerRoman start=2, 4-4-3-3 margins) with NoSpacing Pengesahan & manual br before HALAMAN MOTTO & KATA PENGANTAR
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN PENGESAHAN</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="NoSpacing"/></w:pPr><w:r><w:t>Lembar pengesahan ini disusun dengan spasi rapat agar pas satu halaman dan tidak melompat ke halaman berikut.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:br w:type="page"/></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN MOTTO</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Belajar sepanjang hayat untuk membangun ilmu pengetahuan yang bermanfaat.</w:t><w:br w:type="page"/></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Puji syukur penulis panjatkan ke hadirat Tuhan Yang Maha Esa atas terselesaikannya laporan ini.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268" w:header="720" w:footer="720" w:gutter="0"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/></w:sectPr></w:pPr></w:p>` +
+      // Main body section (BAB I inherits Normal 2.0, after=0, firstLine=720, Heading1 inherits 12pt)
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Perkembangan teknologi informasi mendorong penggunaan framework dan tools modern dalam pengembangan sistem akademik berbasis web secara terstruktur dan terukur.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268" w:header="720" w:footer="720" w:gutter="0"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Penelitian ini mengevaluasi penerapan coding standard dan equation dokumentasi teknis pada institusi pendidikan tinggi di Indonesia.</w:t></w:r></w:p>` +
+      // Landscape section with rotated binding margins
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Tabel lampiran disajikan dalam orientasi landscape agar seluruh kolom data terbaca jelas.</w:t></w:r></w:p>` +
+      `<w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="2268" w:right="2268" w:bottom="1701" w:left="1701" w:header="720" w:footer="720" w:gutter="0"/><w:pgNumType w:fmt="decimal"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+
+  const tplBuf = await tplZip.generateAsync({ type: "nodebuffer" });
+  const tplFile = new File([tplBuf], "Template_DoubleSpacing_12pt.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+
+  // 1. Extract template rule & verify styles.xml inheritance + margin/pagination detection
+  const extracted = await extractRuleFromTemplate(tplFile, { autoCorrectStructure: true });
+  assert.equal(extracted.rule.lineSpacing, 2, "Extracted lineSpacing must be 2.0 (line=480), not polluted by front-matter NoSpacing");
+  assert.equal(extracted.rule.spaceAfterPt, 0, "Extracted spaceAfterPt must preserve explicit 0, never fallback to 6pt");
+  assert.ok(
+    Math.abs(extracted.rule.firstLineIndentCm - 1.27) <= 0.02,
+    `Extracted firstLineIndentCm must be ~1.27 cm (720 twips), got ${extracted.rule.firstLineIndentCm}`
+  );
+  assert.equal(extracted.rule.headings.h1Pt, 12, "Heading1 inheriting Normal via w:basedOn must extract as 12pt, not 14pt");
+  assert.deepEqual(
+    extracted.rule.marginsCm,
+    { top: 4, bottom: 3, left: 4, right: 3 },
+    "Extracted marginsCm must pick main body portrait 4-4-3-3, not cover or landscape margins"
+  );
+  assert.equal(extracted.rule.pageNumbering?.mode, "kampus");
+  assert.equal(extracted.rule.pageNumbering?.frontMatterRoman, true);
+
+  // 2. Identity test in BOTH Mode Standar and Mode AI Pintar
+  const mockAiForTpl = {
+    documentLanguage: "id",
+    detectedProperNouns: [],
+    bab1StartIndex: 11,
+    roleSuggestions: [],
+    source: "ai",
+    modelUsed: "gemini-3.7-flash",
+    paragraphDecisions: [
+      { index: 6, role: "front_matter_title", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+      { index: 8, role: "front_matter_title", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+      { index: 12, role: "body", italicTerms: ["framework", "tools", "web"] },
+      { index: 13, role: "body", italicTerms: ["coding", "equation"] },
+    ],
+  };
+
+  for (const [label, opts] of [
+    ["template-identity-standard", { mode: "standard" }],
+    ["template-identity-ai", { mode: "ai", aiAnalysis: mockAiForTpl }],
+  ]) {
+    const fixedBlob = await autoFixDocx(tplFile, extracted.rule, opts);
+    const outZip = await JSZip.loadAsync(await fixedBlob.arrayBuffer());
+    const outDoc = parser.parseFromString(await outZip.file("word/document.xml").async("text"), "application/xml");
+    const outStyles = parser.parseFromString(await outZip.file("word/styles.xml").async("text"), "application/xml");
+
+    const styleList = Array.from(outStyles.getElementsByTagNameNS(W_NS, "style"));
+    const normalSt = styleList.find((s) => attrW(s, "styleId") === "Normal");
+    const h1St = styleList.find((s) => attrW(s, "styleId") === "Heading1");
+    assert.equal(attrW(directChild(directChild(normalSt, "pPr"), "spacing"), "line"), "480", `[${label}] Normal line=480`);
+    assert.equal(attrW(directChild(directChild(normalSt, "pPr"), "spacing"), "after"), "0", `[${label}] Normal after=0`);
+    assert.equal(attrW(directChild(directChild(h1St, "rPr"), "sz"), "val"), "24", `[${label}] Heading1 sz=24 (12pt)`);
+
+    const ps = Array.from(outDoc.getElementsByTagNameNS(W_NS, "p"));
+    const bodyP1 = ps.find((p) => getParaText(p).includes("Perkembangan teknologi informasi"));
+    assert.ok(bodyP1, `[${label}] Body paragraph 1 missing`);
+    const bodySp = directChild(directChild(bodyP1, "pPr"), "spacing");
+    const bodyInd = directChild(directChild(bodyP1, "pPr"), "ind");
+    assert.equal(attrW(bodySp, "line"), "480", `[${label}] Body spacing line must stay 480 (2.0)`);
+    assert.equal(attrW(bodySp, "after"), "0", `[${label}] Body spacing after must stay 0`);
+    assert.equal(attrW(bodyInd, "firstLine"), "720", `[${label}] Body firstLine indent must stay 720`);
+
+    const pengesahanBody = ps.find((p) => getParaText(p).includes("Lembar pengesahan ini disusun"));
+    assert.ok(pengesahanBody, `[${label}] Pengesahan body missing`);
+    const pengSp = directChild(directChild(pengesahanBody, "pPr"), "spacing");
+    assert.ok(
+      Number(attrW(pengSp, "line") ?? 240) <= 276,
+      `[${label}] Front-matter NoSpacing sheet must preserve compact spacing, got ${attrW(pengSp, "line")}`
+    );
+
+    const mottoP = ps.find((p) => getParaText(p) === "HALAMAN MOTTO");
+    const kataPengantarP = ps.find((p) => getParaText(p) === "KATA PENGANTAR");
+    assert.equal(
+      directChild(directChild(mottoP, "pPr"), "pageBreakBefore"),
+      null,
+      `[${label}] HALAMAN MOTTO with existing preceding <w:br w:type="page"/> must NOT receive duplicate pageBreakBefore`
+    );
+    assert.equal(
+      directChild(directChild(kataPengantarP, "pPr"), "pageBreakBefore"),
+      null,
+      `[${label}] KATA PENGANTAR with existing preceding <w:br w:type="page"/> must NOT receive duplicate pageBreakBefore`
+    );
+
+    const sectPrs = Array.from(outDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+    const landSect = sectPrs.find((sp) => attrW(directChild(sp, "pgSz"), "orient") === "landscape");
+    assert.ok(landSect, `[${label}] Landscape section must remain orient='landscape'`);
+    const landMar = directChild(landSect, "pgMar");
+    assert.equal(attrW(landMar, "top"), "2268", `[${label}] Landscape top margin preserved`);
+    assert.equal(attrW(landMar, "left"), "1701", `[${label}] Landscape left margin preserved`);
+    assert.equal(attrW(landMar, "bottom"), "1701", `[${label}] Landscape bottom margin preserved`);
+    assert.equal(attrW(landMar, "right"), "2268", `[${label}] Landscape right margin preserved`);
+  }
 }
 
 main().catch((err) => {
