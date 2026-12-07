@@ -83,7 +83,9 @@ export default function HomePage() {
   const [processingMode, setProcessingMode] = useState<ProcessingMode>("standard");
   const [aiResultStatus, setAiResultStatus] = useState<{
     source: "ai" | "fallback-local";
+    requestedModel?: string;
     modelUsed?: string;
+    fallbackOccurred?: boolean;
     fallbackReason?: string;
     editorialWarnings?: AiEditorialWarning[];
     stats: AutoFixStats;
@@ -508,7 +510,10 @@ export default function HomePage() {
           });
           setAiResultStatus({
             source: "ai",
+            requestedModel: aiAnalysis.requestedModel,
             modelUsed: aiAnalysis.modelUsed,
+            fallbackOccurred: aiAnalysis.fallbackOccurred,
+            fallbackReason: aiAnalysis.fallbackReason,
             editorialWarnings: aiAnalysis.editorialWarnings ?? [],
             stats: measuredStats,
           });
@@ -576,7 +581,15 @@ export default function HomePage() {
     ? aiResultStatus.source === "ai"
       ? {
           tone: "ai" as const,
-          label: `Mode AI Aktif (${aiResultStatus.modelUsed || "gemini"}) · ${aiResultStatus.stats.headingStructureCount} heading/struktur · ${aiResultStatus.stats.pageBreakCount} page-break${aiResultStatus.stats.numberingFixCount > 0 ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran` : ""} · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${aiResultStatus.editorialWarnings?.length ?? 0} temuan editorial`,
+          label: `Mode AI Aktif (${
+            aiResultStatus.fallbackReason ||
+            (aiResultStatus.fallbackOccurred &&
+              aiResultStatus.requestedModel &&
+              aiResultStatus.modelUsed &&
+              aiResultStatus.requestedModel !== aiResultStatus.modelUsed)
+              ? `${aiResultStatus.modelUsed || "gemini"} · fallback dari ${aiResultStatus.requestedModel || "model utama"}: ${aiResultStatus.fallbackReason || "dialihkan ke model cadangan"}`
+              : aiResultStatus.modelUsed || "gemini"
+          }) · ${aiResultStatus.stats.headingStructureCount} heading/struktur · ${aiResultStatus.stats.pageBreakCount} page-break${aiResultStatus.stats.numberingFixCount > 0 ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran` : ""} · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${aiResultStatus.editorialWarnings?.length ?? 0} temuan editorial`,
         }
       : {
           tone: "fallback" as const,

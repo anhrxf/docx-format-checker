@@ -114,6 +114,7 @@ export interface AiDocumentAnalysis {
   documentMap?: AiDocumentMap;
   editorialWarnings?: AiEditorialWarning[];
   source: "ai" | "fallback-local";
+  requestedModel?: string;
   modelUsed?: string;
   fallbackOccurred?: boolean;
   warning?: string;
@@ -122,7 +123,13 @@ export interface AiDocumentAnalysis {
 
 export type SanitizedAiRawResponse = Omit<
   AiDocumentAnalysis,
-  "source" | "modelUsed" | "warning" | "fallbackReason" | "fallbackOccurred" | "documentMap"
+  | "source"
+  | "requestedModel"
+  | "modelUsed"
+  | "warning"
+  | "fallbackReason"
+  | "fallbackOccurred"
+  | "documentMap"
 >;
 
 const VALID_DOC_LANGUAGES = new Set(["id", "en", "mixed"]);

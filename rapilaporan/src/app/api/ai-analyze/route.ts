@@ -253,7 +253,56 @@ const PASS2_RESPONSE_SCHEMA = {
   },
 } as const;
 
-const RETRYABLE_UPSTREAM_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
+const VALID_GEMINI_MODEL_RE = /^gemini-[\w.-]{3,60}$/i;
+const DEFAULT_PRIMARY_MODEL = "gemini-3.7-flash";
+const FALLBACK_MODEL_CHAIN = [
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+] as const;
+
+function resolvePrimaryGeminiModel(): string {
+  const raw = process.env.GEMINI_MODEL?.trim() ?? "";
+  return VALID_GEMINI_MODEL_RE.test(raw) ? raw : DEFAULT_PRIMARY_MODEL;
+}
+
+function compactUpstreamErrorMessage(raw: string, maxLen = 180): string {
+  const oneLine = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (!oneLine) return "";
+  if (oneLine.length <= maxLen) return oneLine;
+  return `${oneLine.slice(0, maxLen - 3)}...`;
+}
+
+async function parseGeminiErrorBody(res: Response): Promise<{
+  errorStatus: string;
+  errorMessage: string;
+}> {
+  try {
+    const rawText = await res.text();
+    if (!rawText) return { errorStatus: "", errorMessage: "" };
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: { status?: string; message?: string };
+      };
+      const errorStatus =
+        typeof parsed?.error?.status === "string"
+          ? compactUpstreamErrorMessage(parsed.error.status, 60)
+          : "";
+      const errorMessage =
+        typeof parsed?.error?.message === "string"
+          ? compactUpstreamErrorMessage(parsed.error.message, 180)
+          : "";
+      return { errorStatus, errorMessage };
+    } catch {
+      return {
+        errorStatus: "",
+        errorMessage: compactUpstreamErrorMessage(rawText, 180),
+      };
+    }
+  } catch {
+    return { errorStatus: "", errorMessage: "" };
+  }
+}
 
 function getClientIp(req: Request): string {
   const fwd = req.headers.get("x-forwarded-for");
@@ -551,11 +600,14 @@ export async function POST(req: Request) {
       ? bodyObj.totalParagraphCount
       : undefined;
 
+  const primaryModel = resolvePrimaryGeminiModel();
+
   if (paragraphs.length === 0) {
     if (mode === "pass1-map") {
       return NextResponse.json({
         documentMap: sanitizeRawAiDocumentMap({}),
-        modelUsed: process.env.GEMINI_MODEL?.trim() || "gemini-3.7-flash",
+        requestedModel: primaryModel,
+        modelUsed: primaryModel,
         fallbackOccurred: false,
         source: "ai" as const,
       });
@@ -567,6 +619,8 @@ export async function POST(req: Request) {
       paragraphDecisions: [],
       roleSuggestions: [],
       editorialWarnings: [],
+      requestedModel: primaryModel,
+      modelUsed: primaryModel,
       fallbackOccurred: false,
       source: "ai" as const,
     });
@@ -579,20 +633,13 @@ export async function POST(req: Request) {
 
   const preferredModel =
     typeof bodyObj.preferredModel === "string" &&
-    /^gemini-[\w.-]{3,60}$/i.test(bodyObj.preferredModel.trim())
+    VALID_GEMINI_MODEL_RE.test(bodyObj.preferredModel.trim())
       ? bodyObj.preferredModel.trim()
       : "";
-  const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.7-flash";
+  const requestedModel = preferredModel || primaryModel;
   const modelChain = Array.from(
     new Set(
-      [
-        preferredModel,
-        primaryModel,
-        "gemini-3.7-flash",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash-lite",
-      ]
+      [preferredModel, primaryModel, ...FALLBACK_MODEL_CHAIN]
         .map((m) => m.trim())
         .filter(Boolean)
     )
@@ -616,185 +663,219 @@ export async function POST(req: Request) {
         };
 
   const deadlineAt = Date.now() + 45_000;
+  const attemptErrors: string[] = [];
   let lastStatus = 502;
   let lastError = "AI_UPSTREAM_ERROR";
   let lastReason = "Koneksi ke Gemini API gagal";
+  let stopChain = false;
 
-  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+  for (let mIdx = 0; mIdx < modelChain.length && !stopChain; mIdx++) {
     const model = modelChain[mIdx];
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs < 3_500) {
-      lastError = "AI_TIMEOUT";
-      lastStatus = 504;
-      lastReason = "Timeout 45 detik";
-      break;
-    }
-
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent`;
 
     const isGemini3Family = /^gemini-3(?:\.\d+)?-/i.test(model);
     const supportsThinkingLevel =
-      /^gemini-3\.(?:6|7|8|9)(?:-|$)/i.test(model) &&
+      /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
 
-    const generationConfig: Record<string, unknown> = {
-      ...(isGemini3Family ? {} : { temperature: 0.1 }),
-      ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
-      responseMimeType: "application/json",
-      responseSchema,
-    };
+    let omitThinkingConfig = !supportsThinkingLevel;
+    let retriedThinking400 = false;
+    let retriedTransient = false;
 
-    const attemptTimeoutMs = Math.min(18_000, Math.max(4_000, remainingMs));
-
-    try {
-      const geminiRes = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        signal: AbortSignal.timeout(attemptTimeoutMs),
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemInstructionText }],
-          },
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: JSON.stringify(userPayload) }],
-            },
-          ],
-          generationConfig,
-        }),
-      });
-
-      if (!geminiRes.ok) {
-        let upstreamStatusCode = "";
-        try {
-          const errJson = (await geminiRes.json()) as {
-            error?: { status?: string };
-          };
-          if (typeof errJson?.error?.status === "string") {
-            upstreamStatusCode = errJson.error.status.trim().slice(0, 40);
-          }
-        } catch {
-          // Abaikan error body non-JSON
-        }
-        const status = geminiRes.status;
-        lastError = "AI_UPSTREAM_ERROR";
-        lastStatus = status === 429 ? 429 : 502;
-        lastReason =
-          status === 404
-            ? `Model 404 / tidak ditemukan (${model})`
-            : status === 429
-              ? "Rate limit 429"
-              : status === 401 || status === 403
-                ? `API key ditolak (${status})`
-                : status === 400
-                  ? `Request ditolak API (400${upstreamStatusCode ? `: ${upstreamStatusCode}` : ""})`
-                  : status >= 500
-                    ? `Server Gemini bermasalah (${status})`
-                    : `Error upstream Gemini (${status})`;
-
-        const hasNextModel = mIdx + 1 < modelChain.length;
-        if (
-          hasNextModel &&
-          RETRYABLE_UPSTREAM_STATUSES.has(status) &&
-          deadlineAt - Date.now() > 4_400
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          continue;
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs < 3_500) {
+        attemptErrors.push(`${model}: Timeout 45 detik`);
+        lastError = "AI_TIMEOUT";
+        lastStatus = 504;
+        lastReason = attemptErrors.join(" | ");
+        stopChain = true;
         break;
       }
 
-      const geminiJson = (await geminiRes.json()) as {
-        candidates?: Array<{
-          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-        }>;
+      const generationConfig: Record<string, unknown> = {
+        ...(isGemini3Family ? {} : { temperature: 0.1 }),
+        ...(!omitThinkingConfig
+          ? { thinkingConfig: { thinkingLevel: "LOW" } }
+          : {}),
+        responseMimeType: "application/json",
+        responseSchema,
       };
 
-      const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
-      const answerPart = parts.find(
-        (part) => !part.thought && typeof part.text === "string"
-      );
-      const rawText = answerPart?.text ?? "";
-      const stripped = rawText
-        .trim()
-        .replace(/^```(?:json)?\s*/i, "")
-        .replace(/```$/i, "")
-        .trim();
+      const attemptTimeoutMs = Math.min(18_000, Math.max(4_000, remainingMs));
 
-      if (!stripped) {
-        lastError = "AI_EMPTY_RESPONSE";
-        lastStatus = 502;
-        lastReason = "Respons AI kosong";
+      try {
+        const geminiRes = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          signal: AbortSignal.timeout(attemptTimeoutMs),
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: systemInstructionText }],
+            },
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: JSON.stringify(userPayload) }],
+              },
+            ],
+            generationConfig,
+          }),
+        });
+
+        if (!geminiRes.ok) {
+          const status = geminiRes.status;
+          const { errorStatus, errorMessage } = await parseGeminiErrorBody(geminiRes);
+
+          if (
+            status === 400 &&
+            !omitThinkingConfig &&
+            !retriedThinking400 &&
+            /(?:thinkingConfig|thinkingLevel)/i.test(`${errorStatus} ${errorMessage}`) &&
+            deadlineAt - Date.now() > 4_000
+          ) {
+            retriedThinking400 = true;
+            omitThinkingConfig = true;
+            continue;
+          }
+
+          if (
+            (status === 429 || status === 503) &&
+            !retriedTransient &&
+            deadlineAt - Date.now() > 5_200
+          ) {
+            retriedTransient = true;
+            await new Promise((resolve) => setTimeout(resolve, 1_200));
+            continue;
+          }
+
+          const shortDetail =
+            errorMessage ||
+            errorStatus ||
+            (status === 401 || status === 403
+              ? "API key ditolak"
+              : "Permintaan ditolak upstream");
+          attemptErrors.push(`${model}: HTTP ${status} (${shortDetail})`);
+          lastError = "AI_UPSTREAM_ERROR";
+          lastStatus = status === 429 ? 429 : 502;
+          lastReason = attemptErrors.join(" | ");
+
+          if (status === 401 || status === 403) {
+            stopChain = true;
+          }
+          break;
+        }
+
+        const geminiJson = (await geminiRes.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+          }>;
+        };
+
+        const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
+        const answerPart = parts.find(
+          (part) => !part.thought && typeof part.text === "string"
+        );
+        const rawText = answerPart?.text ?? "";
+        const stripped = rawText
+          .trim()
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/```$/i, "")
+          .trim();
+
+        if (!stripped) {
+          attemptErrors.push(`${model}: HTTP 502 (Respons AI kosong)`);
+          lastError = "AI_EMPTY_RESPONSE";
+          lastStatus = 502;
+          lastReason = attemptErrors.join(" | ");
+          if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
+            await new Promise((resolve) => setTimeout(resolve, 350));
+          } else {
+            stopChain = true;
+          }
+          break;
+        }
+
+        const parsedOutput = JSON.parse(stripped);
+        const fallbackOccurred = attemptErrors.length > 0 || model !== requestedModel;
+        const fallbackReason =
+          attemptErrors.length > 0 ? attemptErrors.join(" | ") : undefined;
+
+        if (mode === "pass1-map") {
+          const sanitizedMap = sanitizeRawAiDocumentMap(
+            parsedOutput,
+            allowedIndices,
+            totalParagraphCount !== undefined
+              ? Math.max(0, totalParagraphCount - 1)
+              : undefined
+          );
+          return NextResponse.json({
+            documentMap: sanitizedMap,
+            requestedModel,
+            modelUsed: model,
+            fallbackOccurred,
+            ...(fallbackReason ? { fallbackReason } : {}),
+            source: "ai" as const,
+          });
+        }
+
+        const sanitized = sanitizeRawAiResponse(
+          parsedOutput,
+          allowedIndices,
+          originalTextByIndex
+        );
+
+        return NextResponse.json({
+          ...sanitized,
+          requestedModel,
+          modelUsed: model,
+          fallbackOccurred,
+          ...(fallbackReason ? { fallbackReason } : {}),
+          source: "ai" as const,
+        });
+      } catch (err) {
+        const isTimeout =
+          err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError");
+        const isJsonErr = err instanceof SyntaxError;
+        const errDetail = isTimeout
+          ? "Timeout 45 detik"
+          : isJsonErr
+            ? "Format JSON respons AI tidak valid"
+            : compactUpstreamErrorMessage(
+                err instanceof Error ? err.message : "Koneksi ke Gemini API gagal",
+                120
+              ) || "Koneksi ke Gemini API gagal";
+        attemptErrors.push(
+          `${model}: ${isTimeout ? errDetail : `HTTP 502 (${errDetail})`}`
+        );
+        lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
+        lastStatus = isTimeout ? 504 : 502;
+        lastReason = attemptErrors.join(" | ");
+
         if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
           await new Promise((resolve) => setTimeout(resolve, 350));
-          continue;
+        } else {
+          stopChain = true;
         }
         break;
       }
-
-      const parsedOutput = JSON.parse(stripped);
-      const fallbackOccurred = preferredModel
-        ? mIdx > 0 || model !== primaryModel
-        : mIdx > 0;
-
-      if (mode === "pass1-map") {
-        const sanitizedMap = sanitizeRawAiDocumentMap(
-          parsedOutput,
-          allowedIndices,
-          totalParagraphCount !== undefined
-            ? Math.max(0, totalParagraphCount - 1)
-            : undefined
-        );
-        return NextResponse.json({
-          documentMap: sanitizedMap,
-          modelUsed: model,
-          fallbackOccurred,
-          source: "ai" as const,
-        });
-      }
-
-      const sanitized = sanitizeRawAiResponse(
-        parsedOutput,
-        allowedIndices,
-        originalTextByIndex
-      );
-
-      return NextResponse.json({
-        ...sanitized,
-        modelUsed: model,
-        fallbackOccurred,
-        source: "ai" as const,
-      });
-    } catch (err) {
-      const isTimeout =
-        err instanceof Error &&
-        (err.name === "TimeoutError" || err.name === "AbortError");
-      const isJsonErr = err instanceof SyntaxError;
-      lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
-      lastStatus = isTimeout ? 504 : 502;
-      lastReason = isTimeout
-        ? "Timeout 45 detik"
-        : isJsonErr
-          ? "Format JSON respons AI tidak valid"
-          : "Koneksi ke Gemini API gagal";
-
-      const hasNextModel = mIdx + 1 < modelChain.length;
-      if (hasNextModel && deadlineAt - Date.now() > 4_400) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        continue;
-      }
-      break;
     }
   }
 
   return NextResponse.json(
-    { error: lastError, status: lastStatus, reason: lastReason },
+    {
+      error: lastError,
+      status: lastStatus,
+      reason: attemptErrors.length > 0 ? attemptErrors.join(" | ") : lastReason,
+      requestedModel,
+      attemptErrors,
+    },
     { status: lastStatus }
   );
 }

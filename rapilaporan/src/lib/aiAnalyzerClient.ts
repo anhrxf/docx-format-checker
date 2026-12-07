@@ -25,12 +25,16 @@ import {
   hasParagraphMath,
 } from "./ooxml";
 
+const MAX_SINGLE_CALL_PARAGRAPHS = 45;
+const MAX_SINGLE_CALL_CHARS = 14_000;
 const MAX_BATCH_PARAGRAPHS = 26;
 const MAX_BATCH_CHARS = 9_500;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
-const PASS2_CONCURRENCY = 3;
+const PASS2_CONCURRENCY = 1;
+const PASS2_BATCH_GAP_MS = 350;
+const CLIENT_TRANSIENT_RETRY_DELAY_MS = 1_200;
 
 const FRONT_PRIVATE_ZONE_START_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?)\b/i;
@@ -335,9 +339,42 @@ async function extractHttpErrorReason(res: Response): Promise<string> {
   );
 }
 
+async function postAiAnalyzeWithRetry(
+  payload: Record<string, unknown>
+): Promise<Response> {
+  let res = await fetch("/api/ai-analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (res.status === 429 || res.status === 503) {
+    let shouldRetry = res.status === 429;
+    if (res.status === 503) {
+      try {
+        const errClone = (await res.clone().json()) as { error?: string };
+        shouldRetry = errClone?.error !== "AI_NOT_CONFIGURED";
+      } catch {
+        shouldRetry = true;
+      }
+    }
+    if (shouldRetry) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, CLIENT_TRANSIENT_RETRY_DELAY_MS)
+      );
+      res = await fetch("/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+  }
+  return res;
+}
+
 /**
  * Mengekstrak paragraf & metadata XML ringan dari dokumen .docx (tanpa mengunggah XML/gambar),
- * menjalankan Pass 1 (Document Map global) lalu Pass 2 (batch audit paralel terkendali),
+ * menjalankan 1 panggilan AI gabungan untuk dokumen ringkas (<= 45 paragraf & <= 14.000 karakter)
+ * atau Pass 1 + Pass 2 sekuensial (jeda 350ms antar batch) untuk dokumen panjang,
  * dengan fallback lokal otomatis bila server AI tidak tersedia.
  */
 export async function analyzeDocumentWithAi(
@@ -460,87 +497,108 @@ export async function analyzeDocumentWithAi(
       };
     }
 
-    // Pecah ke batch Pass 2 aman <= 26 paragraf & <= 9.500 karakter
-    const batches: AiParagraphInput[][] = [];
-    let currentBatch: AiParagraphInput[] = [];
-    let currentChars = 0;
-    for (const item of inputs) {
-      if (
-        currentBatch.length > 0 &&
-        (currentBatch.length >= MAX_BATCH_PARAGRAPHS ||
-          currentChars + item.text.length > MAX_BATCH_CHARS)
-      ) {
-        batches.push(currentBatch);
-        currentBatch = [];
-        currentChars = 0;
-      }
-      currentBatch.push(item);
-      currentChars += item.text.length;
-    }
-    if (currentBatch.length > 0) batches.push(currentBatch);
+    const totalInputChars = inputs.reduce((sum, p) => sum + p.text.length, 0);
+    const useSingleCombinedCall =
+      inputs.length <= MAX_SINGLE_CALL_PARAGRAPHS &&
+      totalInputChars <= MAX_SINGLE_CALL_CHARS;
 
-    // PASS 1: Peta Struktur Global (Document Map)
+    // Dokumen ringkas (<= 45 paragraf & <= 14.000 karakter) dikirim dalam 1 panggilan AI gabungan;
+    // dokumen lebih panjang dipecah ke batch <= 26 paragraf & <= 9.500 karakter secara sekuensial.
+    const batches: AiParagraphInput[][] = [];
+    if (useSingleCombinedCall) {
+      batches.push(inputs);
+    } else {
+      let currentBatch: AiParagraphInput[] = [];
+      let currentChars = 0;
+      for (const item of inputs) {
+        if (
+          currentBatch.length > 0 &&
+          (currentBatch.length >= MAX_BATCH_PARAGRAPHS ||
+            currentChars + item.text.length > MAX_BATCH_CHARS)
+        ) {
+          batches.push(currentBatch);
+          currentBatch = [];
+          currentChars = 0;
+        }
+        currentBatch.push(item);
+        currentChars += item.text.length;
+      }
+      if (currentBatch.length > 0) batches.push(currentBatch);
+    }
+
     let documentMap: AiDocumentMap | undefined;
+    let requestedModel: string | undefined;
     let preferredModel: string | undefined;
     let anyFallbackOccurred = false;
+    const fallbackReasonParts: string[] = [];
 
-    const outlineInputs = buildPass1Outline(inputs);
-    if (outlineInputs.length > 0) {
-      onProgress?.({
-        currentBatch: 0,
-        totalBatches: batches.length,
-        phase: "mapping",
-      });
+    if (!useSingleCombinedCall) {
+      // PASS 1: Peta Struktur Global (Document Map) untuk dokumen panjang
+      const outlineInputs = buildPass1Outline(inputs);
+      if (outlineInputs.length > 0) {
+        onProgress?.({
+          currentBatch: 0,
+          totalBatches: batches.length,
+          phase: "mapping",
+        });
 
-      const pass1Res = await fetch("/api/ai-analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+        const pass1Res = await postAiAnalyzeWithRetry({
           mode: "pass1-map",
           outline: outlineInputs,
           ...(activeRules ? { activeRules } : {}),
           totalParagraphCount: totalDirectParagraphs,
-        }),
-      });
+        });
 
-      if (!pass1Res.ok) {
-        const reason = await extractHttpErrorReason(pass1Res);
-        return makeFallbackAnalysis(reason);
-      }
+        if (!pass1Res.ok) {
+          const reason = await extractHttpErrorReason(pass1Res);
+          return makeFallbackAnalysis(reason);
+        }
 
-      const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
-      if (
-        typeof pass1Json?.modelUsed === "string" &&
-        pass1Json.modelUsed.trim()
-      ) {
-        preferredModel = pass1Json.modelUsed.trim();
-      }
-      if (pass1Json?.fallbackOccurred === true) {
-        anyFallbackOccurred = true;
-      }
-      if (pass1Json?.documentMap && typeof pass1Json.documentMap === "object") {
-        const outlineIndices = new Set(outlineInputs.map((o) => o.index));
-        documentMap = sanitizeRawAiDocumentMap(
-          pass1Json.documentMap,
-          outlineIndices,
-          Math.max(0, totalDirectParagraphs - 1)
-        );
+        const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
+        if (
+          typeof pass1Json?.requestedModel === "string" &&
+          pass1Json.requestedModel.trim()
+        ) {
+          requestedModel = pass1Json.requestedModel.trim();
+        }
+        if (
+          typeof pass1Json?.modelUsed === "string" &&
+          pass1Json.modelUsed.trim()
+        ) {
+          preferredModel = pass1Json.modelUsed.trim();
+        }
+        if (pass1Json?.fallbackOccurred === true) {
+          anyFallbackOccurred = true;
+        }
+        if (
+          typeof pass1Json?.fallbackReason === "string" &&
+          pass1Json.fallbackReason.trim()
+        ) {
+          fallbackReasonParts.push(pass1Json.fallbackReason.trim());
+        }
+        if (pass1Json?.documentMap && typeof pass1Json.documentMap === "object") {
+          const outlineIndices = new Set(outlineInputs.map((o) => o.index));
+          documentMap = sanitizeRawAiDocumentMap(
+            pass1Json.documentMap,
+            outlineIndices,
+            Math.max(0, totalDirectParagraphs - 1)
+          );
+        }
       }
     }
 
-    // PASS 2: Analisis konteks & editorial warnings per batch dengan concurrency = 3
+    // PASS 2: Eksekusi 1 panggilan gabungan (dokumen ringkas) atau sekuensial concurrency = 1 + jeda 350ms antar batch
     interface BatchOutcome {
+      requestedModel?: string;
       modelUsed?: string;
       fallbackOccurred?: boolean;
+      fallbackReason?: string;
       clean: ReturnType<typeof sanitizeRawAiResponse>;
     }
     const batchOutcomes: Array<BatchOutcome | undefined> = new Array(
       batches.length
     );
-    let nextBatchIndex = 0;
-    let completedBatches = 0;
     let fatalFailureReason: string | null = null;
-    const abortController = new AbortController();
 
     onProgress?.({
       currentBatch: Math.min(1, batches.length),
@@ -548,71 +606,84 @@ export async function analyzeDocumentWithAi(
       phase: "auditing",
     });
 
-    const runWorker = async () => {
-      while (!fatalFailureReason) {
-        const idx = nextBatchIndex++;
-        if (idx >= batches.length) break;
+    for (
+      let idx = 0;
+      idx < batches.length && !fatalFailureReason && PASS2_CONCURRENCY >= 1;
+      idx++
+    ) {
+      if (idx > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, PASS2_BATCH_GAP_MS)
+        );
+      }
 
-        const batch = batches[idx];
-        const allowedIndices = new Set(batch.map((p) => p.index));
+      const batch = batches[idx];
+      const allowedIndices = new Set(batch.map((p) => p.index));
 
-        try {
-          const res = await fetch("/api/ai-analyze", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: abortController.signal,
-            body: JSON.stringify({
-              mode: "pass2-audit",
-              paragraphs: batch,
-              ...(documentMap ? { documentMap } : {}),
-              ...(activeRules ? { activeRules } : {}),
-              ...(preferredModel ? { preferredModel } : {}),
-            }),
-          });
+      try {
+        const res = await postAiAnalyzeWithRetry({
+          mode: "pass2-audit",
+          paragraphs: batch,
+          ...(documentMap ? { documentMap } : {}),
+          ...(activeRules ? { activeRules } : {}),
+          ...(preferredModel ? { preferredModel } : {}),
+        });
 
-          if (!res.ok) {
-            fatalFailureReason = await extractHttpErrorReason(res);
-            abortController.abort();
-            break;
-          }
-
-          const json = (await res.json()) as Record<string, unknown>;
-          const clean = sanitizeRawAiResponse(
-            json,
-            allowedIndices,
-            originalTextByIndex
-          );
-          batchOutcomes[idx] = {
-            modelUsed:
-              typeof json?.modelUsed === "string" && json.modelUsed.trim()
-                ? json.modelUsed.trim()
-                : undefined,
-            fallbackOccurred: json?.fallbackOccurred === true,
-            clean,
-          };
-
-          completedBatches++;
-          onProgress?.({
-            currentBatch: Math.min(batches.length, Math.max(1, completedBatches)),
-            totalBatches: batches.length,
-            phase: "auditing",
-          });
-        } catch (err) {
-          if (!fatalFailureReason) {
-            fatalFailureReason =
-              err instanceof Error &&
-              (err.name === "TimeoutError" || err.name === "AbortError")
-                ? "Timeout koneksi ke server AI"
-                : "Server API AI tidak terjangkau";
-            abortController.abort();
-          }
+        if (!res.ok) {
+          fatalFailureReason = await extractHttpErrorReason(res);
           break;
         }
-      }
-    };
 
-    const workerCount = Math.min(PASS2_CONCURRENCY, batches.length);
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        const json = (await res.json()) as Record<string, unknown>;
+        const clean = sanitizeRawAiResponse(
+          json,
+          allowedIndices,
+          originalTextByIndex
+        );
+        const batchRequested =
+          typeof json?.requestedModel === "string" &&
+          json.requestedModel.trim()
+            ? json.requestedModel.trim()
+            : undefined;
+        const batchModelUsed =
+          typeof json?.modelUsed === "string" && json.modelUsed.trim()
+            ? json.modelUsed.trim()
+            : undefined;
+        const batchFallbackReason =
+          typeof json?.fallbackReason === "string" &&
+          json.fallbackReason.trim()
+            ? json.fallbackReason.trim()
+            : undefined;
+
+        batchOutcomes[idx] = {
+          requestedModel: batchRequested,
+          modelUsed: batchModelUsed,
+          fallbackOccurred: json?.fallbackOccurred === true,
+          fallbackReason: batchFallbackReason,
+          clean,
+        };
+
+        if (!requestedModel && batchRequested) {
+          requestedModel = batchRequested;
+        }
+        if (!preferredModel && batchModelUsed) {
+          preferredModel = batchModelUsed;
+        }
+
+        onProgress?.({
+          currentBatch: idx + 1,
+          totalBatches: batches.length,
+          phase: "auditing",
+        });
+      } catch (err) {
+        fatalFailureReason =
+          err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError")
+            ? "Timeout koneksi ke server AI"
+            : "Server API AI tidak terjangkau";
+        break;
+      }
+    }
 
     if (fatalFailureReason) {
       return makeFallbackAnalysis(fatalFailureReason);
@@ -641,6 +712,9 @@ export async function analyzeDocumentWithAi(
       }
       if (outcome.fallbackOccurred) {
         anyFallbackOccurred = true;
+      }
+      if (outcome.fallbackReason) {
+        fallbackReasonParts.push(outcome.fallbackReason);
       }
       const clean = outcome.clean;
       langVotes.push(clean.documentLanguage);
@@ -675,6 +749,9 @@ export async function analyzeDocumentWithAi(
     const editorialWarnings = dedupeEditorialWarnings(allEditorialWarnings).sort(
       (a, b) => a.index - b.index
     );
+    const mergedFallbackReason = Array.from(
+      new Set(fallbackReasonParts.filter(Boolean))
+    ).join(" | ");
 
     return {
       documentLanguage,
@@ -685,8 +762,10 @@ export async function analyzeDocumentWithAi(
         documentLanguage === "en" ? [] : Array.from(suggestionsByIndex.values()),
       ...(documentMap ? { documentMap } : {}),
       editorialWarnings,
+      ...(requestedModel ? { requestedModel } : {}),
       ...(firstModelUsed ? { modelUsed: firstModelUsed } : {}),
       fallbackOccurred: anyFallbackOccurred,
+      ...(mergedFallbackReason ? { fallbackReason: mergedFallbackReason } : {}),
       source: "ai",
     };
   } catch (err) {

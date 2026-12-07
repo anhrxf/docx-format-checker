@@ -2489,7 +2489,7 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res413Chars.status, 413, `Expected 413 for >25k chars, got ${res413Chars.status}`);
 
-    // C. Route Handler: Default model chain (gemini-3.7-flash -> 3.8-flash -> 3.5-flash-lite -> 2.5-flash-lite) + Anti-503 fallback + expanded blueprint
+    // C. Route Handler: Default model chain (gemini-3.7-flash -> 3.8-flash -> 3.5-flash-lite) + Anti-503 fallback + strict Gemini 3.x config
     delete process.env.GEMINI_MODEL;
     let capturedGeminiUrls = [];
     let capturedConfigs = [];
@@ -2583,7 +2583,7 @@ async function verifyHybridAiMode() {
     assert.equal(json200.paragraphDecisions[0].numberingFix, "BAB II TINJAUAN PUSTAKA");
     assert.equal(json200.editorialWarnings?.length, 1);
 
-    // Anti-503 Model Fallback Chain: 3.7-flash & 3.8-flash return 503 -> automatically retries & succeeds on gemini-3.5-flash-lite with thinkingConfig omitted
+    // Anti-503 Model Fallback Chain: 3.7-flash & 3.8-flash return 503 -> each retries once after 1200ms then fails over & succeeds on gemini-3.5-flash-lite (omits thinkingConfig)
     capturedGeminiUrls = [];
     capturedConfigs = [];
     globalThis.fetch = async (url, init) => {
@@ -2591,7 +2591,10 @@ async function verifyHybridAiMode() {
       capturedGeminiUrls.push(urlStr);
       capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
       if (urlStr.includes("gemini-3.7-flash") || urlStr.includes("gemini-3.8-flash")) {
-        return new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 });
+        return new Response(
+          JSON.stringify({ error: { status: "UNAVAILABLE", message: "Model overloaded" } }),
+          { status: 503 }
+        );
       }
       return new Response(
         JSON.stringify({
@@ -2629,31 +2632,43 @@ async function verifyHybridAiMode() {
       })
     );
     assert.equal(resFallback200.status, 200, "Anti-503 fallback chain must return 200 when lite model succeeds");
-    assert.equal(capturedGeminiUrls.length, 3, `Expected 3 model attempts (3.7 -> 3.8 -> 3.5-lite), got ${capturedGeminiUrls.length}`);
+    assert.equal(
+      capturedGeminiUrls.length,
+      5,
+      `Expected 5 attempts (3.7 x2 with 1200ms retry -> 3.8 x2 with 1200ms retry -> 3.5-lite), got ${capturedGeminiUrls.length}`
+    );
     assert.ok(capturedGeminiUrls[0].includes("gemini-3.7-flash"));
-    assert.ok(capturedGeminiUrls[1].includes("gemini-3.8-flash"));
-    assert.ok(capturedGeminiUrls[2].includes("gemini-3.5-flash-lite"));
+    assert.ok(capturedGeminiUrls[1].includes("gemini-3.7-flash"));
+    assert.ok(capturedGeminiUrls[2].includes("gemini-3.8-flash"));
+    assert.ok(capturedGeminiUrls[3].includes("gemini-3.8-flash"));
+    assert.ok(capturedGeminiUrls[4].includes("gemini-3.5-flash-lite"));
     assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "LOW", "3.7-flash uses thinkingLevel LOW");
-    assert.equal(capturedConfigs[1]?.thinkingConfig?.thinkingLevel, "LOW", "3.8-flash uses thinkingLevel LOW");
-    assert.equal(capturedConfigs[2]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
-    assert.equal(capturedConfigs[2]?.temperature, undefined, "gemini-3.5-flash-lite omits temperature");
+    assert.equal(capturedConfigs[2]?.thinkingConfig?.thinkingLevel, "LOW", "3.8-flash uses thinkingLevel LOW");
+    assert.equal(capturedConfigs[4]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
+    assert.equal(capturedConfigs[4]?.temperature, undefined, "gemini-3.5-flash-lite omits temperature");
     const jsonFallback200 = await resFallback200.json();
+    assert.equal(jsonFallback200.requestedModel, "gemini-3.7-flash");
     assert.equal(jsonFallback200.modelUsed, "gemini-3.5-flash-lite");
     assert.equal(jsonFallback200.fallbackOccurred, true);
+    assert.ok(
+      jsonFallback200.fallbackReason?.includes("gemini-3.7-flash: HTTP 503 (Model overloaded)") &&
+        jsonFallback200.fallbackReason?.includes("gemini-3.8-flash: HTTP 503 (Model overloaded)"),
+      `Expected fallbackReason to carry upstream 503 messages, got ${jsonFallback200.fallbackReason}`
+    );
 
-    // Non-3.x model (gemini-2.5-flash-lite) uses temperature and omits thinkingConfig
-    process.env.GEMINI_MODEL = "gemini-2.5-flash-lite";
+    // Explicitly configuring gemini-3.5-flash-lite directly MUST omit thinkingConfig & temperature
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
     capturedConfigs = [];
     globalThis.fetch = async (_url, init) => {
       capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
       return new Response(
         JSON.stringify({
-          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [] }) }] } }],
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [], editorialWarnings: [] }) }] } }],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     };
-    const res25Lite = await aiAnalyzePost(
+    const res35Lite = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.6" },
@@ -2662,12 +2677,83 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(res25Lite.status, 200);
-    assert.equal(capturedConfigs[0]?.temperature, 0.1);
+    assert.equal(res35Lite.status, 200);
+    assert.equal(capturedConfigs[0]?.temperature, undefined);
     assert.equal(capturedConfigs[0]?.thinkingConfig, undefined);
 
-    // Full chain failure (all 4 models return 404, 429, TimeoutError) surfaces exact non-sensitive reason
+    // Invalid GEMINI_MODEL must fallback cleanly to gemini-3.7-flash + Anti-400 thinkingConfig self-heal retries SAME model without thinkingConfig
+    process.env.GEMINI_MODEL = "not a valid model!";
+    let thinking400Urls = [];
+    let thinking400Configs = [];
+    globalThis.fetch = async (url, init) => {
+      thinking400Urls.push(String(url));
+      const genCfg = JSON.parse(String(init?.body ?? "{}")).generationConfig;
+      thinking400Configs.push(genCfg);
+      if (genCfg?.thinkingConfig) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: "INVALID_ARGUMENT",
+              message: "Unknown name 'thinkingLevel' at 'generation_config.thinking_config'",
+            },
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [], editorialWarnings: [] }) }] } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const resThinking400Healed = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.16" },
+        body: JSON.stringify({
+          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resThinking400Healed.status, 200, "HTTP 400 mentioning thinkingConfig must auto-retry same model without thinkingConfig");
+    assert.equal(thinking400Urls.length, 2);
+    assert.ok(thinking400Urls[0].includes("gemini-3.7-flash"));
+    assert.ok(thinking400Urls[1].includes("gemini-3.7-flash"));
+    assert.ok(thinking400Configs[0]?.thinkingConfig);
+    assert.equal(thinking400Configs[1]?.thinkingConfig, undefined);
+    const jsonThinkingHealed = await resThinking400Healed.json();
+    assert.equal(jsonThinkingHealed.modelUsed, "gemini-3.7-flash");
+    assert.equal(jsonThinkingHealed.fallbackOccurred, false);
+
+    // HTTP 400 non-thinking error must preserve exact Gemini error.message per model without masking
     delete process.env.GEMINI_MODEL;
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            status: "INVALID_ARGUMENT",
+            message: "Invalid JSON payload schema violation at field X",
+          },
+        }),
+        { status: 400 }
+      );
+    const res400Diag = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.17" },
+        body: JSON.stringify({ paragraphs: [{ index: 0, text: "Uji.", localRole: "body" }] }),
+      })
+    );
+    assert.equal(res400Diag.status, 502);
+    const json400Diag = await res400Diag.json();
+    assert.ok(
+      json400Diag.reason.includes("gemini-3.7-flash: HTTP 400 (Invalid JSON payload schema violation at field X)") &&
+        json400Diag.reason.includes("gemini-3.5-flash-lite: HTTP 400 (Invalid JSON payload schema violation at field X)"),
+      `Expected full multi-model HTTP 400 diagnostics, got ${json400Diag.reason}`
+    );
+
+    // Full chain failure (404, 429, TimeoutError) surfaces exact per-model attemptErrors diagnostics
     globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
     const res404 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
@@ -2678,9 +2764,13 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res404.status, 502);
     const json404 = await res404.json();
-    assert.ok(json404.reason.includes("404"), `Expected 404 reason, got ${json404.reason}`);
+    assert.ok(
+      json404.reason.includes("gemini-3.7-flash: HTTP 404") &&
+        json404.reason.includes("gemini-3.5-flash-lite: HTTP 404"),
+      `Expected per-model 404 reason, got ${json404.reason}`
+    );
 
-    globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED" } }), { status: 429 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota exceeded" } }), { status: 429 });
     const res429 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
@@ -2690,7 +2780,7 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res429.status, 429);
     const json429 = await res429.json();
-    assert.ok(json429.reason.includes("429"), `Expected 429 reason, got ${json429.reason}`);
+    assert.ok(json429.reason.includes("HTTP 429 (Quota exceeded)"), `Expected 429 reason with Gemini message, got ${json429.reason}`);
 
     globalThis.fetch = async () => {
       const err = new Error("Aborted");
@@ -2706,7 +2796,11 @@ async function verifyHybridAiMode() {
     );
     assert.equal(resTimeout.status, 504);
     const jsonTimeout = await resTimeout.json();
-    assert.equal(jsonTimeout.reason, "Timeout 45 detik");
+    assert.ok(
+      jsonTimeout.reason.includes("Timeout 45 detik") &&
+        jsonTimeout.reason.includes("gemini-3.7-flash"),
+      `Expected per-model timeout diagnostic, got ${jsonTimeout.reason}`
+    );
 
     // D. Client fallback when /api/ai-analyze fails (network / 503) + English response sanitizer check
     const enSanitized = sanitizeRawAiResponse({
@@ -2775,10 +2869,49 @@ async function verifyHybridAiMode() {
     assert.equal(fallbackResult.fallbackReason, "Model 404 / tidak ditemukan (gemini-3.8-flash)");
     assert.ok(fallbackResult.warning?.includes("Model 404 / tidak ditemukan"));
 
-    // Simulate /api/ai-analyze returning 2-Pass pipeline ("pass1-map" + "pass2-audit") INCLUDING deliberate KBBI/URL/citation traps
+    const routeSource = fs.readFileSync(
+      path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"),
+      "utf8"
+    );
+    assert.equal(
+      /(?:anyOf|oneOf|additionalProperties|2\.5-flash)/i.test(routeSource),
+      false,
+      "route.ts must comply strictly with Gemini OpenAPI 3.0 subset and exclude 2.5-flash"
+    );
+
+    // Client-side single 1200ms retry when API returns 429 before succeeding cleanly
+    let client429Attempts = 0;
+    const client429Start = Date.now();
+    globalThis.fetch = async () => {
+      client429Attempts++;
+      if (client429Attempts === 1) {
+        return new Response(JSON.stringify({ error: "AI_UPSTREAM_ERROR", reason: "Rate limit 429" }), { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 8,
+          modelUsed: "gemini-3.7-flash",
+          fallbackOccurred: false,
+          paragraphDecisions: [],
+          editorialWarnings: [],
+          source: "ai",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const client429Res = await analyzeDocumentWithAi(hybridFile, preBlocks, undefined, rule);
+    assert.equal(client429Attempts, 2, "Client must retry once after 1200ms on HTTP 429");
+    assert.ok(Date.now() - client429Start >= 1100, "Client 429 retry must wait ~1200ms");
+    assert.equal(client429Res.source, "ai");
+
+    // Simulate /api/ai-analyze returning single combined call for short docs (<= 45 paragraphs & <= 14k chars) INCLUDING KBBI/URL/citation traps
     let sawPass1 = false;
     let sawPass2 = false;
+    let hybridFetchCount = 0;
     globalThis.fetch = async (_url, init) => {
+      hybridFetchCount++;
       const reqPayload = JSON.parse(String(init?.body ?? "{}"));
       const sentItems =
         reqPayload.mode === "pass1-map"
@@ -2794,35 +2927,19 @@ async function verifyHybridAiMode() {
       }
       if (reqPayload.mode === "pass1-map") {
         sawPass1 = true;
-        assert.equal(reqPayload.activeRules?.presetName, rule.name);
         return new Response(
-          JSON.stringify({
-            documentMap: {
-              documentLanguage: "id",
-              coverRange: null,
-              frontMatterRange: [0, 7],
-              tocRange: null,
-              bab1StartIndex: 8,
-              bibliographyHeadingIndex: null,
-              appendixHeadingIndex: null,
-              chapterIndices: [8, 10],
-              detectedProperNouns: ["PT Nusantara Smart Logistics"],
-            },
-            modelUsed: "gemini-3.7-flash",
-            fallbackOccurred: false,
-            source: "ai",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
+          JSON.stringify({ source: "ai", documentMap: {}, modelUsed: "gemini-3.7-flash" }),
+          { status: 200 }
         );
       }
       sawPass2 = true;
-      assert.equal(reqPayload.preferredModel, "gemini-3.7-flash");
-      assert.equal(reqPayload.documentMap?.bab1StartIndex, 8);
+      assert.equal(reqPayload.activeRules?.presetName, rule.name);
       return new Response(
         JSON.stringify({
           documentLanguage: "id",
           detectedProperNouns: ["PT Nusantara Smart Logistics"],
           bab1StartIndex: 8,
+          requestedModel: "gemini-3.7-flash",
           modelUsed: "gemini-3.7-flash",
           fallbackOccurred: false,
           paragraphDecisions: [
@@ -2898,8 +3015,9 @@ async function verifyHybridAiMode() {
     };
 
     const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks, undefined, rule);
-    assert.equal(sawPass1, true, "analyzeDocumentWithAi must execute Pass 1 pass1-map");
-    assert.equal(sawPass2, true, "analyzeDocumentWithAi must execute Pass 2 pass2-audit");
+    assert.equal(sawPass1, false, "Short doc (<=45 paragraphs, <=14k chars) must skip separate Pass 1 request");
+    assert.equal(sawPass2, true, "analyzeDocumentWithAi must execute combined pass2-audit");
+    assert.equal(hybridFetchCount, 1, `Expected 1 combined AI call for short doc, got ${hybridFetchCount}`);
     assert.equal(aiAnalysis.source, "ai");
     assert.equal(aiAnalysis.modelUsed, "gemini-3.7-flash");
     assert.equal(aiAnalysis.bab1StartIndex, 8);
@@ -3665,22 +3783,26 @@ async function verifyTwoPassAiAndVerifier() {
       })
     );
     assert.equal(resPass1.status, 200, "Pass 1 pass1-map must succeed via 503->lite fallback");
-    assert.equal(pass1Urls.length, 3);
+    assert.equal(pass1Urls.length, 5);
     assert.ok(pass1Urls[0].includes("gemini-3.7-flash"));
-    assert.ok(pass1Urls[1].includes("gemini-3.8-flash"));
-    assert.ok(pass1Urls[2].includes("gemini-3.5-flash-lite"));
+    assert.ok(pass1Urls[1].includes("gemini-3.7-flash"));
+    assert.ok(pass1Urls[2].includes("gemini-3.8-flash"));
+    assert.ok(pass1Urls[3].includes("gemini-3.8-flash"));
+    assert.ok(pass1Urls[4].includes("gemini-3.5-flash-lite"));
     assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingLevel, "LOW");
-    assert.equal(pass1Configs[1]?.thinkingConfig?.thinkingLevel, "LOW");
-    assert.equal(pass1Configs[2]?.thinkingConfig, undefined, "Lite fallback MUST omit thinkingConfig on Pass 1");
+    assert.equal(pass1Configs[2]?.thinkingConfig?.thinkingLevel, "LOW");
+    assert.equal(pass1Configs[4]?.thinkingConfig, undefined, "Lite fallback MUST omit thinkingConfig on Pass 1");
     const jsonPass1 = await resPass1.json();
+    assert.equal(jsonPass1.requestedModel, "gemini-3.7-flash");
     assert.equal(jsonPass1.modelUsed, "gemini-3.5-flash-lite");
     assert.equal(jsonPass1.fallbackOccurred, true);
+    assert.ok(jsonPass1.fallbackReason?.includes("HTTP 503"), `Expected 503 fallbackReason on Pass 1, got ${jsonPass1.fallbackReason}`);
     assert.deepEqual(jsonPass1.documentMap.coverRange, [0, 2]);
     assert.equal(jsonPass1.documentMap.bab1StartIndex, 7);
     assert.equal(jsonPass1.documentMap.bibliographyHeadingIndex, 70);
     assert.equal(jsonPass1.documentMap.appendixHeadingIndex, 72);
 
-    // 2. Editorial warnings deduplication + Pass 2 concurrency=3 multi-batch client test + Post-AI Verifier invariants
+    // 2. Editorial warnings deduplication + Pass 2 sequential (concurrency=1, 350ms gap) multi-batch client test + Post-AI Verifier invariants
     const deduped = dedupeEditorialWarnings([
       {
         index: 12,
@@ -3813,6 +3935,7 @@ async function verifyTwoPassAiAndVerifier() {
     let pass2BatchCount = 0;
     let activePass2 = 0;
     let maxConcurrentPass2 = 0;
+    const pass2StartTimes = [];
     const progressEvents = [];
 
     globalThis.fetch = async (_url, init) => {
@@ -3836,14 +3959,17 @@ async function verifyTwoPassAiAndVerifier() {
               chapterIndices: [3, 5, 7, 68, 70],
               detectedProperNouns: [],
             },
+            requestedModel: "gemini-3.7-flash",
             modelUsed: "gemini-3.8-flash",
             fallbackOccurred: true,
+            fallbackReason: "gemini-3.7-flash: HTTP 503 (Model overloaded)",
             source: "ai",
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
 
+      pass2StartTimes.push(Date.now());
       pass2BatchCount++;
       activePass2++;
       maxConcurrentPass2 = Math.max(maxConcurrentPass2, activePass2);
@@ -3907,9 +4033,16 @@ async function verifyTwoPassAiAndVerifier() {
     );
     assert.equal(pass1Called, true);
     assert.equal(pass2BatchCount, 3, `Expected 3 Pass 2 batches for 71 inputs, got ${pass2BatchCount}`);
-    assert.ok(maxConcurrentPass2 >= 2 && maxConcurrentPass2 <= 3, `Expected controlled concurrency 2..3, got ${maxConcurrentPass2}`);
+    assert.equal(maxConcurrentPass2, 1, `Expected sequential Pass 2 concurrency = 1, got ${maxConcurrentPass2}`);
+    assert.ok(
+      pass2StartTimes[1] - pass2StartTimes[0] >= 300 &&
+        pass2StartTimes[2] - pass2StartTimes[1] >= 300,
+      `Expected >= 350ms gap between sequential Pass 2 calls, got diffs [${pass2StartTimes[1] - pass2StartTimes[0]}, ${pass2StartTimes[2] - pass2StartTimes[1]}]`
+    );
+    assert.equal(twoPassRes.requestedModel, "gemini-3.7-flash");
     assert.equal(twoPassRes.modelUsed, "gemini-3.8-flash");
     assert.equal(twoPassRes.fallbackOccurred, true);
+    assert.ok(twoPassRes.fallbackReason?.includes("HTTP 503"));
     assert.equal(twoPassRes.editorialWarnings?.length, 3, "Expected 3 clean editorialWarnings merged from Pass 2");
     assert.ok(progressEvents.some((e) => e.phase === "mapping"), "onProgress must signal mapping phase");
 
