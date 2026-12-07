@@ -69,13 +69,13 @@ export interface ClassifiedBlock {
 const BAB_ONLY_RE = /^BAB\s+[IVXLCDM0-9]+\s*$/i;
 
 const TOP_LEVEL_ONLY_H1_RE =
-  /^(BAB\s+[IVXLCDM0-9]+\b|KATA PENGANTAR|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DOKUMENTASI|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b)/i;
+  /^(BAB\s+[IVXLCDM0-9]+\b|KATA PENGANTAR|PRAKATA|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|UCAPAN TERIMA KASIH|INTISARI|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR RUMUS|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DOKUMENTASI|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b)/i;
 
 const KNOWN_H1_RE =
-  /^(BAB\s+[IVXLCDM0-9]+\b|KATA PENGANTAR|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DOKUMENTASI|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|PENDAHULUAN|LATAR BELAKANG|TINJAUAN PUSTAKA|METODOLOGI(?:\s+PENELITIAN)?|HASIL DAN PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|RINGKASAN EKSEKUTIF|SYSTEM REQUEST)/i;
+  /^(BAB\s+[IVXLCDM0-9]+\b|KATA PENGANTAR|PRAKATA|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|INTISARI|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR RUMUS|DAFTAR LAMPIRAN|TABLE OF CONTENTS|DOKUMENTASI|DAFTAR PUSTAKA(?:\s*[:.]?\s*$)|(?:REFERENCES|WORKS CITED|BIBLIOGRAPHY)(?:\s*[:.]?\s*$)|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|PENDAHULUAN|LATAR BELAKANG|TINJAUAN PUSTAKA|METODOLOGI(?:\s+PENELITIAN)?|HASIL DAN PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|RINGKASAN EKSEKUTIF|SYSTEM REQUEST)/i;
 
 const TOC_HEADING_RE =
-  /^(DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN|TABLE OF CONTENTS)\b/i;
+  /^(DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR RUMUS|DAFTAR LAMPIRAN|TABLE OF CONTENTS)\b/i;
 
 export const BIB_HEADING_RE =
   /^(?:(?:\d+|[IVX]+)\.?\s+)?(DAFTAR PUSTAKA|DAFTAR REFERENSI|REFERENSI|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
@@ -146,7 +146,7 @@ function hasInlinePageBreakBeforeText(p: Element): boolean {
 }
 
 const FRONT_MATTER_H1_RE =
-  /^(KATA PENGANTAR|ABSTRAK|ABSTRACT|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|SURAT PERNYATAAN(?:\s+KEASLIAN)?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR LAMPIRAN)\s*$/i;
+  /^(KATA PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|UCAPAN TERIMA KASIH|MOTTO|PERSEMBAHAN|DAFTAR ISI|DAFTAR TABEL|DAFTAR GAMBAR|DAFTAR RUMUS|DAFTAR LAMPIRAN)\s*$/i;
 
 const STANDALONE_ABSTRACT_RE = /^(ABSTRAK|ABSTRACT)\s*:?\s*$/i;
 const INLINE_ABSTRACT_RE = /^(ABSTRAK|ABSTRACT|INDEX TERMS|KEYWORDS|KATA KUNCI)\s*[—:\-]/i;
@@ -1141,7 +1141,8 @@ export function classifyDocumentBlocks(
     // Halaman Lembar Pengesahan / Persetujuan: jaga baris judul, nama/NIM, tanggal, & prodi agar tidak terpecah menjadi Heading1 baru
     if (inApprovalPage) {
       const exitsApproval =
-        (KNOWN_H1_RE.test(txt) && !APPROVAL_H1_RE.test(txt)) ||
+        TOP_LEVEL_ONLY_H1_RE.test(txt) ||
+        KNOWN_H1_RE.test(txt) ||
         STANDALONE_ABSTRACT_RE.test(txt) ||
         (explicitLvl === 1 && !APPROVAL_H1_RE.test(txt) && jcVal !== "center") ||
         (txt.length > 160 && jcVal !== "center" && !isBold);
@@ -1154,7 +1155,8 @@ export function classifyDocumentBlocks(
       inApprovalPage = false;
     }
 
-    // Daftar Pustaka
+    // Daftar Pustaka: jangan pernah keluar ke Heading1 hanya karena sub-label ALL-CAPS (mis. PUSTAKA BUKU),
+    // paragraph ber-style Reference/ListParagraph, atau penomoran internal sebelum LAMPIRAN/BAB.
     if (inBibliography) {
       if (TEMPLATE_NOTE_RE.test(txt)) {
         push("body");
@@ -1162,17 +1164,23 @@ export function classifyDocumentBlocks(
         prevWasLeadIn = false;
         continue;
       }
+      const isRefStyle = /^(?:reference|bibliography|daftar\s*pustaka)/i.test(
+        pStyleVal
+      );
+      const isPostBibMajorSection =
+        /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(txt) ||
+        /^APPENDIX(?:\s+(?:[A-Z]|\d+))?\b/i.test(txt) ||
+        /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt) ||
+        /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|GLOSARIUM|INDEKS)\s*:?\s*$/i.test(
+          txt
+        );
       const exitsBib =
-        explicitLvl === 1 ||
-        explicitLvl === 2 ||
-        /^LAMPIRAN\b/i.test(txt) ||
-        H2_TEXT_RE.test(txt) ||
-        H3_TEXT_RE.test(txt) ||
-        H4_TEXT_RE.test(txt) ||
-        KNOWN_H1_RE.test(txt) ||
-        isRealCaption(pStyleVal, txt) ||
-        numInfo !== null ||
-        (isAllCapsHeadingCandidate(txt) && KNOWN_H1_RE.test(txt));
+        !isRefStyle &&
+        (isPostBibMajorSection ||
+          (explicitLvl === 1 &&
+            KNOWN_H1_RE.test(txt) &&
+            !BIB_HEADING_RE.test(txt)) ||
+          isRealCaption(pStyleVal, txt));
       if (!exitsBib) {
         push("bibliography");
         continue;

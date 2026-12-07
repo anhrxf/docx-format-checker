@@ -93,9 +93,45 @@ const BAB_ONLY_RE = /^BAB\s+[IVXLCDM0-9]+\s*$/i;
 const BIB_HEADING_RE =
   /^(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(DAFTAR PUSTAKA|DAFTAR REFERENSI|REFERENSI|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
 const FRONT_MATTER_HEADING_RE =
-  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|EXECUTIVE\s+SUMMARY|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|PERNYATAAN\s+KEASLIAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH))\s*:?\s*$/i;
+  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|EXECUTIVE\s+SUMMARY|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|DAFTAR\s+(?:ISI|TABEL|GAMBAR|RUMUS|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH))\s*:?\s*$/i;
 const PROTECTED_TOP_LEVEL_HEADING_RE =
-  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:DAFTAR\s+(?:PUSTAKA|REFERENSI|ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH)|REFERENSI|BIBLIOGRAPHY|REFERENCES|WORKS\s+CITED|KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|GLOSARIUM|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*[^\n.]{1,80})?)\s*:?\s*$|BAB\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]?\s+[^\n.]{1,80})?\s*\.?\s*$)/i;
+  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:DAFTAR\s+(?:PUSTAKA|REFERENSI|ISI|TABEL|GAMBAR|RUMUS|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH)|REFERENSI|BIBLIOGRAPHY|REFERENCES|WORKS\s+CITED|KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|GLOSARIUM|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*[^\n.]{1,80})?)\s*:?\s*$|BAB\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]?\s+[^\n.]{1,80})?\s*\.?\s*$)/i;
+
+function isBibCategorySubLabel(txt: string): boolean {
+  const clean = txt.trim();
+  if (!clean || clean.length > 90) return false;
+  if (/\b(?:19|20)\d{2}\b/.test(clean) || /https?:\/\/|doi:/i.test(clean)) {
+    return false;
+  }
+  if (/^PUSTAKA\b/i.test(clean)) return true;
+  return (
+    clean === clean.toUpperCase() &&
+    /[A-Z]{3,}/.test(clean) &&
+    !/[.!?]$/.test(clean)
+  );
+}
+
+function hasOriginalShortHeading1Style(
+  blk: ClassifiedBlock,
+  trimmed: string
+): boolean {
+  if (!/^heading\s*1$/i.test(blk.pStyleVal)) return false;
+  if (!trimmed || trimmed.length > 100) return false;
+  if (
+    blk.role === "cover" ||
+    blk.role === "cover-table" ||
+    blk.role === "toc-entry" ||
+    blk.role === "toc" ||
+    blk.role === "hidden-anchor" ||
+    blk.role === "empty" ||
+    blk.role === "protected-empty"
+  ) {
+    return false;
+  }
+  if (isCoverClosingParagraphText(trimmed)) return false;
+  if (/[.!?]$/.test(trimmed)) return false;
+  return !/^Catatan\s*:/i.test(trimmed);
+}
 
 function hasTextboxContent(p: Element): boolean {
   const all = p.getElementsByTagName("*");
@@ -1858,6 +1894,12 @@ function syncStylesXml(
   const h4HalfPt = Math.round((rule.headings.h4Pt ?? rule.headings.h3Pt) * 2);
   const lineTwip = Math.round(rule.lineSpacing * 240);
   const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
+  const firstLineTwip = cmToTwip(rule.firstLineIndentCm);
+  const isCustomTemplate = Boolean(
+    rule.id.startsWith("custom-template-") ||
+      rule.badge === "Dari Template" ||
+      rule.id === "custom"
+  );
   const isH3Italic = hasH3Italic(rule);
   const isApaCap = hasApaCaption(rule);
   const isApaHierarchy = rule.id === "apa-standar" || isApaCap;
@@ -2055,8 +2097,12 @@ function syncStylesXml(
     const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
     if (styleId === "Normal") {
       setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
-      setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+      setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
       setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
+    } else if (styleId === "ListParagraph") {
+      if (firstLineTwip > 0 && !findDirectChild(pPr, "ind")) {
+        setIndent(stylesDoc, pPr, { left: 720, hanging: 360 });
+      }
     } else if (styleId === "Heading1") {
       const h1HasNumPr =
         getActiveNumPrInfo(pPr) !== null ||
@@ -2082,11 +2128,13 @@ function syncStylesXml(
         removeDirectChildren(rPr, "caps");
       }
       setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+      const h1AfterTwip =
+        rule.spaceAfterPt === 0 ? 0 : isCustomTemplate ? spaceAfterTwip : 240;
       if (!h1HasNumPr) {
         setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
-        setSpacing(stylesDoc, pPr, lineTwip, 0, rule.spaceAfterPt === 0 ? 0 : 240);
+        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
       } else if (!findDirectChild(pPr, "spacing")) {
-        setSpacing(stylesDoc, pPr, lineTwip, 0, rule.spaceAfterPt === 0 ? 0 : 240);
+        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
       }
       const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", "0");
@@ -3770,6 +3818,8 @@ function applyAiBlueprintDirectives(
   }
 
   let headingStructureCount = 0;
+  let inBibliographyZone = false;
+  const docMap = aiAnalysis.documentMap;
 
   for (const blk of blocks) {
     if (blk.el.localName !== "p") continue;
@@ -3780,8 +3830,39 @@ function applyAiBlueprintDirectives(
     );
     if (dec) aiDecisionByEl.set(blk.el, dec);
 
+    const trimmed = blk.text.trim();
+    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+    const isBibHeadingParagraph =
+      BIB_HEADING_RE.test(trimmed) ||
+      (docMap?.bibliographyHeadingIndex !== null &&
+        docMap?.bibliographyHeadingIndex !== undefined &&
+        origIndices.includes(docMap.bibliographyHeadingIndex));
+    const exitsBibToPostSection =
+      /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(trimmed) ||
+      /^APPENDIX\b/i.test(trimmed) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      (docMap?.appendixHeadingIndex !== null &&
+        docMap?.appendixHeadingIndex !== undefined &&
+        origIndices.includes(docMap.appendixHeadingIndex));
+
+    if (exitsBibToPostSection) {
+      inBibliographyZone = false;
+    }
+
     if (
-      AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) ||
+      blk.role === "toc-entry" ||
+      blk.role === "toc" ||
+      /^TOC\d*$/i.test(blk.pStyleVal) ||
+      blk.role === "hidden-anchor" ||
+      blk.role === "cover" ||
+      blk.role === "cover-table" ||
+      (AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) &&
+        !isProtectedTopHeadingText(trimmed) &&
+        !(
+          !inBibliographyZone &&
+          !isBibHeadingParagraph &&
+          hasOriginalShortHeading1Style(blk, trimmed)
+        )) ||
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el)
@@ -3789,33 +3870,43 @@ function applyAiBlueprintDirectives(
       continue;
     }
 
-    const trimmed = blk.text.trim();
     if (!trimmed || TEMPLATE_NOTE_RE.test(trimmed) || TEMPLATE_PLACEHOLDER_RE.test(trimmed)) {
+      if (isBibHeadingParagraph) inBibliographyZone = true;
+      continue;
+    }
+
+    // Di dalam zona Daftar Pustaka (strictly setelah heading DAFTAR PUSTAKA dan sebelum LAMPIRAN),
+    // JANGAN pernah mempromosikan sub-label (mis. PUSTAKA BUKU) atau item ber-style Reference ke Heading1.
+    if (inBibliographyZone && !isBibHeadingParagraph) {
+      if (blk.role !== "bibliography") {
+        blk.role = "bibliography";
+      }
       continue;
     }
 
     if (
-      isProtectedTopHeadingText(trimmed) &&
-      trimmed.length <= 120 &&
-      (blk.role === "bibliography" ||
-        blk.role === "body" ||
-        blk.role === "list" ||
-        blk.role === "h1" ||
-        blk.role === "h2" ||
-        blk.role === "h3" ||
-        blk.role === "h4" ||
-        blk.role === "caption")
+      (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
+      hasOriginalShortHeading1Style(blk, trimmed)
     ) {
-      if (blk.role !== "h1") {
+      if (blk.role !== "h1" && blk.role !== "toc-heading") {
         blk.role = "h1";
         headingStructureCount++;
       }
       if (
-        FRONT_MATTER_HEADING_RE.test(trimmed) &&
-        !BIB_HEADING_RE.test(trimmed) &&
+        (FRONT_MATTER_HEADING_RE.test(trimmed) ||
+          (!isBibHeadingParagraph &&
+            !/^LAMPIRAN\b/i.test(trimmed) &&
+            !/^BAB\s+/i.test(trimmed) &&
+            hasOriginalShortHeading1Style(blk, trimmed) &&
+            typeof docMap?.bab1StartIndex === "number" &&
+            origIndices.some((idx) => idx < docMap.bab1StartIndex!))) &&
+        !isBibHeadingParagraph &&
         !/^LAMPIRAN\b/i.test(trimmed)
       ) {
         aiSpecialRoleMap.set(blk.el, "front_matter_title");
+      }
+      if (isBibHeadingParagraph) {
+        inBibliographyZone = true;
       }
       continue;
     }
@@ -3869,7 +3960,6 @@ function applyAiBlueprintDirectives(
     }
 
     // Dukungan kompatibilitas mundur untuk roleSuggestions
-    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
     if (origIndices.length === 1) {
       const suggestion = suggestionByIdx.get(origIndices[0]);
       if (
@@ -3893,12 +3983,13 @@ function applyAiBlueprintDirectives(
 }
 
 const COMPACT_SHEET_HEADING_RE =
-  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN.*)?)\b/i;
+  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?)\b/i;
 
 /**
- * Verifikator deterministik pasca-AI: menjaga 5 invarian keras OOXML agar keputusan AI
- * tidak pernah menyebabkan page break ganda, salah tempat sectPr cover, heading utama rusak,
- * gangguan halaman pengesahan/landscape/media, atau EYD pada zona terlarang.
+ * Verifikator deterministik pasca-AI: menjaga invarian keras OOXML agar keputusan AI
+ * tidak pernah menyebabkan page break ganda, salah tempat sectPr cover, sub-label Daftar Pustaka
+ * dipromosikan menjadi Heading1, heading/judul front-matter kehilangan Heading1+centering,
+ * atau gangguan halaman pengesahan/landscape/media & EYD pada zona terlarang.
  */
 export function verifyAndConstrainAiBlueprint(
   blocks: ClassifiedBlock[],
@@ -3911,8 +4002,10 @@ export function verifyAndConstrainAiBlueprint(
   if (aiAnalysis.source !== "ai") return;
 
   const emptyRemovedSet = new Set<Element>();
-  const coverRange = aiAnalysis.documentMap?.coverRange ?? null;
+  const docMap = aiAnalysis.documentMap;
+  const coverRange = docMap?.coverRange ?? null;
   let inCompactSheet = false;
+  let inBibliographyZone = false;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
@@ -3928,11 +4021,46 @@ export function verifyAndConstrainAiBlueprint(
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el);
 
+    const isBibHeadingParagraph =
+      BIB_HEADING_RE.test(trimmed) ||
+      (docMap?.bibliographyHeadingIndex !== null &&
+        docMap?.bibliographyHeadingIndex !== undefined &&
+        origIndices.includes(docMap.bibliographyHeadingIndex));
+    const exitsBibToPostSection =
+      /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(trimmed) ||
+      /^APPENDIX\b/i.test(trimmed) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      (docMap?.appendixHeadingIndex !== null &&
+        docMap?.appendixHeadingIndex !== undefined &&
+        origIndices.includes(docMap.appendixHeadingIndex));
+
+    if (exitsBibToPostSection) {
+      inBibliographyZone = false;
+    }
+
+    const isTocOrCoverRole =
+      blk.role === "toc-entry" ||
+      blk.role === "toc" ||
+      /^TOC\d*$/i.test(blk.pStyleVal) ||
+      blk.role === "hidden-anchor" ||
+      blk.role === "cover" ||
+      blk.role === "cover-table";
+
     const isCompactStart =
-      COMPACT_SHEET_HEADING_RE.test(trimmed) && trimmed.length <= 80;
+      !isTocOrCoverRole &&
+      COMPACT_SHEET_HEADING_RE.test(trimmed) &&
+      trimmed.length <= 80;
+    const isProtectedHeading =
+      !isTocOrCoverRole &&
+      ((isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
+        (!inBibliographyZone &&
+          !isBibHeadingParagraph &&
+          hasOriginalShortHeading1Style(blk, trimmed)));
+
     if (isCompactStart) {
       inCompactSheet = true;
     } else if (
+      isProtectedHeading ||
       FRONT_MATTER_HEADING_RE.test(trimmed) ||
       BIB_HEADING_RE.test(trimmed) ||
       /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
@@ -3944,6 +4072,26 @@ export function verifyAndConstrainAiBlueprint(
     const inCoverDocMap =
       coverRange !== null &&
       origIndices.some((idx) => idx >= coverRange[0] && idx <= coverRange[1]);
+
+    // 0. Zona Daftar Pustaka (setelah heading DAFTAR PUSTAKA/REFERENSI sebelum LAMPIRAN):
+    //    Jangan pernah mempromosikan sub-label (PUSTAKA BUKU, PUSTAKA ELEKTRONIK, dll.)
+    //    atau item ber-style Reference ke Heading1 maupun memasang pageBreakBefore.
+    const isRefStyledPara = /^(?:reference|bibliography|daftar\s*pustaka)/i.test(
+      blk.pStyleVal
+    );
+    if ((inBibliographyZone || isRefStyledPara) && !isBibHeadingParagraph && !exitsBibToPostSection) {
+      inBibliographyZone = true;
+      if (!/^Catatan\s*:/i.test(trimmed)) {
+        blk.role = "bibliography";
+      }
+      aiSpecialRoleMap.delete(blk.el);
+      if (aiDec) {
+        aiDec.role = "bibliography";
+        aiDec.pageBreakBefore = false;
+        aiDec.alignment = "left";
+      }
+      continue;
+    }
 
     // 1. Cegah double page break, pageBreakBefore pada cover/media/halaman pengesahan
     if (aiDec && aiDec.pageBreakBefore === true) {
@@ -3977,13 +4125,15 @@ export function verifyAndConstrainAiBlueprint(
       }
     }
 
-    // 3. Pastikan heading utama (BAB, DAFTAR PUSTAKA, REFERENSI, LAMPIRAN, DAFTAR ISI, INTISARI, ABSTRACT)
-    //    tidak pernah berubah menjadi bibliography/body & selalu patuh alignment activeRules
-    if (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) {
+    // 3. Pastikan heading utama & judul front-matter (BAB, DAFTAR PUSTAKA, REFERENSI, LAMPIRAN,
+    //    HALAMAN PENGESAHAN/PERSETUJUAN/PERNYATAAN/PERSEMBAHAN/MOTTO, DAFTAR ISI/TABEL/GAMBAR/RUMUS,
+    //    INTISARI, ABSTRACT, maupun judul pendek ber-style Heading1 asli) tetap Heading1 + centered.
+    if (isProtectedHeading) {
       if (
         blk.role === "bibliography" ||
         blk.role === "body" ||
         blk.role === "list" ||
+        blk.role === "signature" ||
         blk.role === "h2" ||
         blk.role === "h3" ||
         blk.role === "h4" ||
@@ -3991,10 +4141,18 @@ export function verifyAndConstrainAiBlueprint(
       ) {
         blk.role = "h1";
       }
+      const isBeforeBab1 =
+        typeof (docMap?.bab1StartIndex ?? aiAnalysis.bab1StartIndex) === "number" &&
+        origIndices.some(
+          (idx) => idx < (docMap?.bab1StartIndex ?? aiAnalysis.bab1StartIndex)!
+        );
       const isFrontMatterTitle =
-        FRONT_MATTER_HEADING_RE.test(trimmed) &&
-        !BIB_HEADING_RE.test(trimmed) &&
-        !/^LAMPIRAN\b/i.test(trimmed);
+        !isBibHeadingParagraph &&
+        !/^LAMPIRAN\b/i.test(trimmed) &&
+        !/^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) &&
+        (FRONT_MATTER_HEADING_RE.test(trimmed) ||
+          blk.role === "toc-heading" ||
+          (isBeforeBab1 && hasOriginalShortHeading1Style(blk, trimmed)));
 
       if (isFrontMatterTitle) {
         aiSpecialRoleMap.set(blk.el, "front_matter_title");
@@ -4007,11 +4165,11 @@ export function verifyAndConstrainAiBlueprint(
 
       if (aiDec) {
         aiDec.role = isFrontMatterTitle ? "front_matter_title" : "heading1";
-        aiDec.alignment = rule.headings.h1Center
-          ? "center"
-          : isFrontMatterTitle
-            ? "keep"
-            : "left";
+        aiDec.alignment =
+          rule.headings.h1Center || isFrontMatterTitle ? "center" : "left";
+      }
+      if (isBibHeadingParagraph) {
+        inBibliographyZone = true;
       }
       continue;
     }
@@ -6241,6 +6399,31 @@ export async function autoFixDocx(
       const bibHalfPt = Math.round(
         (rule.bibliography?.fontSizePt ?? rule.fontSizePt) * 2
       );
+
+      if (isBibCategorySubLabel(txt)) {
+        const origSubBold = isParagraphBold(
+          el,
+          resolveStyleProp(styleCtx, blk.pStyleVal, "bold") ?? false
+        );
+        setSpacing(
+          doc,
+          pPr,
+          bibLineTwip,
+          Math.min(120, Math.max(40, bibAfterTwip)),
+          bibAfterTwip
+        );
+        setIndent(doc, pPr, { left: 0, firstLine: 0 });
+        setAlignment(doc, pPr, "left");
+        applyRunFormatting(doc, el, {
+          font,
+          sizeHalfPt: bibHalfPt,
+          color: "000000",
+          ...(origSubBold ? { bold: true } : {}),
+          caps: false,
+        });
+        continue;
+      }
+
       const bibIndent = isTwoColumn ? 283 : 720;
 
       setSpacing(doc, pPr, bibLineTwip, 0, bibAfterTwip);

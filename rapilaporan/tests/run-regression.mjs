@@ -3536,6 +3536,9 @@ async function verifyTemplateIdentityAndPreservation() {
     const h1St = styleList.find((s) => attrW(s, "styleId") === "Heading1");
     assert.equal(attrW(directChild(directChild(normalSt, "pPr"), "spacing"), "line"), "480", `[${label}] Normal line=480`);
     assert.equal(attrW(directChild(directChild(normalSt, "pPr"), "spacing"), "after"), "0", `[${label}] Normal after=0`);
+    assert.equal(attrW(directChild(directChild(normalSt, "pPr"), "ind"), "firstLine"), "720", `[${label}] Normal firstLine=720`);
+    assert.equal(attrW(directChild(directChild(h1St, "pPr"), "spacing"), "line"), "480", `[${label}] Heading1 line=480`);
+    assert.equal(attrW(directChild(directChild(h1St, "pPr"), "spacing"), "after"), "0", `[${label}] Heading1 after=0`);
     assert.equal(attrW(directChild(directChild(h1St, "rPr"), "sz"), "val"), "24", `[${label}] Heading1 sz=24 (12pt)`);
 
     const ps = Array.from(outDoc.getElementsByTagNameNS(W_NS, "p"));
@@ -3981,6 +3984,156 @@ async function verifyTwoPassAiAndVerifier() {
         `KBBI word '${kbbiWord}' must NEVER be italicized`
       );
     }
+
+    // 3. Regression check for Custom Template + Mode AI bugs:
+    //    - HALAMAN PERSETUJUAN, HALAMAN PERSEMBAHAN, HALAMAN MOTTO, DAFTAR RUMUS, INTISARI retain Heading1 + center + keepNext even if AI says body/left
+    //    - Bibliography sub-labels (PUSTAKA BUKU, PUSTAKA ELEKTRONIK) & Reference style after DAFTAR PUSTAKA never promoted to Heading1 / pageBreakBefore
+    //    - word/styles.xml Normal reflects extracted template line=480, after=0, firstLine=720
+    const tplAiZip = new JSZip();
+    tplAiZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    tplAiZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    tplAiZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}">` +
+        `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:ind w:firstLine="720"/><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/><w:spacing w:line="480" w:lineRule="auto" w:after="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="Reference"><w:name w:val="Reference"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="120"/><w:ind w:left="425" w:hanging="425"/></w:pPr><w:rPr><w:b w:val="0"/></w:rPr></w:style>` +
+        `</w:styles>`
+    );
+    tplAiZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>SKRIPSI TEMPLATE UJI</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Tahun 2025</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN PENGESAHAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Disetujui Pembimbing I</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN PERSETUJUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Disetujui Dewan Penguji</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN PERNYATAAN KEASLIAN SKRIPSI</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN PERSEMBAHAN</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>HALAMAN MOTTO</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR RUMUS</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:t xml:space="preserve">HALAMAN MOTTO\tvii</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:t xml:space="preserve">LAMPIRAN\t12</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Paragraf isi utama membahas metode penelitian ilmiah yang mengikuti aturan template ganda dua spasi.</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Reference"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>PUSTAKA BUKU</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Reference"/></w:pPr><w:r><w:t>Lamport, L. (1994). LaTeX Guide.</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Reference"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>PUSTAKA ELEKTRONIK</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Reference"/></w:pPr><w:r><w:t>Utami, E. (2020). Semantic Docs. https://example.org/doc</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+    const tplAiFile = new File([await tplAiZip.generateAsync({ type: "nodebuffer" })], "template-revisi-ai.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const extractedCustom = await extractRuleFromTemplate(tplAiFile, { autoCorrectStructure: true });
+    assert.equal(extractedCustom.rule.lineSpacing, 2);
+    assert.equal(extractedCustom.rule.spaceAfterPt, 0);
+    assert.equal(extractedCustom.rule.firstLineIndentCm, 1.27);
+
+    const mockCustomAi = {
+      documentLanguage: "id",
+      detectedProperNouns: [],
+      bab1StartIndex: 13,
+      modelUsed: "gemini-3.5-flash-lite",
+      source: "ai",
+      documentMap: {
+        documentLanguage: "id",
+        coverRange: [0, 1],
+        frontMatterRange: [2, 12],
+        tocRange: [10, 12],
+        bab1StartIndex: 13,
+        bibliographyHeadingIndex: 15,
+        appendixHeadingIndex: 20,
+        chapterIndices: [10, 13, 15, 20],
+        detectedProperNouns: [],
+      },
+      paragraphDecisions: [
+        // Deliberate AI mistakes: downgrade front-matter headings to body/front_matter_body + left
+        { index: 4, role: "body", alignment: "left", italicTerms: [] },
+        { index: 6, role: "front_matter_body", alignment: "left", italicTerms: [] },
+        { index: 7, role: "body", alignment: "left", italicTerms: [] },
+        { index: 8, role: "body", alignment: "left", italicTerms: [] },
+        { index: 9, role: "body", alignment: "left", italicTerms: [] },
+        // Deliberate AI mistakes inside DAFTAR PUSTAKA: promote PUSTAKA BUKU & PUSTAKA ELEKTRONIK to Heading1 + pageBreakBefore
+        { index: 16, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+        { index: 18, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+      ],
+      roleSuggestions: [],
+    };
+    const fixedTplAiBlob = await autoFixDocx(tplAiFile, extractedCustom.rule, {
+      mode: "ai",
+      aiAnalysis: mockCustomAi,
+    });
+    const fixedTplAiZip = await JSZip.loadAsync(await fixedTplAiBlob.arrayBuffer());
+    const fixedTplAiDoc = parser.parseFromString(
+      await fixedTplAiZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixedTplAiStyles = parser.parseFromString(
+      await fixedTplAiZip.file("word/styles.xml").async("text"),
+      "application/xml"
+    );
+    const tplAiPs = Array.from(fixedTplAiDoc.getElementsByTagNameNS(W_NS, "p"));
+
+    for (const tocNeedle of ["HALAMAN MOTTO", "LAMPIRAN"]) {
+      const tocEl = tplAiPs.find((p) => {
+        const txt = getParaText(p);
+        return txt.includes(tocNeedle) && /(vii|12)$/.test(txt);
+      });
+      assert.ok(tocEl, `TOC entry for '${tocNeedle}' missing`);
+      assert.equal(
+        attrW(directChild(directChild(tocEl, "pPr"), "pStyle"), "val"),
+        "TOC1",
+        `TOC entry '${tocNeedle}' must stay TOC1 and NEVER become Heading1`
+      );
+    }
+
+    for (const fmTitle of [
+      "HALAMAN PENGESAHAN",
+      "HALAMAN PERSETUJUAN",
+      "HALAMAN PERNYATAAN KEASLIAN SKRIPSI",
+      "HALAMAN PERSEMBAHAN",
+      "HALAMAN MOTTO",
+      "DAFTAR RUMUS",
+      "DAFTAR ISI",
+      "LAMPIRAN",
+    ]) {
+      const pEl = tplAiPs.find((p) => getParaText(p) === fmTitle);
+      assert.ok(pEl, `Front-matter/section title '${fmTitle}' missing`);
+      const pPr = directChild(pEl, "pPr");
+      assert.equal(attrW(directChild(pPr, "pStyle"), "val"), "Heading1", `'${fmTitle}' must retain Heading1 even if AI returns body`);
+      assert.equal(attrW(directChild(pPr, "jc"), "val"), "center", `'${fmTitle}' must stay centered`);
+      assert.ok(directChild(pPr, "keepNext"), `'${fmTitle}' must keep keepNext`);
+    }
+
+    for (const bibSub of ["PUSTAKA BUKU", "PUSTAKA ELEKTRONIK"]) {
+      const pEl = tplAiPs.find((p) => getParaText(p) === bibSub);
+      assert.ok(pEl, `Bibliography sub-label '${bibSub}' missing`);
+      const pPr = directChild(pEl, "pPr");
+      assert.notEqual(attrW(directChild(pPr, "pStyle"), "val"), "Heading1", `'${bibSub}' must NEVER be promoted to Heading1`);
+      assert.equal(directChild(pPr, "pageBreakBefore"), null, `'${bibSub}' must NEVER receive pageBreakBefore`);
+      assert.equal(attrW(directChild(pPr, "jc"), "val"), "left", `'${bibSub}' must stay left-aligned inline`);
+    }
+
+    const tplAiStyleList = Array.from(fixedTplAiStyles.getElementsByTagNameNS(W_NS, "style"));
+    const tplAiNormal = tplAiStyleList.find((s) => attrW(s, "styleId") === "Normal");
+    const tplAiH1 = tplAiStyleList.find((s) => attrW(s, "styleId") === "Heading1");
+    assert.equal(attrW(directChild(directChild(tplAiNormal, "pPr"), "spacing"), "line"), "480", "Normal style must store extracted line=480");
+    assert.equal(attrW(directChild(directChild(tplAiNormal, "pPr"), "spacing"), "after"), "0", "Normal style must store extracted after=0");
+    assert.equal(attrW(directChild(directChild(tplAiNormal, "pPr"), "ind"), "firstLine"), "720", "Normal style must store extracted firstLine=720");
+    assert.equal(attrW(directChild(directChild(tplAiH1, "pPr"), "spacing"), "line"), "480", "Heading1 style must store extracted line=480");
+    assert.equal(attrW(directChild(directChild(tplAiH1, "pPr"), "spacing"), "after"), "0", "Heading1 style must store extracted after=0");
   } finally {
     globalThis.fetch = origFetch;
     if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
