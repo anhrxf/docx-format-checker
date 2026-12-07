@@ -105,51 +105,53 @@ Return STRICT JSON matching the schema.
 
 CORE RULES:
 1. "documentLanguage":
-   - "en": Predominantly English manuscript -> leave "italicTerms" empty for all paragraphs, while still validating structure ("role", "pageBreakBefore", "alignment", "numberingFix", "bab1StartIndex") and "editorialWarnings".
-   - "id" or "mixed": Indonesian manuscript (apply Indonesian EYD V foreign-term rules).
-2. "bab1StartIndex": exact integer index if BAB I / BAB 1 starts in this batch (else match documentMap or null).
-3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms. NEVER italicize them.
-4. "paragraphDecisions" structural rules:
+   - "en": Predominantly English manuscript (e.g., IEEE, ACM, Springer, Elsevier, APA/MLA in English) -> NEVER italicize ordinary English technical words (e.g. "framework", "tools", "dashboard", "clustering", "workflow"); ONLY allow standard non-English/Latin academic expressions (e.g. "et al.", "in situ", "in vitro", "a priori", "ad hoc") in "italicTerms" if present.
+   - "id" or "mixed": Indonesian dominant body -> apply Indonesian EYD V foreign-term italicization rules.
+2. "bab1StartIndex": exact integer index if BAB I / BAB 1 / Chapter 1 main body starts in this batch (else match documentMap or null).
+3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms in ANY domain. NEVER italicize them.
+4. "paragraphDecisions" structural rules (respect activeRules strictly):
    - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
-   - Keep trailing cover lines (institution, city, "Tahun 2025") as "role": "cover".
-   - Standalone major front-matter headings ("HALAMAN PENGESAHAN", "LEMBAR PENGESAHAN", "HALAMAN PERSETUJUAN", "HALAMAN PERNYATAAN...", "PERNYATAAN KEASLIAN", "HALAMAN PERSEMBAHAN", "HALAMAN MOTTO", "KATA PENGANTAR", "ABSTRAK", "ABSTRACT", "INTISARI", "DAFTAR ISI", "DAFTAR TABEL", "DAFTAR GAMBAR", "DAFTAR RUMUS") and any short title paragraph already having styleId "Heading1" MUST retain "front_matter_title" / "heading1" — NEVER downgrade them to "body" or "front_matter_body".
-   - Standalone "DAFTAR PUSTAKA", "REFERENSI", "BIBLIOGRAPHY", "LAMPIRAN", and "BAB I..V" MUST ALWAYS use "role": "heading1" (NEVER mark them as "bibliography" or "body"!).
-   - Inside the bibliography zone (strictly AFTER bibliographyHeadingIndex and BEFORE appendixHeadingIndex / LAMPIRAN), NEVER promote ALL-CAPS sub-labels ("PUSTAKA BUKU", "PUSTAKA MAJALAH...", "PUSTAKA LAPORAN PENELITIAN", "PUSTAKA ELEKTRONIK") or paragraphs originally styled "Reference" into "heading1" or set "pageBreakBefore": true — keep them as "bibliography" (or "body") with "pageBreakBefore": false.
-   - Respect "activeRules.heading1Align": for "cover", "front_matter_title", and "heading1", use alignment matching activeRules.heading1Align ("center" for centered presets, or "keep") — NEVER left-align centered BAB / front-matter / DAFTAR ISI / DAFTAR PUSTAKA titles.
-   - "numberingFix": ONLY repair broken mechanical spacing around numbering/chapter prefixes (e.g., "BAB IITINJAUAN" -> "BAB II TINJAUAN", "1.1Latar" -> "1.1 Latar", "1.2.  Tujuan" -> "1.2 Tujuan"). NEVER rewrite, paraphrase, or correct user prose typos in numberingFix!
-5. EYD V "italicTerms" & "excludeTerms" rules (for "id" / "mixed"):
+   - Keep trailing cover lines (institution, city, year) as "role": "cover".
+   - Preserve existing Heading1..Heading3 styles ("heading1" / "heading2" / "heading3" / "front_matter_title") on any short standalone title paragraph (<= 120 chars, not ending in a sentence period) unless clearly misapplied to body prose.
+   - Standalone major section headings ("DAFTAR PUSTAKA", "REFERENSI", "REFERENCES", "BIBLIOGRAPHY", "WORKS CITED", "LAMPIRAN", "APPENDIX", "BAB I..V") keep "role": "heading1" (NEVER mark the heading itself as "bibliography" or "body").
+   - Inside the bibliography zone (strictly AFTER bibliographyHeadingIndex and BEFORE any Lampiran/Appendix/Biography/Riwayat Hidup heading), NEVER promote short ALL-CAPS/bold category sub-labels (e.g., sub-categories for books, journals, or online sources) or "Reference"-styled entries into "heading1" or set "pageBreakBefore": true — keep them as "bibliography" with "pageBreakBefore": false.
+   - Respect "activeRules.heading1Align" & "activeRules.useRomanFrontMatter":
+     * If "activeRules.heading1Align === 'left'" (e.g., ACM, Springer, Elsevier, left-aligned templates), emit "alignment": "left" (or "keep") — NEVER force "center".
+     * Only emit "alignment": "center" when "activeRules.heading1Align === 'center'".
+     * On single-section articles without Roman front matter ("activeRules.useRomanFrontMatter === false"), never invent artificial page breaks before Abstract/Introduction/References.
+   - "numberingFix": ONLY repair broken mechanical whitespace around numbering/chapter prefixes without altering user words or translating.
+   - "textPatches": Emit concise literal { find, replace, reason } patches for unambiguous typos, split-word/spacing errors, or mechanical punctuation mistakes in ANY domain — strictly in the paragraph's own language (Indonesian fixes for Indonesian prose, English fixes for English prose; never cross-translate). Keep "find" exact and short (<= 6 words); never paraphrase.
+5. EYD V "italicTerms" & "excludeTerms" rules (when body language is "id" / "mixed"):
    - Capture multi-word foreign phrases as a single full phrase; never split or drop trailing words.
-   - Always include standalone technical English nouns inside Indonesian sentences.
-   - NEVER italicize Indonesian/KBBI words ("tanggal", "motto", "pendamping", "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain", "modal").
-   - NEVER italicize URLs, filenames, snake_case/camelCase code identifiers, proper nouns, ALL-CAPS acronyms, or author names in citations (ONLY "et al." may be italicized inside citations).
-   - Skip italicizing inside cover, pengesahan, pernyataan keaslian, motto, kata pengantar, TOC, and bibliography lists unless explicitly "et al.".
-6. "editorialWarnings" (READ-ONLY editorial review — NEVER modify user prose automatically!):
-   - Flag concrete issues spotted in paragraphs:
-     * "draft_note": leftover draft notes, TODOs, author notes (e.g., "catatan: cek lagi", "TODO", "revisi dosen").
-     * "placeholder": unfilled templates/markers (e.g., "[ISI DATA DISINI]", "XXX", "Nama Mahasiswa", "202X").
-     * "typo": clear typos in prose (e.g., "belumm", "yanggg", "penelitiian") with short correction in "suggestion".
-     * "consistency": citation/numbering/terminology mismatches with "documentMap" or surrounding paragraphs (e.g., broken chapter sequence, "(Anonim, 202X)" or obvious mismatch).
-   - Keep "snippet" short (<= 100 chars exact substring from text) and only report genuine high-signal findings (omit nitpicks).
+   - Include genuine unassimilated technical English/Latin/foreign terms inside Indonesian sentences.
+   - NEVER italicize assimilated standard Indonesian/KBBI words, proper nouns, ALL-CAPS acronyms, URLs, filenames, code identifiers, or citation author names (only "et al." inside citations).
+   - Skip italicizing inside cover, approval/signature sheets, declarations, motto, preface, TOC, and bibliography lists unless explicitly "et al.".
+6. "editorialWarnings" (universal read-only review + optional one-click actions):
+   - Flag high-signal issues in ANY discipline:
+     * "draft_note": leftover draft instructions/TODOs ("TODO", "FIXME", "CATATAN:", "NOTE:", "[hapus...]", "WIP"). If the ENTIRE paragraph is a draft note to remove, set "suggestedAction": "delete_paragraph".
+     * "placeholder": unfilled template markers ("[Sisipkan...]", "[Insert...]", "202X", "XXX", "<...>", "Nama ...").
+     * "typo": clear typos/split words that need user review or optional "suggestedAction": "replace_text" + "replacementText".
+     * "consistency": citation/numbering/terminology mismatches across "documentMap" or surrounding text.
+   - Keep "snippet" exact (<= 100 chars).
 
-FEW-SHOT EXAMPLES:
-- Example 1 (Multi-word foreign phrases):
-  Text: "Sistem menampilkan dashboard monitoring berbasis machine learning untuk mengolah raw data dan jadwal Gantt chart pada user interface."
-  -> italicTerms: ["dashboard monitoring", "machine learning", "raw data", "Gantt chart", "user interface"]
-- Example 2 (Standalone technical English nouns & hyphenated compounds):
-  Text: "Penulis menggunakan tools dan framework sesuai rule pada outline, termasuk script, coding, equation, textbox, e-book, e-journal, dan e-proceeding."
-  -> italicTerms: ["tools", "framework", "rule", "outline", "script", "coding", "equation", "textbox", "e-book", "e-journal", "e-proceeding"]
-- Example 3 (Protected standalone headings vs bibliography items & double break prevention):
-  Input: { index: 45, text: "DAFTAR PUSTAKA", prevHasPageBreak: true }, { index: 46, text: "Brown, A. et al. (2021). Analytics Review." }, { index: 80, text: "LAMPIRAN", prevHasPageBreak: false }
-  -> { index: 45, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] }, { index: 46, role: "bibliography", pageBreakBefore: false, italicTerms: ["et al."] }, { index: 80, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] }
-- Example 4 (Proper nouns, acronyms, KBBI trap safelist, excludeTerms):
-  Text: "Pada tanggal 10 Januari, PT Nusantara Smart Logistics mengevaluasi pelanggan dengan investasi modal, kluster ritel, normalisasi label, dan aplikasi web."
+ILLUSTRATIVE FEW-SHOT EXAMPLES (adapt patterns universally to any topic/language):
+- Example 1 (Indonesian multi-word + technical nouns):
+  Text: "Sistem menampilkan dashboard monitoring berbasis machine learning memakai framework dan tools untuk mengolah raw data."
+  -> italicTerms: ["dashboard monitoring", "machine learning", "framework", "tools", "raw data"]
+- Example 2 (English IEEE/journal article — NO English technical italics, only English typo patch):
+  Text: "We evaluate clustering workflows using an algortihm evaluated in situ with Brown et al. (2022)."
+  -> documentLanguage: "en", textPatches: [{ find: "algortihm", replace: "algorithm", reason: "Fix English spelling" }], italicTerms: ["in situ", "et al."]
+- Example 3 (Protected bibliography zone sub-label — NEVER Heading1/pageBreakBefore):
+  Input: { index: 45, text: "REFERENCES", prevHasPageBreak: false }, { index: 46, text: "ONLINE SOURCES", styleId: "Reference" }, { index: 47, text: "Brown, A. et al. (2021). Systems." }
+  -> { index: 45, role: "heading1", alignment: activeRules.heading1Align, italicTerms: [] }, { index: 46, role: "bibliography", pageBreakBefore: false, alignment: "left", italicTerms: [] }, { index: 47, role: "bibliography", pageBreakBefore: false, italicTerms: [] }
+- Example 4 (Proper nouns & homonym exclusion in Indonesian):
+  Text: "Pada tanggal 10 Januari, PT Nusantara Smart Logistics mengevaluasi pelanggan dengan investasi modal dan normalisasi label."
   -> detectedProperNouns: ["PT Nusantara Smart Logistics"], decision: { excludeTerms: ["modal"], italicTerms: [] }
-- Example 5 (Editorial warnings — report only, never auto-rewrite):
-  Text: "Catatan penulis: cek angka ini [ISI DATA DISINI] karena hasil belumm final."
-  -> numberingFix omitted, editorialWarnings: [
-       { index, category: "draft_note", snippet: "Catatan penulis: cek angka ini", issue: "Catatan draf pribadi masih tertinggal di paragraf", suggestion: "Hapus catatan internal sebelum naskah dikumpulkan" },
-       { index, category: "placeholder", snippet: "[ISI DATA DISINI]", issue: "Placeholder naskah belum diganti data aktual", suggestion: "Ganti dengan nilai hasil penelitian" },
-       { index, category: "typo", snippet: "hasil belumm final", issue: "Salah ketik kata 'belumm'", suggestion: "belum" }
+- Example 5 (Editorial draft note with one-click delete_paragraph + placeholder):
+  Input: { index: 12, text: "TODO: lengkapi tabel hasil pengujian sebelum dikumpulkan." }, { index: 13, text: "Hasil pada [Sisipkan tahun] menunjukkan peningkatan." }
+  -> editorialWarnings: [
+       { index: 12, category: "draft_note", snippet: "TODO: lengkapi tabel hasil pengujian", issue: "Catatan draf TODO tertinggal di naskah", suggestion: "Hapus paragraf catatan draf", suggestedAction: "delete_paragraph" },
+       { index: 13, category: "placeholder", snippet: "[Sisipkan tahun]", issue: "Placeholder belum diisi nilai aktual", suggestion: "Isi dengan tahun penelitian yang sebenarnya" }
      ]`;
 
 const PASS2_RESPONSE_SCHEMA = {
@@ -209,6 +211,18 @@ const PASS2_RESPONSE_SCHEMA = {
             enum: ["left", "center", "right", "justify", "keep"],
           },
           numberingFix: { type: "STRING" },
+          textPatches: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              required: ["find", "replace"],
+              properties: {
+                find: { type: "STRING" },
+                replace: { type: "STRING" },
+                reason: { type: "STRING" },
+              },
+            },
+          },
           italicTerms: { type: "ARRAY", items: { type: "STRING" } },
           excludeTerms: { type: "ARRAY", items: { type: "STRING" } },
         },
@@ -228,6 +242,11 @@ const PASS2_RESPONSE_SCHEMA = {
           snippet: { type: "STRING" },
           issue: { type: "STRING" },
           suggestion: { type: "STRING" },
+          suggestedAction: {
+            type: "STRING",
+            enum: ["delete_paragraph", "replace_text"],
+          },
+          replacementText: { type: "STRING" },
         },
       },
     },

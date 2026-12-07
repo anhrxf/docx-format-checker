@@ -50,7 +50,7 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
 };
 
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
-const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, verifyAndConstrainAiBlueprint } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
+const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, verifyAndConstrainAiBlueprint, verifyAndHealDocxXml } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
@@ -2422,7 +2422,10 @@ async function main() {
   console.log("17. Verifying 2-Pass AI Pipeline, 503-to-Lite Fallback, Post-AI Verifier & Editorial Warnings...");
   await verifyTwoPassAiAndVerifier();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync + template identity + 2-pass AI pipeline).");
+  console.log("18. Verifying Universal Multi-Document Archetypes, Language Awareness, TextPatches, sectPr Delete Migration & Self-Healing XML Verifier...");
+  await verifyUniversalArchetypesAndSelfHealing();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync + template identity + 2-pass AI pipeline + 4 universal archetypes).");
 }
 
 async function verifyHybridAiMode() {
@@ -4141,6 +4144,323 @@ async function verifyTwoPassAiAndVerifier() {
     if (prevModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = prevModel;
   }
+}
+
+async function verifyUniversalArchetypesAndSelfHealing() {
+  const DOCX_MIME =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+  // Check sanitizer support for textPatches + suggestedAction
+  const sanitizedUniversal = sanitizeRawAiResponse(
+    {
+      documentLanguage: "en",
+      detectedProperNouns: [],
+      bab1StartIndex: 1,
+      paragraphDecisions: [
+        {
+          index: 2,
+          textPatches: [
+            { find: "algortihm", replace: "algorithm", reason: "English typo" },
+            { find: "entire rewritten sentence more than six words long", replace: "blocked" },
+          ],
+          italicTerms: ["framework", "tools", "clustering", "in situ"],
+        },
+      ],
+      editorialWarnings: [
+        {
+          index: 3,
+          category: "draft_note",
+          snippet: "TODO: lengkapi tabel",
+          issue: "Draft note left in manuscript",
+          suggestion: "Delete draft paragraph",
+          suggestedAction: "delete_paragraph",
+        },
+      ],
+    },
+    new Set([1, 2, 3]),
+    new Map([
+      [2, "We evaluate clustering with algortihm frameworks and tools evaluated in situ."],
+      [3, "TODO: lengkapi tabel hasil pengujian."],
+    ])
+  );
+  assert.equal(sanitizedUniversal.paragraphDecisions[0].textPatches?.length, 1);
+  assert.equal(sanitizedUniversal.paragraphDecisions[0].textPatches?.[0].replace, "algorithm");
+  assert.deepEqual(
+    sanitizedUniversal.paragraphDecisions[0].italicTerms,
+    ["in situ"],
+    "English document sanitizer must reject English words and allow only Latin academic terms"
+  );
+  assert.equal(
+    sanitizedUniversal.editorialWarnings?.[0].suggestedAction,
+    "delete_paragraph"
+  );
+
+  // Archetype 1: Indonesian Skripsi / Custom Template + Footnote Protection + textPatches
+  const idSkripsiZip = new JSZip();
+  idSkripsiZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  idSkripsiZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  idSkripsiZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:ind w:firstLine="720"/><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+  );
+  idSkripsiZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>SKRIPSI UNIVERSITAS</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>KATA PENGANTAR</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t xml:space="preserve">Penelitian ini memakai algortima clustering untuk menyusun </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">dashboard monitoring</w:t></w:r><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r><w:r><w:t xml:space="preserve"> di instansi.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="2268" w:right="2268" w:bottom="1701" w:left="1701"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+  const idSkripsiFile = new File([await idSkripsiZip.generateAsync({ type: "nodebuffer" })], "skripsi-universal.docx", { type: DOCX_MIME });
+  const idSkripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+  const fixedIdSkripsiBlob = await autoFixDocx(idSkripsiFile, idSkripsiRule, {
+    mode: "ai",
+    aiAnalysis: {
+      documentLanguage: "id",
+      detectedProperNouns: [],
+      bab1StartIndex: 2,
+      roleSuggestions: [],
+      source: "ai",
+      paragraphDecisions: [
+        {
+          index: 3,
+          textPatches: [{ find: "algortima", replace: "algoritma", reason: "Perbaiki typo" }],
+          italicTerms: ["dashboard monitoring", "clustering"],
+        },
+      ],
+    },
+  });
+  const fixedIdSkripsiDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(await fixedIdSkripsiBlob.arrayBuffer())).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const idBodyP = Array.from(fixedIdSkripsiDoc.getElementsByTagNameNS(W_NS, "p")).find((p) =>
+    getParaText(p).includes("clustering")
+  );
+  assert.ok(idBodyP, "Indonesian body paragraph missing");
+  assert.ok(getParaText(idBodyP).includes("algoritma clustering"), "textPatches must fix Indonesian typo cleanly");
+  assert.equal(idBodyP.getElementsByTagNameNS(W_NS, "footnoteReference").length, 1, "FootnoteReference marker must remain preserved alongside textPatches");
+  assert.ok(
+    Array.from(fixedIdSkripsiDoc.getElementsByTagNameNS(W_NS, "sectPr")).some(
+      (sp) => attrW(directChild(sp, "pgSz"), "orient") === "landscape"
+    ),
+    "Landscape section preserved"
+  );
+
+  // Archetype 2: English ACM/IEEE Journal (2 columns, left-aligned headings, NO Roman front-matter, NO English word italics, Latin "in situ" allowed, English typo patch)
+  const acmRule = FORMAT_PRESETS.find((r) => r.id === "acm-sigconf");
+  const enJournalZip = new JSZip();
+  enJournalZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  enJournalZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  enJournalZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+  );
+  enJournalZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>ABSTRACT</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>This study introduces a scalable clustering pipeline across distributed clusters without losing latency guarantees in real-time deployments.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. INTRODUCTION</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Our algortihm integrates dashboard tools and framework modules evaluated in situ across multiple benchmark datasets.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Dataset Preparation</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>REFERENCES</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>[1] Smith, J. (2022). Distributed Systems.</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1440" w:left="1080"/><w:cols w:num="2" w:space="470"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+  const enJournalFile = new File([await enJournalZip.generateAsync({ type: "nodebuffer" })], "acm-english.docx", { type: DOCX_MIME });
+  const fixedEnJournalBlob = await autoFixDocx(enJournalFile, acmRule, {
+    mode: "ai",
+    aiAnalysis: {
+      documentLanguage: "en",
+      detectedProperNouns: [],
+      bab1StartIndex: 2,
+      roleSuggestions: [],
+      source: "ai",
+      paragraphDecisions: [
+        // Deliberate adversarial center alignment & English technical italic terms
+        { index: 0, role: "front_matter_title", alignment: "center", pageBreakBefore: true, italicTerms: [] },
+        { index: 2, role: "heading1", alignment: "center", pageBreakBefore: true, italicTerms: [] },
+        {
+          index: 3,
+          role: "body",
+          textPatches: [{ find: "algortihm", replace: "algorithm", reason: "Fix English spelling" }],
+          italicTerms: ["framework", "tools", "dashboard", "in situ"],
+        },
+        { index: 4, role: "body", alignment: "center", italicTerms: [] }, // H2 originally Heading2 must stay Heading2
+        { index: 5, role: "heading1", alignment: "center", pageBreakBefore: true, italicTerms: [] },
+      ],
+    },
+  });
+  const fixedEnJournalDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(await fixedEnJournalBlob.arrayBuffer())).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const enJournalPs = Array.from(fixedEnJournalDoc.getElementsByTagNameNS(W_NS, "p"));
+  const enSectPrs = Array.from(fixedEnJournalDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+  const lastEnSect = enSectPrs[enSectPrs.length - 1];
+  assert.equal(attrW(directChild(lastEnSect, "cols"), "num"), "2", "ACM/IEEE 2-column <w:cols w:num='2'/> must remain intact");
+  assert.equal(
+    enSectPrs.some((sp) => attrW(directChild(sp, "pgNumType"), "fmt") === "lowerRoman"),
+    false,
+    "Single-section English journal must NEVER get lowerRoman page numbering"
+  );
+  for (const hTxt of ["ABSTRACT", "1. INTRODUCTION", "REFERENCES"]) {
+    const hEl = enJournalPs.find((p) => getParaText(p) === hTxt);
+    assert.ok(hEl, `Missing English journal heading ${hTxt}`);
+    const pPr = directChild(hEl, "pPr");
+    assert.equal(attrW(directChild(pPr, "jc"), "val"), "left", `Left-aligned journal heading '${hTxt}' must NOT be forced to center`);
+    assert.equal(directChild(pPr, "pageBreakBefore"), null, `Single-section journal heading '${hTxt}' must NOT get forced pageBreakBefore`);
+  }
+  const enSubH2 = enJournalPs.find((p) => getParaText(p) === "Dataset Preparation");
+  assert.equal(attrW(directChild(directChild(enSubH2, "pPr"), "pStyle"), "val"), "Heading2", "Original short Heading2 must be preserved even when AI misclassified as body");
+  const enBody3 = enJournalPs.find((p) => getParaText(p).includes("algorithm integrates"));
+  assert.ok(enBody3, "English typo textPatch 'algortihm' -> 'algorithm' must apply cleanly");
+  const enRunStates = directChildren(enBody3, "r").map((r) => ({
+    t: getParaText(r),
+    italic: Boolean(directChild(directChild(r, "rPr"), "i") && attrW(directChild(directChild(r, "rPr"), "i"), "val") !== "0"),
+  }));
+  assert.equal(enRunStates.some((rs) => rs.italic && /framework|tools|dashboard/i.test(rs.t)), false, "English technical words must NEVER be italicized in an English manuscript");
+  assert.ok(enRunStates.some((rs) => rs.italic && /in situ/i.test(rs.t)), "Genuine Latin phrase 'in situ' may still be italicized cleanly");
+
+  // Archetype 3: Messy Magang / Internship Report with "delete_paragraph" migrating <w:sectPr>
+  const sectMigrateZip = new JSZip();
+  sectMigrateZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  sectMigrateZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  sectMigrateZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`
+  );
+  sectMigrateZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>Laporan kegiatan magang minggu keempat telah selesai disusun.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>TODO: lengkapi tabel pengujian sebelum dikumpulkan.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Bab penutup membahas saran tindak lanjut.</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+  const sectMigrateBlob = new Blob([await sectMigrateZip.generateAsync({ type: "nodebuffer" })], { type: DOCX_MIME });
+  const afterDeleteMigration = await applySurgicalEdit(sectMigrateBlob, {
+    paragraphIndex: 1,
+    action: "delete_paragraph",
+  });
+  const migratedDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(Buffer.from(await afterDeleteMigration.arrayBuffer()))).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const migratedPs = directChildren(migratedDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+  assert.equal(migratedPs.length, 2, "delete_paragraph must remove the target TODO paragraph");
+  assert.equal(getParaText(migratedPs[0]).includes("Laporan kegiatan magang"), true);
+  assert.equal(getParaText(migratedPs[1]).includes("Bab penutup"), true);
+  const migratedSect = directChild(directChild(migratedPs[0], "pPr"), "sectPr");
+  assert.ok(migratedSect, "Preceding paragraph must inherit <w:sectPr> after deleting paragraph carrying sectPr");
+  assert.equal(attrW(directChild(migratedSect, "pgSz"), "orient"), "landscape", "Migrated <w:sectPr> must keep landscape orientation");
+  const migratedP0Tags = directChild(migratedPs[0], "pPr").childNodes.filter((n) => n.nodeType === 1).map((n) => n.localName);
+  assert.equal(migratedP0Tags[migratedP0Tags.length - 1], "sectPr", "<w:sectPr> must sit at the end of <w:pPr> per PPR_SEQUENCE");
+
+  // Archetype 4: Arbitrary Custom Bibliography Sub-Categories (NO hardcoded keywords)
+  const customBibZip = new JSZip();
+  customBibZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  customBibZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  customBibZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+  );
+  customBibZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Isi penelitian mengacu pada berbagai sumber ilmiah terkini.</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>JURNAL INTERNASIONAL</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Doe, J. (2023). Universal Formats. Science Press.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>SUMBER INTERNET</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>W3C. (2024). Open XML Guide. https://www.w3.org/guide</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+  const customBibFile = new File([await customBibZip.generateAsync({ type: "nodebuffer" })], "custom-bib-categories.docx", { type: DOCX_MIME });
+  const fixedCustomBibBlob = await autoFixDocx(customBibFile, idSkripsiRule, {
+    mode: "ai",
+    aiAnalysis: {
+      documentLanguage: "id",
+      detectedProperNouns: [],
+      bab1StartIndex: 0,
+      roleSuggestions: [],
+      source: "ai",
+      paragraphDecisions: [
+        { index: 3, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+        { index: 5, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] },
+      ],
+    },
+  });
+  const fixedCustomBibDoc = parser.parseFromString(
+    await (await JSZip.loadAsync(await fixedCustomBibBlob.arrayBuffer())).file("word/document.xml").async("text"),
+    "application/xml"
+  );
+  const customBibPs = Array.from(fixedCustomBibDoc.getElementsByTagNameNS(W_NS, "p"));
+  for (const arbitraryCat of ["JURNAL INTERNASIONAL", "SUMBER INTERNET"]) {
+    const pEl = customBibPs.find((p) => getParaText(p) === arbitraryCat);
+    assert.ok(pEl, `Custom bib category '${arbitraryCat}' missing`);
+    const pPr = directChild(pEl, "pPr");
+    assert.notEqual(attrW(directChild(pPr, "pStyle"), "val"), "Heading1", `'${arbitraryCat}' must NEVER become Heading1`);
+    assert.equal(directChild(pPr, "pageBreakBefore"), null, `'${arbitraryCat}' must NEVER get pageBreakBefore`);
+    assert.equal(attrW(directChild(pPr, "jc"), "val"), "left");
+  }
+
+  // Direct test of verifyAndHealDocxXml self-healing XML verifier
+  const healDoc = parser.parseFromString(
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pageBreakBefore/></w:pPr><w:r><w:t>ONLINE ARCHIVES</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgNumType w:fmt="lowerRoman"/></w:sectPr>` +
+      `</w:body></w:document>`,
+    "application/xml"
+  );
+  const healStyles = parser.parseFromString(
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360"/><w:ind w:firstLine="0"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="28"/></w:rPr></w:style></w:styles>`,
+    "application/xml"
+  );
+  verifyAndHealDocxXml(healDoc, healStyles, acmRule, { autoCorrect: true, mode: "ai" });
+  const healedArchiveP = Array.from(healDoc.getElementsByTagNameNS(W_NS, "p"))[1];
+  const healedPPr = directChild(healedArchiveP, "pPr");
+  assert.notEqual(attrW(directChild(healedPPr, "pStyle"), "val"), "Heading1", "verifyAndHealDocxXml must heal Heading1 inside bibliography zone");
+  assert.equal(directChild(healedPPr, "pageBreakBefore"), null, "verifyAndHealDocxXml must heal pageBreakBefore inside bibliography zone");
+  const healedSect = Array.from(healDoc.getElementsByTagNameNS(W_NS, "sectPr"))[0];
+  assert.equal(attrW(directChild(healedSect, "cols"), "num"), "2", "verifyAndHealDocxXml must ensure <w:cols w:num='2'/> for 2-column preset");
+  assert.equal(attrW(directChild(healedSect, "pgNumType"), "fmt"), "decimal", "verifyAndHealDocxXml must heal lowerRoman to decimal on single-section article");
+  const healedH1 = Array.from(healStyles.getElementsByTagNameNS(W_NS, "style")).find((s) => attrW(s, "styleId") === "Heading1");
+  assert.equal(attrW(directChild(directChild(healedH1, "pPr"), "jc"), "val"), "left", "verifyAndHealDocxXml must enforce left Heading1 alignment from acm-sigconf");
 }
 
 main().catch((err) => {

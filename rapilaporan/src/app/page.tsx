@@ -31,7 +31,11 @@ import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
 import type { AiEditorialWarning } from "@/lib/aiAnalyzerTypes";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
-import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
+import {
+  applySurgicalEdit,
+  inspectEditableParagraphs,
+  type SurgicalEdit,
+} from "@/lib/docxSurgicalEditor";
 import {
   auditCitationsAndBibliography,
   detectTemplatePlaceholders,
@@ -152,6 +156,73 @@ export default function HomePage() {
     setRedoHistory([]);
     setFixedBlob(nextBlob);
     void runQualityChecks(nextBlob);
+  };
+
+  const handleApplyEditorialWarningAction = async (
+    warning: AiEditorialWarning
+  ) => {
+    const baseBlob = fixedBlob ?? file;
+    if (!baseBlob || !warning.suggestedAction) return;
+    const metas = await inspectEditableParagraphs(baseBlob);
+    const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+    const targetSnippet = norm(warning.snippet);
+    let resolvedIdx = -1;
+
+    const directMeta = metas[warning.index];
+    if (
+      directMeta &&
+      targetSnippet &&
+      norm(directMeta.text).includes(targetSnippet)
+    ) {
+      resolvedIdx = directMeta.paragraphIndex;
+    } else if (targetSnippet) {
+      let bestDist = Infinity;
+      for (const m of metas) {
+        if (norm(m.text).includes(targetSnippet)) {
+          const dist = Math.abs(m.paragraphIndex - warning.index);
+          if (dist < bestDist) {
+            bestDist = dist;
+            resolvedIdx = m.paragraphIndex;
+          }
+        }
+      }
+    }
+    if (resolvedIdx < 0) {
+      setError("Paragraf target untuk perbaikan editorial tidak lagi ditemukan.");
+      return;
+    }
+
+    try {
+      await handleApplySurgicalEdit({
+        paragraphIndex: resolvedIdx,
+        action:
+          warning.suggestedAction === "delete_paragraph"
+            ? "delete_paragraph"
+            : "replace-text",
+        ...(warning.replacementText ? { text: warning.replacementText } : {}),
+      });
+      setAiResultStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              editorialWarnings: (prev.editorialWarnings ?? []).filter(
+                (w) =>
+                  !(
+                    w.index === warning.index &&
+                    w.category === warning.category &&
+                    w.snippet === warning.snippet
+                  )
+              ),
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Gagal menerapkan perbaikan editorial pada paragraf."
+      );
+    }
   };
 
   const handleUndoEdit = () => {
@@ -828,6 +899,7 @@ export default function HomePage() {
                       aiStatusPill={aiStatusPill}
                       editorialWarnings={aiResultStatus?.editorialWarnings}
                       showAiEditorialAudit={aiResultStatus?.source === "ai"}
+                      onApplyEditorialWarningAction={handleApplyEditorialWarningAction}
                       modeLabel={
                         (ruleSourceTab === "template" && templateAnalysis) ||
                         rule.badge === "Dari Template"

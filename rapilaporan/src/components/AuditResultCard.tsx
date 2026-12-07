@@ -11,6 +11,7 @@ import {
   FileText,
   ChevronDown,
   ChevronUp,
+  Trash2,
 } from "lucide-react";
 import { AuditReport } from "@/types/format";
 import type {
@@ -53,6 +54,7 @@ interface AuditResultCardProps {
   } | null;
   editorialWarnings?: AiEditorialWarning[];
   showAiEditorialAudit?: boolean;
+  onApplyEditorialWarningAction?: (warning: AiEditorialWarning) => Promise<void> | void;
 }
 
 export function AuditResultCard({
@@ -65,8 +67,10 @@ export function AuditResultCard({
   aiStatusPill,
   editorialWarnings = [],
   showAiEditorialAudit = false,
+  onApplyEditorialWarningAction,
 }: AuditResultCardProps) {
   const [editorialOpen, setEditorialOpen] = useState(true);
+  const [busyWarningKey, setBusyWarningKey] = useState<string | null>(null);
   const scoreColor =
     report.score >= 80
       ? "text-emerald-700 bg-emerald-50 border-emerald-200"
@@ -346,6 +350,41 @@ export function AuditResultCard({
                             {warning.suggestion}
                           </p>
                         )}
+                        {onApplyEditorialWarningAction &&
+                          (warning.suggestedAction === "delete_paragraph" ||
+                            (warning.suggestedAction === "replace_text" &&
+                              Boolean(warning.replacementText))) && (
+                            <div className="mt-2.5 flex justify-end">
+                              <button
+                                type="button"
+                                disabled={
+                                  busyWarningKey ===
+                                  `${warning.index}-${warning.category}-${idx}`
+                                }
+                                onClick={async () => {
+                                  const wKey = `${warning.index}-${warning.category}-${idx}`;
+                                  setBusyWarningKey(wKey);
+                                  try {
+                                    await onApplyEditorialWarningAction(warning);
+                                  } finally {
+                                    setBusyWarningKey(null);
+                                  }
+                                }}
+                                className={`inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 disabled:opacity-60 ${
+                                  warning.suggestedAction === "delete_paragraph"
+                                    ? "border-rose-300 bg-white text-rose-800 hover:bg-rose-50 focus-visible:ring-rose-600"
+                                    : "border-indigo-300 bg-white text-indigo-800 hover:bg-indigo-50 focus-visible:ring-indigo-600"
+                                }`}
+                              >
+                                {warning.suggestedAction === "delete_paragraph" && (
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                )}
+                                {warning.suggestedAction === "delete_paragraph"
+                                  ? "Hapus Paragraf"
+                                  : "Terapkan Perbaikan"}
+                              </button>
+                            </div>
+                          )}
                       </li>
                     );
                   })}

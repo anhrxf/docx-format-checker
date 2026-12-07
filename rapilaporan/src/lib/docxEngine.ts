@@ -26,6 +26,7 @@ import {
   clearThemeFontAttrs,
   cmToTwip,
   computeLineSpacingFromElement,
+  ensureXmlSpacePreserve,
   extractParagraphRunTextMap,
   findDirectChild,
   findDirectChildren,
@@ -73,10 +74,13 @@ import {
   parseNumberingMap,
 } from "./docxClassifier";
 import {
+  isLatinAcademicTermForEnglishDoc,
   isSafeMechanicalNumberingFix,
+  isSafeTextPatch,
   type AiBlueprintRole,
   type AiDocumentAnalysis,
   type AiParagraphItalicDecision,
+  type AiTextPatch,
 } from "./aiAnalyzerTypes";
 import {
   findForeignSpans,
@@ -97,40 +101,55 @@ const FRONT_MATTER_HEADING_RE =
 const PROTECTED_TOP_LEVEL_HEADING_RE =
   /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:DAFTAR\s+(?:PUSTAKA|REFERENSI|ISI|TABEL|GAMBAR|RUMUS|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH)|REFERENSI|BIBLIOGRAPHY|REFERENCES|WORKS\s+CITED|KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|GLOSARIUM|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*[^\n.]{1,80})?)\s*:?\s*$|BAB\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]?\s+[^\n.]{1,80})?\s*\.?\s*$)/i;
 
-function isBibCategorySubLabel(txt: string): boolean {
+function isBibCategorySubLabel(txt: string, isBold = false): boolean {
   const clean = txt.trim();
   if (!clean || clean.length > 90) return false;
-  if (/\b(?:19|20)\d{2}\b/.test(clean) || /https?:\/\/|doi:/i.test(clean)) {
+  if (/\b(?:19|20)\d{2}\b/.test(clean) || /https?:\/\/|www\.|doi:/i.test(clean)) {
     return false;
   }
-  if (/^PUSTAKA\b/i.test(clean)) return true;
-  return (
+  if (/^\[\d+\]\s*/.test(clean) || /^[A-Z][a-z]+,\s+[A-Z]\./.test(clean)) {
+    return false;
+  }
+  if (
     clean === clean.toUpperCase() &&
     /[A-Z]{3,}/.test(clean) &&
     !/[.!?]$/.test(clean)
+  ) {
+    return true;
+  }
+  return Boolean(
+    isBold &&
+      clean.split(/\s+/).length <= 8 &&
+      !/[.,;!?]$/.test(clean)
   );
 }
 
-function hasOriginalShortHeading1Style(
+function getOriginalShortHeadingLevel(
   blk: ClassifiedBlock,
   trimmed: string
-): boolean {
-  if (!/^heading\s*1$/i.test(blk.pStyleVal)) return false;
-  if (!trimmed || trimmed.length > 100) return false;
+): 0 | 1 | 2 | 3 {
+  const m = /^heading\s*([123])$/i.exec(blk.pStyleVal);
+  if (!m) return 0;
+  const level = Number(m[1]) as 1 | 2 | 3;
+  if (!trimmed || trimmed.length > 120) return 0;
   if (
     blk.role === "cover" ||
     blk.role === "cover-table" ||
     blk.role === "toc-entry" ||
     blk.role === "toc" ||
+    /^TOC\d*$/i.test(blk.pStyleVal) ||
     blk.role === "hidden-anchor" ||
     blk.role === "empty" ||
     blk.role === "protected-empty"
   ) {
-    return false;
+    return 0;
   }
-  if (isCoverClosingParagraphText(trimmed)) return false;
-  if (/[.!?]$/.test(trimmed)) return false;
-  return !/^Catatan\s*:/i.test(trimmed);
+  if (isCoverClosingParagraphText(trimmed)) return 0;
+  if (/[.!?]$/.test(trimmed)) return 0;
+  if (/^\s*(?:todo|fixme|catatan|note|wip)\s*:/i.test(trimmed)) return 0;
+  const words = trimmed.split(/\s+/);
+  if (words.length > 16 || (trimmed.match(/,/g) ?? []).length >= 3) return 0;
+  return level;
 }
 
 function hasTextboxContent(p: Element): boolean {
@@ -3540,6 +3559,31 @@ function collectForeignEligibleBlocks(
   return eligible;
 }
 
+function detectDominantBodyLanguage(
+  blocks: ClassifiedBlock[],
+  aiAnalysis?: AiDocumentAnalysis
+): "id" | "en" | "mixed" {
+  const bodySamples: string[] = [];
+  for (const b of blocks) {
+    if (b.role === "body" || b.role === "list" || b.role === "abstract-body") {
+      const t = b.text.trim();
+      if (t) bodySamples.push(t);
+    }
+  }
+  const hasIndonesianBody = bodySamples.length > 0 && isIndonesianText(bodySamples);
+  if (aiAnalysis?.source === "ai") {
+    if (aiAnalysis.documentLanguage === "en" && !hasIndonesianBody) return "en";
+    if (aiAnalysis.documentLanguage === "mixed") {
+      return hasIndonesianBody ? "mixed" : "en";
+    }
+    if (!hasIndonesianBody && bodySamples.length >= 2) {
+      return "en";
+    }
+    return aiAnalysis.documentLanguage;
+  }
+  return hasIndonesianBody ? "id" : "en";
+}
+
 function shouldCheckForeignTerms(
   rule: FormatRule,
   blocks: ClassifiedBlock[],
@@ -3549,8 +3593,14 @@ function shouldCheckForeignTerms(
   // Mode Standar tidak pernah menjalankan pemiringan kata asing (EYD khusus Mode AI / legacy preset)
   if (mode === "standard") return false;
 
+  const dominantLang = detectDominantBodyLanguage(blocks, aiAnalysis);
+
   if (aiAnalysis?.source === "ai") {
-    if (aiAnalysis.documentLanguage === "en") return false;
+    if (dominantLang === "en") {
+      return aiAnalysis.paragraphDecisions.some((d) =>
+        d.italicTerms.some((term) => isLatinAcademicTermForEnglishDoc(term))
+      );
+    }
     return (
       rule.italicizeForeignTerms !== false ||
       aiAnalysis.paragraphDecisions.some((d) => d.italicTerms.length > 0)
@@ -3629,6 +3679,7 @@ function collectAiParagraphDecisionsForElement(
 
   const italicTerms: string[] = [];
   const excludeTerms: string[] = [];
+  const textPatches: AiTextPatch[] = [];
   for (const idx of origIndices) {
     const dec = decisionByIdx.get(idx);
     if (!dec) continue;
@@ -3636,13 +3687,97 @@ function collectAiParagraphDecisionsForElement(
     if (dec.excludeTerms && dec.excludeTerms.length > 0) {
       excludeTerms.push(...dec.excludeTerms);
     }
+    if (dec.textPatches && dec.textPatches.length > 0) {
+      textPatches.push(...dec.textPatches);
+    }
   }
-  if (italicTerms.length === 0 && excludeTerms.length === 0) return null;
+  if (italicTerms.length === 0 && excludeTerms.length === 0 && textPatches.length === 0) {
+    return null;
+  }
   return {
     index: origIndices[0],
     italicTerms,
     ...(excludeTerms.length > 0 ? { excludeTerms } : {}),
+    ...(textPatches.length > 0 ? { textPatches } : {}),
   };
+}
+
+/**
+ * Menerapkan patch typo / split-word AI secara aman langsung pada node <w:t> terkait,
+ * menjaga seluruh <w:rPr>, hyperlink, field, rumus <m:oMath>, gambar, serta penanda footnote/endnote.
+ */
+function applyTextPatchesToRuns(
+  p: Element,
+  patches: AiTextPatch[] | undefined
+): number {
+  if (!patches || patches.length === 0) return 0;
+
+  const collectSafeTNodes = (): Element[] => {
+    const out: Element[] = [];
+    for (const r of getParagraphVisibleRuns(p)) {
+      if (isHyperlinkRun(r)) continue;
+      if (
+        findDirectChild(r, "instrText") ||
+        findDirectChild(r, "delInstrText") ||
+        findDirectChild(r, "fldChar") ||
+        findDirectChild(r, "footnoteReference") ||
+        findDirectChild(r, "endnoteReference") ||
+        findDirectChild(r, "drawing") ||
+        findDirectChild(r, "pict") ||
+        hasTextboxContent(r)
+      ) {
+        continue;
+      }
+      for (const t of findDirectChildren(r, "t")) {
+        out.push(t);
+      }
+    }
+    return out;
+  };
+
+  let applied = 0;
+  for (const patch of patches) {
+    const tNodes = collectSafeTNodes();
+    if (tNodes.length === 0) break;
+
+    const rawTexts = tNodes.map((t) => t.textContent ?? "");
+    const fullText = rawTexts.join("");
+    if (!isSafeTextPatch(patch.find, patch.replace, fullText)) continue;
+
+    const matchStart = fullText.indexOf(patch.find);
+    if (matchStart < 0) continue;
+    const matchEnd = matchStart + patch.find.length;
+
+    const slots: Array<{ nodeIdx: number; ch: string }> = [];
+    for (let nIdx = 0; nIdx < rawTexts.length; nIdx++) {
+      for (const ch of rawTexts[nIdx]) {
+        slots.push({ nodeIdx: nIdx, ch });
+      }
+    }
+    if (slots.length !== fullText.length || matchEnd > slots.length) continue;
+
+    const outBuffers = rawTexts.map(() => "");
+    for (let s = 0; s < matchStart; s++) {
+      outBuffers[slots[s].nodeIdx] += slots[s].ch;
+    }
+    const anchorNodeIdx = slots[matchStart].nodeIdx;
+    outBuffers[anchorNodeIdx] += patch.replace;
+    for (let s = matchEnd; s < slots.length; s++) {
+      outBuffers[slots[s].nodeIdx] += slots[s].ch;
+    }
+
+    let mutated = false;
+    for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
+      if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
+        tNodes[nIdx].textContent = outBuffers[nIdx];
+        ensureXmlSpacePreserve(tNodes[nIdx]);
+        mutated = true;
+      }
+    }
+    if (mutated) applied++;
+  }
+
+  return applied;
 }
 
 function applyMechanicalTextDiffToRuns(p: Element, proposedText: string): boolean {
@@ -3841,6 +3976,7 @@ function applyAiBlueprintDirectives(
       /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(trimmed) ||
       /^APPENDIX\b/i.test(trimmed) ||
       /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|AUTHOR\s+BIOGRAPHY)\b/i.test(trimmed) ||
       (docMap?.appendixHeadingIndex !== null &&
         docMap?.appendixHeadingIndex !== undefined &&
         origIndices.includes(docMap.appendixHeadingIndex));
@@ -3848,6 +3984,11 @@ function applyAiBlueprintDirectives(
     if (exitsBibToPostSection) {
       inBibliographyZone = false;
     }
+
+    const origApplyHeadingLevel =
+      !inBibliographyZone && !isBibHeadingParagraph
+        ? getOriginalShortHeadingLevel(blk, trimmed)
+        : 0;
 
     if (
       blk.role === "toc-entry" ||
@@ -3858,11 +3999,7 @@ function applyAiBlueprintDirectives(
       blk.role === "cover-table" ||
       (AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) &&
         !isProtectedTopHeadingText(trimmed) &&
-        !(
-          !inBibliographyZone &&
-          !isBibHeadingParagraph &&
-          hasOriginalShortHeading1Style(blk, trimmed)
-        )) ||
+        origApplyHeadingLevel === 0) ||
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el)
@@ -3875,8 +4012,8 @@ function applyAiBlueprintDirectives(
       continue;
     }
 
-    // Di dalam zona Daftar Pustaka (strictly setelah heading DAFTAR PUSTAKA dan sebelum LAMPIRAN),
-    // JANGAN pernah mempromosikan sub-label (mis. PUSTAKA BUKU) atau item ber-style Reference ke Heading1.
+    // Di dalam zona Daftar Pustaka (strictly setelah heading DAFTAR PUSTAKA dan sebelum LAMPIRAN/BIOGRAFI),
+    // JANGAN pernah mempromosikan sub-label atau item ber-style Reference ke Heading1.
     if (inBibliographyZone && !isBibHeadingParagraph) {
       if (blk.role !== "bibliography") {
         blk.role = "bibliography";
@@ -3886,18 +4023,27 @@ function applyAiBlueprintDirectives(
 
     if (
       (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
-      hasOriginalShortHeading1Style(blk, trimmed)
+      origApplyHeadingLevel > 0
     ) {
-      if (blk.role !== "h1" && blk.role !== "toc-heading") {
-        blk.role = "h1";
+      const targetRole: BlockRole =
+        isProtectedTopHeadingText(trimmed) || origApplyHeadingLevel === 1
+          ? blk.role === "toc-heading"
+            ? "toc-heading"
+            : "h1"
+          : origApplyHeadingLevel === 2
+            ? "h2"
+            : "h3";
+      if (blk.role !== targetRole) {
+        blk.role = targetRole;
         headingStructureCount++;
       }
       if (
+        targetRole === "h1" &&
         (FRONT_MATTER_HEADING_RE.test(trimmed) ||
           (!isBibHeadingParagraph &&
             !/^LAMPIRAN\b/i.test(trimmed) &&
             !/^BAB\s+/i.test(trimmed) &&
-            hasOriginalShortHeading1Style(blk, trimmed) &&
+            origApplyHeadingLevel === 1 &&
             typeof docMap?.bab1StartIndex === "number" &&
             origIndices.some((idx) => idx < docMap.bab1StartIndex!))) &&
         !isBibHeadingParagraph &&
@@ -4030,6 +4176,7 @@ export function verifyAndConstrainAiBlueprint(
       /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(trimmed) ||
       /^APPENDIX\b/i.test(trimmed) ||
       /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|AUTHOR\s+BIOGRAPHY)\b/i.test(trimmed) ||
       (docMap?.appendixHeadingIndex !== null &&
         docMap?.appendixHeadingIndex !== undefined &&
         origIndices.includes(docMap.appendixHeadingIndex));
@@ -4050,12 +4197,14 @@ export function verifyAndConstrainAiBlueprint(
       !isTocOrCoverRole &&
       COMPACT_SHEET_HEADING_RE.test(trimmed) &&
       trimmed.length <= 80;
+    const origHeadingLevel =
+      !isTocOrCoverRole && !inBibliographyZone && !isBibHeadingParagraph
+        ? getOriginalShortHeadingLevel(blk, trimmed)
+        : 0;
     const isProtectedHeading =
       !isTocOrCoverRole &&
       ((isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
-        (!inBibliographyZone &&
-          !isBibHeadingParagraph &&
-          hasOriginalShortHeading1Style(blk, trimmed)));
+        origHeadingLevel > 0);
 
     if (isCompactStart) {
       inCompactSheet = true;
@@ -4125,21 +4274,26 @@ export function verifyAndConstrainAiBlueprint(
       }
     }
 
-    // 3. Pastikan heading utama & judul front-matter (BAB, DAFTAR PUSTAKA, REFERENSI, LAMPIRAN,
-    //    HALAMAN PENGESAHAN/PERSETUJUAN/PERNYATAAN/PERSEMBAHAN/MOTTO, DAFTAR ISI/TABEL/GAMBAR/RUMUS,
-    //    INTISARI, ABSTRACT, maupun judul pendek ber-style Heading1 asli) tetap Heading1 + centered.
+    // 3. Pastikan heading utama, judul front-matter, maupun judul pendek ber-style Heading1-3 asli
+    //    tetap terjaga dan mematuhi alignment serta aturan page-break dari preset / template aktif.
     if (isProtectedHeading) {
+      const targetRole: BlockRole =
+        isProtectedTopHeadingText(trimmed) || origHeadingLevel === 1
+          ? blk.role === "toc-heading"
+            ? "toc-heading"
+            : "h1"
+          : origHeadingLevel === 2
+            ? "h2"
+            : "h3";
       if (
         blk.role === "bibliography" ||
         blk.role === "body" ||
         blk.role === "list" ||
         blk.role === "signature" ||
-        blk.role === "h2" ||
-        blk.role === "h3" ||
-        blk.role === "h4" ||
-        blk.role === "caption"
+        (targetRole === "h1" &&
+          (blk.role === "h2" || blk.role === "h3" || blk.role === "h4" || blk.role === "caption"))
       ) {
-        blk.role = "h1";
+        blk.role = targetRole;
       }
       const isBeforeBab1 =
         typeof (docMap?.bab1StartIndex ?? aiAnalysis.bab1StartIndex) === "number" &&
@@ -4147,12 +4301,13 @@ export function verifyAndConstrainAiBlueprint(
           (idx) => idx < (docMap?.bab1StartIndex ?? aiAnalysis.bab1StartIndex)!
         );
       const isFrontMatterTitle =
+        targetRole === "h1" &&
         !isBibHeadingParagraph &&
         !/^LAMPIRAN\b/i.test(trimmed) &&
         !/^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) &&
         (FRONT_MATTER_HEADING_RE.test(trimmed) ||
           blk.role === "toc-heading" ||
-          (isBeforeBab1 && hasOriginalShortHeading1Style(blk, trimmed)));
+          (isBeforeBab1 && origHeadingLevel === 1));
 
       if (isFrontMatterTitle) {
         aiSpecialRoleMap.set(blk.el, "front_matter_title");
@@ -4163,10 +4318,30 @@ export function verifyAndConstrainAiBlueprint(
         }
       }
 
+      const allowFrontCenter =
+        rule.headings.h1Center ||
+        (Boolean(rule.pageNumbering?.frontMatterRoman) &&
+          rule.hasCoverPage !== false &&
+          isFrontMatterTitle);
+
       if (aiDec) {
-        aiDec.role = isFrontMatterTitle ? "front_matter_title" : "heading1";
+        aiDec.role =
+          targetRole === "h2"
+            ? "heading2"
+            : targetRole === "h3"
+              ? "heading3"
+              : isFrontMatterTitle
+                ? "front_matter_title"
+                : "heading1";
         aiDec.alignment =
-          rule.headings.h1Center || isFrontMatterTitle ? "center" : "left";
+          targetRole === "h1" ? (allowFrontCenter ? "center" : "left") : "left";
+        if (
+          !rule.headings.h1PageBreak &&
+          !rule.pageNumbering?.frontMatterRoman &&
+          !(isBibHeadingParagraph && rule.bibliography?.pageBreakBefore)
+        ) {
+          aiDec.pageBreakBefore = false;
+        }
       }
       if (isBibHeadingParagraph) {
         inBibliographyZone = true;
@@ -4184,7 +4359,8 @@ export function verifyAndConstrainAiBlueprint(
 
 function buildHybridForeignFinder(
   aiAnalysis: AiDocumentAnalysis | undefined,
-  origIndices: number[]
+  origIndices: number[],
+  dominantLanguage: "id" | "en" | "mixed" = "id"
 ): (text: string) => ReturnType<typeof findForeignSpans> {
   if (!aiAnalysis || aiAnalysis.source !== "ai") {
     return findForeignSpans;
@@ -4206,13 +4382,156 @@ function buildHybridForeignFinder(
     }
   }
 
+  const effectiveItalicTerms =
+    dominantLanguage === "en"
+      ? aiItalicTerms.filter((term) => isLatinAcademicTermForEnglishDoc(term))
+      : aiItalicTerms;
+
   const opts: HybridForeignOptions = {
     aiAuthoritative: true,
     aiProperNouns: aiAnalysis.detectedProperNouns,
-    aiItalicTerms,
-    aiExcludeTerms,
+    aiItalicTerms: effectiveItalicTerms,
+    aiExcludeTerms: dominantLanguage === "en" ? [] : aiExcludeTerms,
   };
   return (text: string) => findForeignSpans(text, opts);
+}
+
+/**
+ * Self-Healing XML Verifier universal pasca-generasi sebelum XML ditulis ke ZIP .docx:
+ * 1. Menjamin word/styles.xml sinkron dengan preset/template aktif (lineSpacing, spaceAfter, firstLine, H1 align/size).
+ * 2. Menjaga layout <w:cols> multi-kolom (IEEE/ACM 2-kolom) & melarang lowerRoman pada artikel tunggal non-Roman.
+ * 3. Memastikan tidak ada pageBreakBefore ganda setelah sectPr/br=page & tidak ada Heading1/pageBreakBefore di zona Daftar Pustaka.
+ * 4. Menjaga urutan skema PPR_SEQUENCE dan SECTPR_SEQUENCE ISO/IEC 29500.
+ */
+export function verifyAndHealDocxXml(
+  doc: Document,
+  stylesDoc: Document | null,
+  rule: FormatRule,
+  options?: { autoCorrect?: boolean; mode?: ProcessingMode | "legacy" }
+): void {
+  const autoCorrect = options?.autoCorrect ?? rule.autoCorrectStructure !== false;
+  if (!autoCorrect) return;
+
+  const isStandardMode = options?.mode === "standard";
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) return;
+
+  // 1. Pastikan style Normal & Heading1 pada styles.xml mematuhi constraint preset / template aktif
+  if (stylesDoc) {
+    const lineTwip = Math.round(rule.lineSpacing * 240);
+    const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
+    const firstLineTwip = cmToTwip(rule.firstLineIndentCm);
+    const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
+    const styles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+    for (let i = 0; i < styles.length; i++) {
+      const st = styles[i];
+      const sid = getWAttr(st, "styleId");
+      if (sid === "Normal") {
+        const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+        setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
+        setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
+        setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
+        sortChildrenBySequence(pPr, PPR_SEQUENCE);
+      } else if (sid === "Heading1") {
+        const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+        const rPr = getOrCreateOrderedChild(stylesDoc, st, "rPr", STYLE_SEQUENCE);
+        setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+        const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
+        setWAttr(sz, "val", String(h1HalfPt));
+        const szCs = getOrCreateOrderedChild(stylesDoc, rPr, "szCs", RPR_SEQUENCE);
+        setWAttr(szCs, "val", String(h1HalfPt));
+        sortChildrenBySequence(pPr, PPR_SEQUENCE);
+        sortChildrenBySequence(rPr, RPR_SEQUENCE);
+      }
+    }
+  }
+
+  // 2. Validasi seluruh <w:sectPr>: jaga kolom multi-kolom & cegah Roman spurious di artikel non-Roman
+  const sectPrs = Array.from(doc.getElementsByTagNameNS(W_NS, "sectPr"));
+  const pnCfg = resolvePageNumberingMode(rule);
+  const colGapTwip = cmToTwip(rule.columnGapCm ?? 0.64);
+  for (let sIdx = 0; sIdx < sectPrs.length; sIdx++) {
+    const sp = sectPrs[sIdx];
+    const isLastBodySect = sIdx === sectPrs.length - 1;
+    if (isLastBodySect && rule.columns === 2) {
+      const cols = getOrCreateOrderedChild(doc, sp, "cols", SECTPR_SEQUENCE);
+      setWAttr(cols, "num", "2");
+      if (!getWAttr(cols, "space")) {
+        setWAttr(cols, "space", String(colGapTwip));
+      }
+    }
+    if (!pnCfg.frontMatterRoman && rule.hasCoverPage === false) {
+      const pnt = findDirectChild(sp, "pgNumType");
+      if (pnt && getWAttr(pnt, "fmt") === "lowerRoman") {
+        setWAttr(pnt, "fmt", "decimal");
+      }
+    }
+    sortChildrenBySequence(sp, SECTPR_SEQUENCE);
+  }
+
+  // 3. Validasi direct children <w:p> pada <w:body>: zona Bibliography & cegah double page break
+  let inBibZone = false;
+  let prevEndedWithBreak = false;
+  for (const child of Array.from(body.childNodes)) {
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    if (el.localName === "tbl") {
+      prevEndedWithBreak = false;
+      continue;
+    }
+    if (el.localName !== "p") continue;
+
+    const pPr = findDirectChild(el, "pPr");
+    const pStyleVal = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+    const txt = getParagraphText(el).trim();
+    const isBibHeading = BIB_HEADING_RE.test(txt);
+    const exitsBib =
+      /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(txt) ||
+      /^APPENDIX(?:\s+(?:[A-Z]|\d+))?\b/i.test(txt) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt) ||
+      /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|AUTHOR\s+BIOGRAPHY)\b/i.test(txt);
+
+    if (exitsBib) {
+      inBibZone = false;
+    }
+
+    if (pPr && !isStandardMode && prevEndedWithBreak && findDirectChild(pPr, "pageBreakBefore")) {
+      removeDirectChildren(pPr, "pageBreakBefore");
+    }
+
+    if (inBibZone && !isBibHeading && !exitsBib && txt.length > 0 && pPr) {
+      if (/^heading\s*1$/i.test(pStyleVal)) {
+        clearHeadingStyle(pPr);
+      }
+      if (findDirectChild(pPr, "pageBreakBefore")) {
+        removeDirectChildren(pPr, "pageBreakBefore");
+      }
+    }
+
+    if (pPr) {
+      sortChildrenBySequence(pPr, PPR_SEQUENCE);
+    }
+
+    if (isBibHeading) {
+      inBibZone = true;
+    }
+
+    const hasSect = Boolean(pPr && findDirectChild(pPr, "sectPr"));
+    let hasBrPage = false;
+    for (const r of getParagraphVisibleRuns(el)) {
+      if (findDirectChildren(r, "br").some((br) => getWAttr(br, "type") === "page")) {
+        hasBrPage = true;
+        break;
+      }
+    }
+    const hasMediaOrMath =
+      hasParagraphDrawing(el) || hasParagraphMath(el) || hasTextboxContent(el);
+    if (hasSect || hasBrPage) {
+      prevEndedWithBreak = true;
+    } else if (txt.length > 0 || hasMediaOrMath) {
+      prevEndedWithBreak = false;
+    }
+  }
 }
 
 export async function classifyDocxBlocksForAnalysis(
@@ -5828,6 +6147,21 @@ export async function autoFixDocx(
           aiNumberingFixCount++;
         }
       }
+      if (
+        isAiMode &&
+        aiDec?.textPatches &&
+        aiDec.textPatches.length > 0 &&
+        (blk.role === "body" ||
+          blk.role === "list" ||
+          blk.role === "abstract-body" ||
+          blk.role === "h1" ||
+          blk.role === "h2" ||
+          blk.role === "h3" ||
+          blk.role === "h4" ||
+          blk.role === "caption")
+      ) {
+        aiNumberingFixCount += applyTextPatchesToRuns(el, aiDec.textPatches);
+      }
       cleanSpacesInParagraph(el);
       if (
         isAiMode &&
@@ -6160,7 +6494,7 @@ export async function autoFixDocx(
         : isAiMode && aiDec?.pageBreakBefore !== undefined
           ? aiDec.pageBreakBefore
           : isFrontMatterTitle
-            ? true
+            ? Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)
             : isBibHeading
               ? Boolean(rule.bibliography?.pageBreakBefore)
               : Boolean(rule.headings.h1PageBreak);
@@ -6225,9 +6559,14 @@ export async function autoFixDocx(
       } else if (!findDirectChild(pPr, "spacing") && !h1StyleHasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
+      const allowCenteredFrontMatter =
+        rule.headings.h1Center ||
+        (Boolean(rule.pageNumbering?.frontMatterRoman) &&
+          rule.hasCoverPage !== false &&
+          isFrontMatterTitle);
       const enforcedH1Align = rule.headings.h1Center
         ? "center"
-        : isFrontMatterTitle
+        : allowCenteredFrontMatter
           ? "center"
           : (aiRequestedAlign ?? h1Align);
       setAlignment(doc, pPr, enforcedH1Align);
@@ -6400,7 +6739,7 @@ export async function autoFixDocx(
         (rule.bibliography?.fontSizePt ?? rule.fontSizePt) * 2
       );
 
-      if (isBibCategorySubLabel(txt)) {
+      if (isBibCategorySubLabel(txt, origParaBold)) {
         const origSubBold = isParagraphBold(
           el,
           resolveStyleProp(styleCtx, blk.pStyleVal, "bold") ?? false
@@ -6695,6 +7034,7 @@ export async function autoFixDocx(
   }
 
   if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis, options?.mode)) {
+    const dominantLang = detectDominantBodyLanguage(blocks, options?.aiAnalysis);
     for (const blk of collectForeignEligibleBlocks(
       blocks,
       isAiMode ? aiSpecialRoleMap : undefined,
@@ -6703,7 +7043,11 @@ export async function autoFixDocx(
     )) {
       if (removedSet.has(blk.el)) continue;
       const origIndices = origParaIndicesMap.get(blk.el) ?? [];
-      const finder = buildHybridForeignFinder(options?.aiAnalysis, origIndices);
+      const finder = buildHybridForeignFinder(
+        options?.aiAnalysis,
+        origIndices,
+        dominantLang
+      );
       aiForeignItalicCount += applyItalicSpansToParagraph(
         doc,
         blk.el,
@@ -6719,12 +7063,6 @@ export async function autoFixDocx(
       body.removeChild(emptyP);
     }
   }
-
-  // Pastikan setiap <w:t> dengan spasi tepi memiliki xml:space="preserve"
-  preserveAllWhitespaceInDoc(doc);
-  zip.file("word/document.xml", serializer.serializeToString(doc), {
-    createFolders: false,
-  });
 
   if (stylesDoc) {
     const headingStylesWithNumPr = new Set<string>();
@@ -6753,6 +7091,21 @@ export async function autoFixDocx(
       }
     }
     syncStylesXml(stylesDoc, rule, autoCorrect, headingStylesWithNumPr);
+  }
+
+  // Jalankan Self-Healing XML Verifier final pada document.xml & styles.xml sebelum ditulis ke arsip .docx
+  verifyAndHealDocxXml(doc, stylesDoc, rule, {
+    autoCorrect,
+    mode: effectiveMode,
+  });
+
+  // Pastikan setiap <w:t> dengan spasi tepi memiliki xml:space="preserve"
+  preserveAllWhitespaceInDoc(doc);
+  zip.file("word/document.xml", serializer.serializeToString(doc), {
+    createFolders: false,
+  });
+
+  if (stylesDoc) {
     preserveAllWhitespaceInDoc(stylesDoc);
     zip.file("word/styles.xml", serializer.serializeToString(stylesDoc), {
       createFolders: false,

@@ -68,12 +68,22 @@ export type AiEditorialCategory =
   | "typo"
   | "consistency";
 
+export type AiEditorialSuggestedAction = "delete_paragraph" | "replace_text";
+
 export interface AiEditorialWarning {
   index: number;
   category: AiEditorialCategory;
   snippet: string;
   issue: string;
   suggestion?: string;
+  suggestedAction?: AiEditorialSuggestedAction;
+  replacementText?: string;
+}
+
+export interface AiTextPatch {
+  find: string;
+  replace: string;
+  reason?: string;
 }
 
 export interface AiParagraphItalicDecision {
@@ -82,6 +92,7 @@ export interface AiParagraphItalicDecision {
   pageBreakBefore?: boolean;
   alignment?: AiAlignmentChoice;
   numberingFix?: string;
+  textPatches?: AiTextPatch[];
   italicTerms: string[];
   excludeTerms?: string[];
 }
@@ -155,6 +166,48 @@ const VALID_EDITORIAL_CATEGORIES = new Set<AiEditorialCategory>([
   "typo",
   "consistency",
 ]);
+const VALID_EDITORIAL_ACTIONS = new Set<AiEditorialSuggestedAction>([
+  "delete_paragraph",
+  "replace_text",
+]);
+
+const LATIN_IN_ENGLISH_PAPER_RE =
+  /^(?:in\s+(?:situ|vitro|vivo|silico|utero|vacuo|absentia|toto|extenso)|a\s+(?:priori|posteriori|fortiori)|ex\s+(?:ante|post|vivo|officio|nihilo)|per\s+(?:se|capita|diem|annum)|ad\s+(?:hoc|infinitum|nauseam|libitum|valorem)|de\s+(?:facto|jure|novo)|inter\s+alia|mutatis\s+mutandis|ceteris\s+paribus|sine\s+qua\s+non|status\s+quo|prima\s+facie|quid\s+pro\s+quo|pro\s+rata|terra\s+incognita|vis-?[aà]-?vis|vice\s+versa|et\s+al\.?|et\s+cetera|ibid\.?|op\.\s*cit\.?|loc\.\s*cit\.?)$/i;
+
+export function isLatinAcademicTermForEnglishDoc(term: string): boolean {
+  const clean = term.replace(/\s+/g, " ").trim();
+  if (!clean || clean.length > 40) return false;
+  return LATIN_IN_ENGLISH_PAPER_RE.test(clean);
+}
+
+export function isSafeTextPatch(
+  find: string,
+  replace: string,
+  originalText?: string
+): boolean {
+  if (typeof find !== "string" || typeof replace !== "string") return false;
+  if (!find || !replace || find === replace) return false;
+  if (/[\r\n\t]/.test(find) || /[\r\n\t]/.test(replace)) return false;
+  if (find.trim().length < 2 || find.length > 80 || replace.length > 100) {
+    return false;
+  }
+  if (/https?:\/\/|www\.|@/i.test(find) || /[a-z]+_[a-z0-9]+/.test(find)) {
+    return false;
+  }
+  const findWords = find.trim().split(/\s+/);
+  const replaceWords = replace.trim().split(/\s+/);
+  if (findWords.length > 6 || replaceWords.length > 8) return false;
+  if (
+    Math.abs(replace.length - find.length) >
+    Math.max(8, Math.ceil(find.length * 0.6))
+  ) {
+    return false;
+  }
+  if (originalText !== undefined && !originalText.includes(find)) {
+    return false;
+  }
+  return true;
+}
 
 export function buildAiActiveRulesSummary(
   rule?: FormatRule | null
@@ -203,6 +256,17 @@ export function dedupeEditorialWarnings(
       typeof w.suggestion === "string"
         ? w.suggestion.replace(/\s+/g, " ").trim().slice(0, 200)
         : "";
+    const suggestedAction = VALID_EDITORIAL_ACTIONS.has(
+      w.suggestedAction as AiEditorialSuggestedAction
+    )
+      ? w.suggestedAction
+      : undefined;
+    const replacementText =
+      suggestedAction === "replace_text" &&
+      typeof w.replacementText === "string" &&
+      w.replacementText.trim().length > 0
+        ? w.replacementText.trim().slice(0, 1800)
+        : undefined;
     const dedupeKey = `${w.index}:${w.category}:${snippet.toLowerCase().slice(0, 48)}:${issue.toLowerCase().slice(0, 60)}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -212,6 +276,8 @@ export function dedupeEditorialWarnings(
       snippet,
       issue,
       ...(suggestion ? { suggestion } : {}),
+      ...(suggestedAction ? { suggestedAction } : {}),
+      ...(replacementText ? { replacementText } : {}),
     });
   }
   return out;
@@ -407,9 +473,9 @@ export function sanitizeRawAiResponse(
         : undefined;
 
       let numberingFix: string | undefined;
+      const origText = originalTextByIndex?.get(index);
       if (typeof rec.numberingFix === "string") {
         const cleanedFix = rec.numberingFix.replace(/\s+/g, " ").trim();
-        const origText = originalTextByIndex?.get(index);
         if (
           cleanedFix &&
           cleanedFix.length <= 220 &&
@@ -419,7 +485,31 @@ export function sanitizeRawAiResponse(
         }
       }
 
-      const italicTerms = isEnglishDoc ? [] : cleanStringArray(rec.italicTerms, 160, 40);
+      const textPatches: AiTextPatch[] = [];
+      if (Array.isArray(rec.textPatches)) {
+        const seenPatch = new Set<string>();
+        for (const pEntry of rec.textPatches) {
+          if (!pEntry || typeof pEntry !== "object") continue;
+          const pRec = pEntry as Record<string, unknown>;
+          const find = typeof pRec.find === "string" ? pRec.find : "";
+          const replace = typeof pRec.replace === "string" ? pRec.replace : "";
+          if (!isSafeTextPatch(find, replace, origText)) continue;
+          const pKey = `${find}\u0000${replace}`;
+          if (seenPatch.has(pKey)) continue;
+          seenPatch.add(pKey);
+          const reason =
+            typeof pRec.reason === "string" && pRec.reason.trim()
+              ? pRec.reason.replace(/\s+/g, " ").trim().slice(0, 120)
+              : undefined;
+          textPatches.push({ find, replace, ...(reason ? { reason } : {}) });
+          if (textPatches.length >= 12) break;
+        }
+      }
+
+      const rawItalicTerms = cleanStringArray(rec.italicTerms, 160, 40);
+      const italicTerms = isEnglishDoc
+        ? rawItalicTerms.filter((term) => isLatinAcademicTermForEnglishDoc(term))
+        : rawItalicTerms;
       const excludeTerms = isEnglishDoc ? [] : cleanStringArray(rec.excludeTerms, 120, 30);
 
       if (
@@ -428,7 +518,8 @@ export function sanitizeRawAiResponse(
         !role &&
         pageBreakBefore === undefined &&
         !alignment &&
-        !numberingFix
+        !numberingFix &&
+        textPatches.length === 0
       ) {
         continue;
       }
@@ -439,6 +530,7 @@ export function sanitizeRawAiResponse(
         ...(pageBreakBefore !== undefined ? { pageBreakBefore } : {}),
         ...(alignment ? { alignment } : {}),
         ...(numberingFix ? { numberingFix } : {}),
+        ...(textPatches.length > 0 ? { textPatches } : {}),
         italicTerms,
         ...(excludeTerms.length > 0 ? { excludeTerms } : {}),
       });
@@ -499,12 +591,27 @@ export function sanitizeRawAiResponse(
       if (!snippet || !issue) continue;
       const suggestion =
         typeof rec.suggestion === "string" ? rec.suggestion.trim() : "";
+      const rawAction =
+        typeof rec.suggestedAction === "string" ? rec.suggestedAction.trim() : "";
+      const suggestedAction = VALID_EDITORIAL_ACTIONS.has(
+        rawAction as AiEditorialSuggestedAction
+      )
+        ? (rawAction as AiEditorialSuggestedAction)
+        : undefined;
+      const replacementText =
+        suggestedAction === "replace_text" &&
+        typeof rec.replacementText === "string" &&
+        rec.replacementText.trim()
+          ? rec.replacementText.trim()
+          : undefined;
       rawEditorialWarnings.push({
         index,
         category: rawCat as AiEditorialCategory,
         snippet,
         issue,
         ...(suggestion ? { suggestion } : {}),
+        ...(suggestedAction ? { suggestedAction } : {}),
+        ...(replacementText ? { replacementText } : {}),
       });
     }
   }

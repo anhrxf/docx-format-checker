@@ -1,3 +1,5 @@
+import { isLatinAcademicTermForEnglishDoc } from "./aiAnalyzerTypes";
+
 export interface ForeignSpan {
   start: number;
   end: number;
@@ -636,6 +638,8 @@ export function isValidAiItalicCandidate(term: string): boolean {
   if (/[a-z][A-Z]/.test(trimmed)) return false;
   if (!/[a-z]/.test(trimmed)) return false;
   if (/^[A-Z0-9._-]+$/.test(trimmed)) return false;
+
+  if (isLatinAcademicTermForEnglishDoc(trimmed)) return true;
 
   const words = trimmed.toLowerCase().match(/[a-z]+/g);
   if (!words || words.length === 0) return false;

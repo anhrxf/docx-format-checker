@@ -29,7 +29,7 @@ export type ParagraphRole = "body" | "h2" | "h3" | "caption";
 
 export interface SurgicalEdit {
   paragraphIndex: number;
-  action: "replace-text" | "delete" | "set-align" | "set-role";
+  action: "replace-text" | "delete" | "delete_paragraph" | "set-align" | "set-role";
   text?: string;
   align?: ParagraphAlign;
   role?: ParagraphRole;
@@ -86,7 +86,12 @@ function resolveParagraphAlign(
   return normalizeParagraphAlign(styleJc);
 }
 
-function getParagraphLockReason(p: Element): string | undefined {
+function getParagraphLockFlags(p: Element): {
+  hasMath: boolean;
+  hasMedia: boolean;
+  hasFieldOrLink: boolean;
+  hasSectPr: boolean;
+} {
   let hasMath = false;
   let hasMedia = false;
   let hasFieldOrLink = false;
@@ -129,6 +134,11 @@ function getParagraphLockReason(p: Element): string | undefined {
     walk(p.childNodes[i]);
   }
 
+  return { hasMath, hasMedia, hasFieldOrLink, hasSectPr };
+}
+
+function getParagraphLockReason(p: Element): string | undefined {
+  const { hasMath, hasMedia, hasFieldOrLink, hasSectPr } = getParagraphLockFlags(p);
   if (hasSectPr) return "Dikunci: berisi pemisah halaman/section";
   if (hasMath) return "Dikunci: berisi rumus matematika";
   if (hasMedia) return "Dikunci: berisi gambar/diagram";
@@ -294,7 +304,17 @@ export async function applySurgicalEdit(
   }
 
   const targetP = paragraphs[edit.paragraphIndex];
-  const lockReason = getParagraphLockReason(targetP);
+  const lockFlags = getParagraphLockFlags(targetP);
+  const lockReason =
+    edit.action === "delete_paragraph"
+      ? lockFlags.hasMath
+        ? "Dikunci: berisi rumus matematika"
+        : lockFlags.hasMedia
+          ? "Dikunci: berisi gambar/diagram"
+          : lockFlags.hasFieldOrLink
+            ? "Dikunci: berisi tautan atau field otomatis Word"
+            : undefined
+      : getParagraphLockReason(targetP);
   if (lockReason) {
     throw new Error(
       `Paragraf tidak dapat diubah karena dilindungi (${lockReason}).`
@@ -303,6 +323,45 @@ export async function applySurgicalEdit(
 
   if (edit.action === "delete") {
     body.removeChild(targetP);
+  } else if (edit.action === "delete_paragraph") {
+    const targetPPr = findDirectChild(targetP, "pPr");
+    const targetSectPr = targetPPr ? findDirectChild(targetPPr, "sectPr") : null;
+    if (targetSectPr && targetPPr) {
+      // Cari paragraf sebelumnya di body yang tidak memiliki sectPr sendiri untuk menerima migrasi <w:sectPr>
+      let prevP: Element | null = null;
+      let cursor = targetP.previousSibling;
+      while (cursor) {
+        if (cursor.nodeType === 1 && (cursor as Element).localName === "p") {
+          prevP = cursor as Element;
+          break;
+        }
+        if (cursor.nodeType === 1 && (cursor as Element).localName === "tbl") {
+          break;
+        }
+        cursor = cursor.previousSibling;
+      }
+      const prevPPr = prevP ? findDirectChild(prevP, "pPr") : null;
+      const prevAlreadyHasSect = Boolean(prevPPr && findDirectChild(prevPPr, "sectPr"));
+
+      if (prevP && !prevAlreadyHasSect) {
+        targetPPr.removeChild(targetSectPr);
+        const destPPr = getOrCreateFirstChild(doc, prevP, "pPr");
+        destPPr.appendChild(targetSectPr);
+        sortChildrenBySequence(destPPr, PPR_SEQUENCE);
+        body.removeChild(targetP);
+      } else {
+        // Jika tidak ada paragraf sebelumnya yang aman, pertahankan node <w:sectPr> sebagai pemisah kosong
+        for (const ch of Array.from(targetP.childNodes)) {
+          if (ch.nodeType !== 1) continue;
+          const el = ch as Element;
+          if (el.localName !== "pPr" && el.localName !== "bookmarkStart" && el.localName !== "bookmarkEnd") {
+            targetP.removeChild(el);
+          }
+        }
+      }
+    } else {
+      body.removeChild(targetP);
+    }
   } else if (edit.action === "replace-text") {
     const nextText = (edit.text ?? "").replace(/\r\n/g, "\n");
     const clonedRPr = findFirstVisibleRunRPr(targetP);
