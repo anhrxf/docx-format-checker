@@ -342,13 +342,35 @@ export function isHyperlinkRun(r: Element): boolean {
   return /hyperlink/i.test(rStyleVal);
 }
 
-export function clearRunStyleOverrides(p: Element): void {
-  const propsToClear = [
+export function hasPartialInlineItalic(p: Element): boolean {
+  let sawItalic = false;
+  let sawNonItalic = false;
+  for (const r of getParagraphVisibleRuns(p)) {
+    if (
+      findDirectChild(r, "instrText") ||
+      findDirectChild(r, "delInstrText") ||
+      findDirectChild(r, "fldChar")
+    ) {
+      continue;
+    }
+    if (!getRunText(r).trim()) continue;
+    const rPr = findDirectChild(r, "rPr");
+    const iEl = rPr ? findDirectChild(rPr, "i") : null;
+    if (readItalicToggle(iEl) === true) sawItalic = true;
+    else sawNonItalic = true;
+    if (sawItalic && sawNonItalic) return true;
+  }
+  return false;
+}
+
+export function clearRunStyleOverrides(
+  p: Element,
+  options?: { preserveExplicitItalic?: boolean }
+): void {
+  const basePropsToClear = [
     "rFonts",
     "b",
     "bCs",
-    "i",
-    "iCs",
     "caps",
     "color",
     "sz",
@@ -356,17 +378,27 @@ export function clearRunStyleOverrides(p: Element): void {
     "highlight",
     "shd",
   ];
-  const targets: Element[] = [];
+  const targets: Array<{ rPr: Element; keepItalic: boolean }> = [];
   const pPr = findDirectChild(p, "pPr");
   const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
-  if (pPrRPr) targets.push(pPrRPr);
+  if (pPrRPr) {
+    targets.push({ rPr: pPrRPr, keepItalic: false });
+  }
   for (const r of getParagraphVisibleRuns(p)) {
     if (isHyperlinkRun(r)) continue;
     const rPr = findDirectChild(r, "rPr");
-    if (rPr) targets.push(rPr);
+    if (rPr) {
+      const keepItalic =
+        Boolean(options?.preserveExplicitItalic) &&
+        readItalicToggle(findDirectChild(rPr, "i")) === true;
+      targets.push({ rPr, keepItalic });
+    }
   }
-  for (const rPr of targets) {
-    for (const prop of propsToClear) {
+  for (const { rPr, keepItalic } of targets) {
+    const props = keepItalic
+      ? basePropsToClear
+      : [...basePropsToClear, "i", "iCs"];
+    for (const prop of props) {
       removeDirectChildren(rPr, prop);
     }
     const hasRemainingElement = Array.from(rPr.childNodes).some(
@@ -1091,7 +1123,8 @@ export function applyRunFormatting(
 export function applyPrefixItalicFormatting(
   doc: Document,
   p: Element,
-  prefixRe: RegExp
+  prefixRe: RegExp,
+  options?: { preserveExistingItalics?: boolean }
 ): void {
   const fullText = getParagraphVisibleRuns(p)
     .map((r) => getRunText(r))
@@ -1124,16 +1157,21 @@ export function applyPrefixItalicFormatting(
     const rText = getRunText(r);
     if (!rText) continue;
     const endOffset = offset + rText.length;
+    const origRPr = findDirectChild(r, "rPr");
+    const wasExplicitItalic =
+      readItalicToggle(origRPr ? findDirectChild(origRPr, "i") : null) === true;
+    const keepPostItalic = Boolean(options?.preserveExistingItalics && wasExplicitItalic);
 
     if (endOffset <= prefixLen) {
       setRunItalic(r, true);
     } else if (offset >= prefixLen) {
-      setRunItalic(r, false);
+      if (!keepPostItalic) {
+        setRunItalic(r, false);
+      }
     } else {
       const splitAt = prefixLen - offset;
       const beforeStr = rText.slice(0, splitAt);
       const afterStr = rText.slice(splitAt);
-      const origRPr = findDirectChild(r, "rPr");
       const tEls = findDirectChildren(r, "t");
       for (const oldT of tEls) r.removeChild(oldT);
       const beforeT = doc.createElementNS(W_NS, "w:t");
@@ -1155,7 +1193,9 @@ export function applyPrefixItalicFormatting(
           afterT.setAttributeNS(XML_NS, "xml:space", "preserve");
         }
         afterRun.appendChild(afterT);
-        setRunItalic(afterRun, false);
+        if (!keepPostItalic) {
+          setRunItalic(afterRun, false);
+        }
         r.parentNode.insertBefore(afterRun, r.nextSibling);
       }
     }
@@ -1214,7 +1254,9 @@ export function extractParagraphRunTextMap(
     const isLink = isHyperlinkRun(r);
     const mutable = !isMathFont && !isLink;
     const rItalic = readItalicToggle(rPr ? findDirectChild(rPr, "i") : null);
-    const effectiveItalic = rItalic ?? pItalic ?? styleItalic;
+    const rStyleVal = getWAttr(rPr ? findDirectChild(rPr, "rStyle") : null, "val") ?? undefined;
+    const rStyleItalic = rStyleVal ? resolveStyleProp(styleCtx, rStyleVal, "italic") : undefined;
+    const effectiveItalic = rItalic ?? rStyleItalic ?? pItalic ?? styleItalic;
 
     for (let i = 0; i < r.childNodes.length; i++) {
       const child = r.childNodes[i];
@@ -1303,6 +1345,19 @@ export function applyItalicSpansToParagraph(
 ): number {
   const { fullText, chunks } = extractParagraphRunTextMap(p, pStyleVal, styleCtx);
   if (!fullText.trim()) return 0;
+
+  // Lewati paragraf atau caption (mis. Tabel .../Gambar ...) yang sudah miring seluruhnya
+  const nonEmptyChunks = chunks.filter((c) => c.tEl !== null && c.text.trim().length > 0);
+  const alphaChunks = chunks.filter(
+    (c) => c.tEl !== null && /[A-Za-z0-9\u00C0-\u024F]/.test(c.text)
+  );
+  if (
+    nonEmptyChunks.length === 0 ||
+    nonEmptyChunks.every((c) => c.effectiveItalic) ||
+    (alphaChunks.length > 0 && alphaChunks.every((c) => c.effectiveItalic))
+  ) {
+    return 0;
+  }
 
   const spans = findSpansFn(fullText);
   const pendingSpans = findUnitalicizedSpansInParagraph(chunks, spans);

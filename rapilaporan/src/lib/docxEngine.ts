@@ -43,6 +43,7 @@ import {
   hasParagraphDrawing,
   hasParagraphMath,
   hasParagraphTab,
+  hasPartialInlineItalic,
   isHiddenTocAnchor,
   isHyperlinkRun,
   isParagraphBold,
@@ -66,6 +67,7 @@ import {
 import {
   BlockRole,
   ClassifiedBlock,
+  MONOSPACE_FONT_RE,
   TEMPLATE_NOTE_RE,
   TEMPLATE_PLACEHOLDER_RE,
   NumberingLevelSpec,
@@ -2184,8 +2186,16 @@ function syncStylesXml(
     } else if (styleId === "Caption") {
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
       removeWAttr(b, "val");
-      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
-      setWAttr(it, "val", "0");
+      const existingCapIt = findDirectChild(rPr, "i");
+      const existingCapItVal = existingCapIt
+        ? (getWAttr(existingCapIt, "val") ?? "").toLowerCase()
+        : null;
+      const hadItalicCaptionStyle =
+        existingCapIt !== null && existingCapItVal !== "0" && existingCapItVal !== "false";
+      if (isApaCap || !hadItalicCaptionStyle) {
+        const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+        setWAttr(it, "val", "0");
+      }
       setAlignment(stylesDoc, pPr, isApaCap ? "left" : "center");
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
       if (isApaCap) {
@@ -2502,6 +2512,9 @@ function buildPageNumberXml(
   appendRun(() => {
     const fc = xml.createElementNS(W_NS, "w:fldChar");
     setWAttr(fc, "fldCharType", "begin");
+    if (rootTag === "ftr") {
+      setWAttr(fc, "dirty", "true");
+    }
     return fc;
   });
   appendRun(() => {
@@ -3878,93 +3891,216 @@ function integerToUpperRoman(num: number): string {
   return out;
 }
 
-const ARABIC_BAB_PREFIX_RE = /^(\s*)(bab)(\s+)(0?[1-9]|1\d|20)\b([\s\S]*)$/i;
-const PROSE_BAB_CONTINUATION_RE =
-  /^\s+(?:ini|tersebut|membahas|menjelaskan|menguraikan|berisi|merupakan|adalah|akan)\b/i;
+const ARABIC_BAB_REF_RE =
+  /\b(bab)([ \u00A0]+)(0?[1-9]|1\d|20)(?!\.\d)\b(?:([ \u00A0]*[-\u2013\u2014][ \u00A0]*)(0?[1-9]|1\d|20)(?!\.\d)\b)?(?![ \u00A0]*[-\u2013\u2014][ \u00A0]*\d)/gi;
+
+function isMonospaceOrMathRun(
+  r: Element,
+  styleCtx?: ResolvedStyleContext
+): boolean {
+  const rPr = findDirectChild(r, "rPr");
+  const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+  const rStyleVal = getWAttr(rPr ? findDirectChild(rPr, "rStyle") : null, "val") ?? undefined;
+  const resolvedFont =
+    rStyleVal && styleCtx ? resolveStyleProp(styleCtx, rStyleVal, "font") : undefined;
+  const fontName = (
+    getWAttr(rf, "ascii") ??
+    getWAttr(rf, "hAnsi") ??
+    getWAttr(rf, "cs") ??
+    resolvedFont ??
+    ""
+  ).trim();
+  if (!fontName) return false;
+  return fontName.toLowerCase() === "cambria math" || MONOSPACE_FONT_RE.test(fontName);
+}
+
+function isExternalHyperlinkRun(r: Element): boolean {
+  if (!isHyperlinkRun(r)) return false;
+  let curr: Node | null = r.parentNode;
+  while (curr && curr.nodeType === 1) {
+    const el = curr as Element;
+    if (el.localName === "hyperlink") {
+      const hasAnchor = Boolean(getWAttr(el, "anchor"));
+      const hasRelId = Boolean(el.getAttributeNS(R_NS, "id") ?? el.getAttribute("r:id"));
+      return !hasAnchor && hasRelId;
+    }
+    if (el.localName === "p") break;
+    curr = el.parentNode;
+  }
+  return true;
+}
 
 function normalizeArabicBabToRomanInRuns(
   p: Element,
-  options?: { allowHyperlink?: boolean; enforceUppercaseBab?: boolean }
+  options?: {
+    allowHyperlink?: boolean;
+    enforceUppercaseBab?: boolean;
+    styleCtx?: ResolvedStyleContext;
+  }
 ): boolean {
-  const tNodes: Element[] = [];
-  let hitStopMarker = false;
+  const segments: Element[][] = [];
+  let currentSeg: Element[] = [];
+  const flushSegment = () => {
+    if (currentSeg.length > 0) {
+      segments.push(currentSeg);
+      currentSeg = [];
+    }
+  };
+
   for (const r of getParagraphVisibleRuns(p)) {
-    if (hitStopMarker) break;
-    if (!options?.allowHyperlink && isHyperlinkRun(r)) continue;
     if (
       findDirectChild(r, "instrText") ||
-      findDirectChild(r, "delInstrText")
+      findDirectChild(r, "delInstrText") ||
+      findDirectChild(r, "fldChar") ||
+      findDirectChild(r, "footnoteReference") ||
+      findDirectChild(r, "endnoteReference") ||
+      isMonospaceOrMathRun(r, options?.styleCtx) ||
+      (!options?.allowHyperlink && isExternalHyperlinkRun(r))
     ) {
+      flushSegment();
       continue;
     }
+
     for (let i = 0; i < r.childNodes.length; i++) {
       const child = r.childNodes[i];
       if (child.nodeType !== 1) continue;
       const el = child as Element;
       if (el.namespaceURI !== W_NS) continue;
       if (el.localName === "tab" || el.localName === "br" || el.localName === "cr") {
-        hitStopMarker = true;
-        break;
+        flushSegment();
+        continue;
       }
       if (el.localName === "t") {
-        tNodes.push(el);
+        currentSeg.push(el);
       }
     }
   }
-  if (tNodes.length === 0) return false;
-
-  const rawTexts = tNodes.map((t) => t.textContent ?? "");
-  const fullText = rawTexts.join("");
-  const match = ARABIC_BAB_PREFIX_RE.exec(fullText);
-  if (!match) return false;
-
-  const lead = match[1];
-  const babWord = match[2];
-  const gap = match[3];
-  const numStr = match[4];
-  const afterDigits = match[5] ?? "";
-
-  if (/^\.\d/.test(afterDigits)) return false;
-  if (PROSE_BAB_CONTINUATION_RE.test(afterDigits)) return false;
-
-  const roman = integerToUpperRoman(Number(numStr));
-  if (!roman) return false;
-
-  const babStart = lead.length;
-  const babEnd = babStart + babWord.length;
-  const digitStart = babEnd + gap.length;
-  const digitEnd = digitStart + numStr.length;
-
-  const slots: Array<{ nodeIdx: number; ch: string }> = [];
-  for (let nIdx = 0; nIdx < rawTexts.length; nIdx++) {
-    for (const ch of rawTexts[nIdx]) {
-      slots.push({ nodeIdx: nIdx, ch });
-    }
-  }
-  if (slots.length !== fullText.length || digitEnd > slots.length) return false;
-
-  const outBuffers = rawTexts.map(() => "");
-  for (let i = 0; i < slots.length; i++) {
-    if (i === digitStart) {
-      outBuffers[slots[i].nodeIdx] += roman;
-    } else if (i > digitStart && i < digitEnd) {
-      continue;
-    } else if (
-      options?.enforceUppercaseBab &&
-      i >= babStart &&
-      i < babEnd
-    ) {
-      outBuffers[slots[i].nodeIdx] += slots[i].ch.toUpperCase();
-    } else {
-      outBuffers[slots[i].nodeIdx] += slots[i].ch;
-    }
-  }
+  flushSegment();
 
   let changed = false;
-  for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
-    if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
-      tNodes[nIdx].textContent = outBuffers[nIdx];
-      ensureXmlSpacePreserve(tNodes[nIdx]);
+  for (const tNodes of segments) {
+    if (tNodes.length === 0) continue;
+    const rawTexts = tNodes.map((t) => t.textContent ?? "");
+    const segText = rawTexts.join("");
+    if (!/\bbab\b/i.test(segText)) continue;
+
+    ARABIC_BAB_REF_RE.lastIndex = 0;
+    const replacements: Array<{
+      babStart: number;
+      babEnd: number;
+      d1Start: number;
+      d1End: number;
+      roman1: string;
+      d2Start?: number;
+      d2End?: number;
+      roman2?: string;
+    }> = [];
+
+    let m: RegExpExecArray | null;
+    while ((m = ARABIC_BAB_REF_RE.exec(segText)) !== null) {
+      const babWord = m[1];
+      const gap = m[2];
+      const num1Str = m[3];
+      const roman1 = integerToUpperRoman(Number(num1Str));
+      if (!roman1) continue;
+
+      const babStart = m.index;
+      const babEnd = babStart + babWord.length;
+      const d1Start = babEnd + gap.length;
+      const d1End = d1Start + num1Str.length;
+
+      const dashStr = m[4];
+      const num2Str = m[5];
+      if (dashStr !== undefined && num2Str !== undefined) {
+        const roman2 = integerToUpperRoman(Number(num2Str));
+        if (!roman2) continue;
+        const d2Start = d1End + dashStr.length;
+        const d2End = d2Start + num2Str.length;
+        replacements.push({ babStart, babEnd, d1Start, d1End, roman1, d2Start, d2End, roman2 });
+      } else {
+        replacements.push({ babStart, babEnd, d1Start, d1End, roman1 });
+      }
+    }
+
+    if (replacements.length === 0) continue;
+
+    const slots: Array<{ nodeIdx: number; ch: string }> = [];
+    for (let nIdx = 0; nIdx < rawTexts.length; nIdx++) {
+      const txt = rawTexts[nIdx];
+      for (let cIdx = 0; cIdx < txt.length; cIdx++) {
+        slots.push({ nodeIdx: nIdx, ch: txt[cIdx] });
+      }
+    }
+    if (slots.length !== segText.length) continue;
+
+    const outBuffers = rawTexts.map(() => "");
+    let rIdx = 0;
+    let rep = replacements[0] ?? null;
+
+    for (let i = 0; i < slots.length; i++) {
+      while (rep && i >= (rep.d2End ?? rep.d1End)) {
+        rIdx++;
+        rep = replacements[rIdx] ?? null;
+      }
+      if (rep) {
+        if (i === rep.d1Start) {
+          outBuffers[slots[i].nodeIdx] += rep.roman1;
+          continue;
+        }
+        if (i > rep.d1Start && i < rep.d1End) {
+          continue;
+        }
+        if (rep.d2Start !== undefined && rep.d2End !== undefined && rep.roman2) {
+          if (i === rep.d2Start) {
+            outBuffers[slots[i].nodeIdx] += rep.roman2;
+            continue;
+          }
+          if (i > rep.d2Start && i < rep.d2End) {
+            continue;
+          }
+        }
+        if (options?.enforceUppercaseBab && i >= rep.babStart && i < rep.babEnd) {
+          outBuffers[slots[i].nodeIdx] += slots[i].ch.toUpperCase();
+          continue;
+        }
+      }
+      outBuffers[slots[i].nodeIdx] += slots[i].ch;
+    }
+
+    for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
+      if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
+        tNodes[nIdx].textContent = outBuffers[nIdx];
+        if (outBuffers[nIdx].length > 0) {
+          ensureXmlSpacePreserve(tNodes[nIdx]);
+        }
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
+function normalizeArabicBabToRomanInTable(
+  tbl: Element,
+  styleCtx: ResolvedStyleContext
+): boolean {
+  let changed = false;
+  const ps = tbl.getElementsByTagNameNS(W_NS, "p");
+  for (let i = 0; i < ps.length; i++) {
+    const cp = ps[i];
+    const cpPPr = findDirectChild(cp, "pPr");
+    const cpStyleVal =
+      getWAttr(cpPPr ? findDirectChild(cpPPr, "pStyle") : null, "val") ?? "";
+    if (getParagraphDominantMonospaceFont(cp, cpPPr, cpStyleVal, styleCtx) !== null) {
+      continue;
+    }
+    if (
+      normalizeArabicBabToRomanInRuns(cp, {
+        allowHyperlink: true,
+        styleCtx,
+      })
+    ) {
       changed = true;
     }
   }
@@ -5578,11 +5714,20 @@ export async function auditDocx(
 function normalizeHeaderFooterXml(
   xmlDoc: Document,
   font: string,
-  sizeHalfPt?: number
+  sizeHalfPt?: number,
+  markBeginFieldsDirty = false
 ): void {
   const ps = xmlDoc.getElementsByTagNameNS(W_NS, "p");
   for (let i = 0; i < ps.length; i++) {
     const p = ps[i];
+    if (markBeginFieldsDirty) {
+      const flds = p.getElementsByTagNameNS(W_NS, "fldChar");
+      for (let fIdx = 0; fIdx < flds.length; fIdx++) {
+        if (getWAttr(flds[fIdx], "fldCharType") === "begin") {
+          setWAttr(flds[fIdx], "dirty", "true");
+        }
+      }
+    }
     const pPr = findDirectChild(p, "pPr");
     const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
     if (pPrRPr) {
@@ -6303,6 +6448,11 @@ export async function autoFixDocx(
     }
 
     if (blk.role === "cover-table" || blk.role === "layout-table") {
+      if (blk.role === "layout-table" && shouldConvertArabicBabToRoman) {
+        if (normalizeArabicBabToRomanInTable(el, styleCtx) && isAiMode) {
+          aiNumberingFixCount++;
+        }
+      }
       if (autoCorrect) {
         let prevNonEmptyRole: BlockRole | undefined;
         for (let k = bIdx - 1; k >= 0; k--) {
@@ -6322,6 +6472,11 @@ export async function autoFixDocx(
     }
 
     if (blk.role === "table") {
+      if (shouldConvertArabicBabToRoman) {
+        if (normalizeArabicBabToRomanInTable(el, styleCtx) && isAiMode) {
+          aiNumberingFixCount++;
+        }
+      }
       if (autoCorrect) {
         let prevNonEmptyRole: BlockRole | undefined;
         for (let k = bIdx - 1; k >= 0; k--) {
@@ -6571,6 +6726,40 @@ export async function autoFixDocx(
         }
       }
     }
+
+    if (shouldConvertArabicBabToRoman) {
+      const isBabConvertibleRole =
+        blk.role !== "cover" &&
+        blk.role !== "signature" &&
+        blk.role !== "bibliography" &&
+        blk.role !== "paper-header" &&
+        blk.role !== "title-repeat" &&
+        specialRole !== "code" &&
+        specialRole !== "cover" &&
+        specialRole !== "bibliography" &&
+        getParagraphDominantMonospaceFont(
+          el,
+          findDirectChild(el, "pPr"),
+          blk.pStyleVal,
+          styleCtx
+        ) === null;
+      if (isBabConvertibleRole) {
+        const allowLinkInPara =
+          blk.role === "toc" ||
+          blk.role === "toc-entry" ||
+          blk.role === "toc-heading" ||
+          blk.role === "h1";
+        if (
+          normalizeArabicBabToRomanInRuns(el, {
+            allowHyperlink: allowLinkInPara,
+            styleCtx,
+          }) &&
+          isAiMode
+        ) {
+          aiNumberingFixCount++;
+        }
+      }
+    }
     const txt = getParagraphText(el);
 
     // A. Halaman Cover (pertahankan w:spacing vertikal & w:b asli pada nama/NIM/institusi)
@@ -6700,13 +6889,6 @@ export async function autoFixDocx(
     // D. Daftar Isi (TOC)
     if (blk.role === "toc" || blk.role === "toc-entry") {
       if (!autoCorrect) continue;
-      if (
-        shouldConvertArabicBabToRoman &&
-        normalizeArabicBabToRomanInRuns(el, { allowHyperlink: true }) &&
-        isAiMode
-      ) {
-        aiNumberingFixCount++;
-      }
       const tocLeftTwip = computeTocLeftTwip(rawTxtBeforeTrim, preTrimLeftTwip);
       const tocRightTabTwip =
         sectionPrintableTwip[blk.sectionIndex] ?? getContentWidthTwip(rule);
@@ -6850,15 +7032,6 @@ export async function autoFixDocx(
         continue;
       }
 
-      if (
-        blk.role === "h1" &&
-        shouldConvertArabicBabToRoman &&
-        normalizeArabicBabToRomanInRuns(el, { allowHyperlink: true }) &&
-        isAiMode
-      ) {
-        aiNumberingFixCount++;
-      }
-
       inCompactFrontMatterSheet =
         /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN.*)?)\b/i.test(
           txt.trim()
@@ -6991,15 +7164,16 @@ export async function autoFixDocx(
         uppercaseParagraphText(el);
       }
 
+      const preserveH1Italics = !isApaCap && hasPartialInlineItalic(el);
       if (stylesDoc) {
-        clearRunStyleOverrides(el);
+        clearRunStyleOverrides(el, { preserveExplicitItalic: preserveH1Italics });
       } else {
         applyRunFormatting(doc, el, {
           font,
           sizeHalfPt: h1HalfPt,
           color: h1Color,
           bold: h1Bold,
-          italic: false,
+          ...(preserveH1Italics ? {} : { italic: false }),
           caps: Boolean(rule.headings.h1Uppercase),
         });
       }
@@ -7115,15 +7289,16 @@ export async function autoFixDocx(
       const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", String(hNum - 1));
 
+      const preserveSubItalics = !isItalic && hasPartialInlineItalic(el);
       if (stylesDoc) {
-        clearRunStyleOverrides(el);
+        clearRunStyleOverrides(el, { preserveExplicitItalic: preserveSubItalics });
       } else {
         applyRunFormatting(doc, el, {
           font,
           sizeHalfPt: headingSize,
           color: "000000",
           bold: isBold,
-          italic: isItalic,
+          ...(preserveSubItalics ? {} : { italic: isItalic }),
           caps: false,
         });
       }
@@ -7210,11 +7385,13 @@ export async function autoFixDocx(
           sizeHalfPt: captionHalfPt,
           color: "000000",
           bold: false,
-          italic: false,
+          ...(isApaCap ? { italic: false } : {}),
           caps: false,
         });
         if (/^Sumber\s*:/i.test(txt)) {
-          applyPrefixItalicFormatting(doc, el, /^Sumber\s*:/i);
+          applyPrefixItalicFormatting(doc, el, /^Sumber\s*:/i, {
+            preserveExistingItalics: !isApaCap,
+          });
         }
         continue;
       }
@@ -7243,7 +7420,7 @@ export async function autoFixDocx(
         sizeHalfPt: captionHalfPt,
         color: "000000",
         bold: true,
-        italic: false,
+        ...(isApaCap ? { italic: false } : {}),
         caps: false,
       });
       continue;
@@ -7534,7 +7711,12 @@ export async function autoFixDocx(
         if (!part) continue;
         const hfDoc = parser.parseFromString(await part.async("text"), "application/xml");
         if (hfDoc.getElementsByTagName("parsererror").length === 0) {
-          normalizeHeaderFooterXml(hfDoc, font, pnHalfPt);
+          normalizeHeaderFooterXml(
+            hfDoc,
+            font,
+            pnHalfPt,
+            /^word\/footer\d*\.xml$/i.test(name)
+          );
           zip.file(name, serializer.serializeToString(hfDoc), {
             createFolders: false,
           });

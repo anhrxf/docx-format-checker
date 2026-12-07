@@ -7233,9 +7233,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:r><w:t>12.3 Evaluasi Akhir</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>86</w:t></w:r></w:p>` +
           `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>` +
           `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>` +
-          `<w:p><w:r><w:t>Bab 1 membahas tentang penelitian dan juga merujuk BAB 12 sebagai penutup.</w:t></w:r></w:p>` +
-          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>-- BAB 1 SQL comment must remain untouched</w:t></w:r></w:p>` +
-          `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>BAB 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BAB 12</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+          `<w:p><w:r><w:t>Bab 1 membahas </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Bab </w:t></w:r><w:r><w:t>2–6</w:t></w:r><w:r><w:t> dan Bab 7-8, sedangkan Bab 9.1, Bab 9.2–9.3, dan Bab 10.1–10.3 dalam 12 bab tidak berubah serta merujuk BAB 12.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>-- BAB 1 SQL comment and Bab 2–6 must remain untouched</w:t></w:r></w:p>` +
+          `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>BAB 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Bab </w:t></w:r><w:r><w:t>2–6</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BAB 12 &amp; Bab 9.1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
           `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB </w:t></w:r><w:r><w:t>12</w:t></w:r><w:r><w:t> PENUTUP</w:t></w:r></w:p>` +
           `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>12.3 Evaluasi Akhir</w:t></w:r></w:p>` +
           `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>Ringkasan akhir.</w:t></w:r></w:p>` +
@@ -7256,7 +7256,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         const rfBody = rfDoc.getElementsByTagNameNS(W_NS, "body")[0];
         const rfPs = directChildren(rfBody, "p").map((p) => getParaText(p));
 
-        // 1. Headings + static TOC BAB 1..12 -> BAB I..XII while sub-chapters, prose, code, and table cells stay untouched
+        // 1. Headings, TOC, inline body (incl. split-run ranges), and table cells convert cleanly while sub-chapters, '12 bab', and SQL stay untouched
         assert.ok(rfPs.includes("BAB I PENDAHULUAN"), `${mode}: BAB 1 heading must convert to BAB I PENDAHULUAN`);
         assert.ok(rfPs.includes("BAB XII PENUTUP"), `${mode}: split-run BAB 12 heading must convert to BAB XII PENUTUP`);
         assert.ok(rfPs.some((t) => /^BAB I(?:\s+2|\s*)$/.test(t) || t === "BAB I2"), `${mode}: TOC 'BAB 1' + tab + '2' must convert to BAB I without eating page '2': ${JSON.stringify(rfPs)}`);
@@ -7264,16 +7264,20 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         assert.ok(rfPs.includes("1.1 Latar Belakang"), `${mode}: sub-chapter 1.1 must stay untouched`);
         assert.ok(rfPs.includes("12.3 Evaluasi Akhir"), `${mode}: sub-chapter 12.3 must stay untouched`);
         assert.ok(
-          rfPs.includes("Bab 1 membahas tentang penelitian dan juga merujuk BAB 12 sebagai penutup."),
-          `${mode}: prose references starting with Bab 1 or citing BAB 12 must NEVER be modified`
+          rfPs.includes("Bab I membahas Bab II–VI dan Bab VII-VIII, sedangkan Bab 9.1, Bab 9.2–9.3, dan Bab 10.1–10.3 dalam 12 bab tidak berubah serta merujuk BAB XII."),
+          `${mode}: inline Bab 1 / split Bab 2–6 / Bab 7-8 / BAB 12 must convert with original case/dash while keeping Bab 9.1/9.2–9.3/10.1–10.3 and '12 bab' untouched; got ${JSON.stringify(rfPs)}`
         );
         assert.ok(
-          rfPs.includes("-- BAB 1 SQL comment must remain untouched"),
+          rfPs.includes("-- BAB 1 SQL comment and Bab 2–6 must remain untouched"),
           `${mode}: SQL code block must NEVER be modified`
         );
         const rfTbl = rfDoc.getElementsByTagNameNS(W_NS, "tbl")[0];
         const tblCellTexts = Array.from(rfTbl.getElementsByTagNameNS(W_NS, "tc")).map((tc) => getParaText(directChild(tc, "p")));
-        assert.deepEqual(tblCellTexts, ["BAB 1", "BAB 12"], `${mode}: table cells must NEVER be modified`);
+        assert.deepEqual(
+          tblCellTexts,
+          ["BAB I", "Bab II–VI", "BAB XII & Bab 9.1"],
+          `${mode}: table cells (including split-run ranges) must convert BAB 1/Bab 2–6/BAB 12 while keeping Bab 9.1 untouched; got ${JSON.stringify(tblCellTexts)}`
+        );
 
         // Verify exact <w:tab/> separation remained intact on TOC BAB I -> page 2
         const tocBab1Node = directChildren(rfBody, "p").find((p) => {
@@ -7288,8 +7292,11 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           continue;
         }
 
-        // 2. Front-matter Roman footer XML + Cover pgNumType (fmt=lowerRoman, start=1, titlePg) + Landscape decimal continuity
+        // 2. Front-matter Roman footer XML + w:dirty="true" + settings updateFields + Cover pgNumType + Landscape decimal continuity
         assert.equal(rfSectPrs.length, 4, `${mode}: Expected 4 sections (Cover, Front, Body portrait, Landscape), got ${rfSectPrs.length}`);
+
+        const rfSettingsText = await rfZip.file("word/settings.xml")?.async("text");
+        assert.ok(rfSettingsText && /<w:updateFields[^>]*w:val="true"/.test(rfSettingsText), `${mode}: word/settings.xml must set <w:updateFields w:val="true"/>`);
 
         const coverPnt = directChild(rfSectPrs[0], "pgNumType");
         assert.ok(directChild(rfSectPrs[0], "titlePg"), `${mode}: Cover must set <w:titlePg/>`);
@@ -7320,6 +7327,18 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           cachedTNodes.includes("ii"),
           `${mode}: Front-matter footer cached <w:t> must be 'ii' matching start='2'; got ${JSON.stringify(cachedTNodes)}`
         );
+        const frontBeginFld = Array.from(frontFtrDoc.getElementsByTagNameNS(W_NS, "fldChar")).find(
+          (fc) => attrW(fc, "fldCharType") === "begin"
+        );
+        assert.equal(attrW(frontBeginFld, "dirty"), "true", `${mode}: Front footer begin fldChar must set w:dirty="true"`);
+
+        const bodyFtrRef = directChild(rfSectPrs[2], "footerReference");
+        const bodyFtrTarget = rfRelMap.get(bodyFtrRef.getAttributeNS(R_NS, "id") ?? bodyFtrRef.getAttribute("r:id"));
+        const bodyFtrDoc = parser.parseFromString(await rfZip.file(`word/${bodyFtrTarget}`).async("text"), "application/xml");
+        const bodyBeginFld = Array.from(bodyFtrDoc.getElementsByTagNameNS(W_NS, "fldChar")).find(
+          (fc) => attrW(fc, "fldCharType") === "begin"
+        );
+        assert.equal(attrW(bodyBeginFld, "dirty"), "true", `${mode}: Body footer begin fldChar must set w:dirty="true"`);
 
         const bodyPnt = directChild(rfSectPrs[2], "pgNumType");
         assert.equal(attrW(bodyPnt, "fmt"), "decimal");
@@ -7328,6 +7347,100 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         const landPnt = directChild(rfSectPrs[3], "pgNumType");
         assert.equal(attrW(landPnt, "fmt"), "decimal", `${mode}: Landscape section must keep decimal numbering`);
         assert.equal(attrW(landPnt, "start"), null, `${mode}: Landscape continuation section must remain continuous (no start reset)`);
+      }
+    }
+
+    // Case L: Existing Italic Protection & Skipping Fully-Italicized Captions/Paragraphs during AI EYD Formatting
+    {
+      const italicProtZip = new JSZip();
+      italicProtZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      italicProtZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      italicProtZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+      );
+      italicProtZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t xml:space="preserve">Proses </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>cutting</w:t></w:r><w:r><w:t xml:space="preserve"> dipantau lewat dashboard operator.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Software quality assurance menjadi komponen penting pada machine learning.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t xml:space="preserve">Tabel 4.1 Jadwal proses </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>cutting</w:t></w:r><w:r><w:t xml:space="preserve"> harian CNC.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Gambar 2.1 Ilustrasi sistem cutting dan dashboard otomatis.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Tabel 5.2 Rekap workflow monitoring produksi.</w:t></w:r></w:p>` +
+          `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+          `</w:body></w:document>`
+      );
+
+      const ipFile = new File([await italicProtZip.generateAsync({ type: "nodebuffer" })], "italic-protection.docx", { type: DOCX_MIME });
+      const fixedIpBlob = await autoFixDocx(ipFile, idSkripsiRule, {
+        mode: "ai",
+        aiAnalysis: {
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 0,
+          roleSuggestions: [],
+          source: "ai",
+          paragraphDecisions: [
+            { index: 1, role: "body", italicTerms: ["cutting", "dashboard"] },
+            { index: 2, role: "body", italicTerms: ["software quality assurance", "machine learning"] },
+            { index: 3, role: "caption", italicTerms: ["cutting"] },
+            { index: 4, role: "caption", italicTerms: ["cutting", "dashboard"] },
+            { index: 5, role: "caption", italicTerms: ["workflow", "monitoring"] },
+          ],
+        },
+      });
+      const ipZip = await JSZip.loadAsync(await fixedIpBlob.arrayBuffer());
+      const ipDoc = parser.parseFromString(await ipZip.file("word/document.xml").async("text"), "application/xml");
+      const ipPs = directChildren(ipDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+
+      const isRunItalicOn = (r) => {
+        const iEl = directChild(directChild(r, "rPr"), "i");
+        return Boolean(iEl && attrW(iEl, "val") !== "0" && attrW(iEl, "val") !== "false");
+      };
+
+      // Body with existing italic 'cutting' keeps <w:i/> on 'cutting' AND italicizes 'dashboard'
+      const bodyCuttingP = ipPs.find((p) => getParaText(p).includes("dipantau lewat dashboard"));
+      assert.ok(bodyCuttingP, "Body paragraph with existing italic 'cutting' missing");
+      const bodyCuttingRuns = directChildren(bodyCuttingP, "r");
+      assert.ok(
+        bodyCuttingRuns.some((r) => getParaText(r) === "cutting" && isRunItalicOn(r)),
+        `Pre-existing italic run 'cutting' must NEVER be stripped in body: ${JSON.stringify(bodyCuttingRuns.map((r) => [getParaText(r), isRunItalicOn(r)]))}`
+      );
+      assert.ok(
+        bodyCuttingRuns.some((r) => getParaText(r).trim() === "dashboard" && isRunItalicOn(r)),
+        "Unitalicized AI foreign term 'dashboard' must still be italicized"
+      );
+
+      // Fully italicized body paragraph must keep a single <w:i/> run without splitting
+      const fullItalicBodyP = ipPs.find((p) => getParaText(p).includes("Software quality assurance"));
+      assert.ok(fullItalicBodyP);
+      const fullBodyRuns = directChildren(fullItalicBodyP, "r").filter((r) => getParaText(r).trim().length > 0);
+      assert.equal(fullBodyRuns.length, 1, `Fully-italicized body paragraph must NOT be split by EYD: got ${fullBodyRuns.length} runs`);
+      assert.equal(isRunItalicOn(fullBodyRuns[0]), true, "Fully-italicized body paragraph must stay italic");
+
+      // Caption with pre-existing italic 'cutting' must NOT lose <w:i/> on 'cutting'
+      const capCuttingP = ipPs.find((p) => getParaText(p).startsWith("Tabel 4.1"));
+      assert.ok(capCuttingP);
+      const capCuttingRuns = directChildren(capCuttingP, "r");
+      assert.ok(
+        capCuttingRuns.some((r) => getParaText(r) === "cutting" && isRunItalicOn(r)),
+        `Pre-existing italic run 'cutting' inside caption Tabel 4.1 must NOT be stripped: ${JSON.stringify(capCuttingRuns.map((r) => [getParaText(r), isRunItalicOn(r)]))}`
+      );
+
+      // Already fully-italicized Gambar & Tabel captions must NOT be stripped or split by EYD
+      for (const prefix of ["Gambar 2.1", "Tabel 5.2"]) {
+        const capFullP = ipPs.find((p) => getParaText(p).startsWith(prefix));
+        assert.ok(capFullP, `Missing fully-italicized caption ${prefix}`);
+        const runs = directChildren(capFullP, "r").filter((r) => getParaText(r).trim().length > 0);
+        assert.equal(runs.length, 1, `Already fully-italicized caption '${prefix}' must skip EYD run-splitting; got ${runs.length} runs`);
+        assert.equal(isRunItalicOn(runs[0]), true, `Already fully-italicized caption '${prefix}' must keep <w:i/> intact`);
       }
     }
   }
