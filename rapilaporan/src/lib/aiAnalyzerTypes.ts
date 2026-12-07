@@ -226,11 +226,14 @@ export function buildAiStatusPillSummary(
     if (isPartialBatches) {
       return "sebagian batch tidak selesai";
     }
-    if (/503|padat|overload|unavailable/i.test(reason)) {
+    if (!hasBatchCounts && /503|padat|overload|unavailable/i.test(reason)) {
       return "sebagian batch server padat";
     }
-    if (/timeout/i.test(reason)) {
+    if (!hasBatchCounts && /timeout/i.test(reason)) {
       return "sebagian batch timeout";
+    }
+    if (hasBatchCounts && !isPartialBatches && /(?:503|padat|overload|unavailable|timeout)/i.test(reason)) {
+      return "";
     }
     return /429|kuota|quota/i.test(reason) ? "" : reason;
   })();

@@ -4,10 +4,10 @@ import type { NextConfig } from "next";
 
 // Muat fallback dari ../.env jika proyek dijalankan dari subdirektori rapilaporan/
 function loadParentEnvFallback() {
-  if (process.env.GEMINI_API_KEY) return;
   const parentEnv = path.resolve(process.cwd(), "../.env");
   if (!fs.existsSync(parentEnv)) return;
-  for (const rawLine of fs.readFileSync(parentEnv, "utf8").split(/\r?\n/)) {
+  const rawContent = fs.readFileSync(parentEnv, "utf8").replace(/^\uFEFF/, "");
+  for (const rawLine of rawContent.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const eq = line.indexOf("=");

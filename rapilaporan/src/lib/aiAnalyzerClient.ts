@@ -42,8 +42,11 @@ const PASS2_CONCURRENCY = 1;
 const PASS2_BATCH_GAP_MS = 350;
 const PASS2_LARGE_DOC_GAP_MS = 2_000;
 const QUOTA_COOLDOWN_MS = 15_000;
+const OVERLOAD_COOLDOWN_MS = 8_000;
 const MAX_QUOTA_COOLDOWNS = 2;
+const MAX_OVERLOAD_COOLDOWNS = 2;
 const CLIENT_TRANSIENT_RETRY_DELAY_MS = 1_200;
+const CLIENT_OVERLOAD_RETRY_DELAYS_MS = [1_200, 2_500] as const;
 const FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 const CODE_STYLE_OR_MONO_RE = /code|source|listing|preformatted|verbatim/i;
@@ -371,6 +374,7 @@ async function extractHttpErrorMeta(res: Response): Promise<{
   reason: string;
   isConfigOrAuthError: boolean;
   isQuotaWall: boolean;
+  isTransientOverload: boolean;
   exhaustedModels: string[];
 }> {
   let serverReason = "";
@@ -418,7 +422,19 @@ async function extractHttpErrorMeta(res: Response): Promise<{
           : res.status === 404
             ? "Endpoint AI 404 / tidak ditemukan"
             : `HTTP ${res.status}`);
-  return { reason, isConfigOrAuthError, isQuotaWall, exhaustedModels };
+  const isTransientOverload =
+    !isConfigOrAuthError &&
+    !isQuotaWall &&
+    (res.status === 503 ||
+      res.status === 504 ||
+      /(?:503|504|padat|overload|unavailable|timeout)/i.test(reason));
+  return {
+    reason,
+    isConfigOrAuthError,
+    isQuotaWall,
+    isTransientOverload,
+    exhaustedModels,
+  };
 }
 
 function buildAdaptiveBatches(
@@ -466,6 +482,44 @@ function mergeExhaustedModels(
   }
 }
 
+async function classifyTransientResponseRetry(
+  res: Response
+): Promise<{ retryable: boolean; isOverload: boolean }> {
+  if (res.status !== 429 && res.status !== 503 && res.status !== 502) {
+    return { retryable: false, isOverload: false };
+  }
+  try {
+    const errClone = (await res.clone().json()) as {
+      error?: string;
+      reason?: string;
+      exhaustedModels?: unknown[];
+    };
+    if (errClone?.error === "AI_NOT_CONFIGURED") {
+      return { retryable: false, isOverload: false };
+    }
+    if (res.status === 429) {
+      const exhausted =
+        Array.isArray(errClone?.exhaustedModels) &&
+        errClone.exhaustedModels.length > 0;
+      return { retryable: !exhausted, isOverload: false };
+    }
+    if (res.status === 503) {
+      return { retryable: true, isOverload: true };
+    }
+    const reasonText =
+      typeof errClone?.reason === "string" ? errClone.reason : "";
+    const isOverloadReason = /(?:503|padat|overload|unavailable)/i.test(
+      reasonText
+    );
+    return { retryable: isOverloadReason, isOverload: isOverloadReason };
+  } catch {
+    return {
+      retryable: res.status === 429 || res.status === 503,
+      isOverload: res.status === 503,
+    };
+  }
+}
+
 async function postAiAnalyzeWithRetry(
   payload: Record<string, unknown>
 ): Promise<Response> {
@@ -474,35 +528,21 @@ async function postAiAnalyzeWithRetry(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (res.status === 429 || res.status === 503) {
-    let shouldRetry = res.status === 429;
-    try {
-      const errClone = (await res.clone().json()) as {
-        error?: string;
-        exhaustedModels?: unknown[];
-      };
-      if (res.status === 503) {
-        shouldRetry = errClone?.error !== "AI_NOT_CONFIGURED";
-      } else if (
-        Array.isArray(errClone?.exhaustedModels) &&
-        errClone.exhaustedModels.length > 0
-      ) {
-        // Server sudah menghabiskan rantai fallback/retry 429; jangan tembak server lagi dengan 429 berulang.
-        shouldRetry = false;
-      }
-    } catch {
-      shouldRetry = true;
-    }
-    if (shouldRetry) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, CLIENT_TRANSIENT_RETRY_DELAY_MS)
-      );
-      res = await fetch("/api/ai-analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-    }
+  let retryAttempt = 0;
+  while (retryAttempt < CLIENT_OVERLOAD_RETRY_DELAYS_MS.length) {
+    const { retryable, isOverload } = await classifyTransientResponseRetry(res);
+    if (!retryable) break;
+    if (!isOverload && retryAttempt >= 1) break;
+    const waitMs = isOverload
+      ? CLIENT_OVERLOAD_RETRY_DELAYS_MS[retryAttempt]
+      : CLIENT_TRANSIENT_RETRY_DELAY_MS;
+    retryAttempt++;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    res = await fetch("/api/ai-analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
   }
   return res;
 }
@@ -723,7 +763,9 @@ export async function analyzeDocumentWithAi(
     const exhaustedModels = new Set<string>();
     let preferredKeyIndex: number | undefined;
     const cooldownMs = options?.cooldownMs ?? QUOTA_COOLDOWN_MS;
+    const overloadCooldownMs = Math.min(cooldownMs, OVERLOAD_COOLDOWN_MS);
     let quotaCooldownsUsed = 0;
+    let overloadCooldownsUsed = 0;
     const estimatedLiteBatches = Math.max(
       1,
       Math.ceil(pass2Inputs.length / MAX_LITE_BATCH_PARAGRAPHS)
@@ -740,7 +782,7 @@ export async function analyzeDocumentWithAi(
         });
 
         let pass1Res: Response | undefined;
-        for (let p1Try = 0; p1Try < 2; p1Try++) {
+        for (let p1Try = 0; p1Try < 3; p1Try++) {
           try {
             pass1Res = await postAiAnalyzeWithRetry({
               mode: "pass1-map",
@@ -776,6 +818,25 @@ export async function analyzeDocumentWithAi(
               phase: "mapping",
             });
             continue;
+          }
+          if (!pass1Res.ok && overloadCooldownsUsed < MAX_OVERLOAD_COOLDOWNS) {
+            const { isOverload } = await classifyTransientResponseRetry(pass1Res);
+            if (isOverload || pass1Res.status === 504) {
+              overloadCooldownsUsed++;
+              await waitForQuotaCooldown(
+                overloadCooldownMs,
+                0,
+                estimatedLiteBatches,
+                onProgress,
+                "Server AI padat — menunggu jeda singkat"
+              );
+              onProgress?.({
+                currentBatch: 0,
+                totalBatches: estimatedLiteBatches,
+                phase: "mapping",
+              });
+              continue;
+            }
           }
           break;
         }
@@ -854,7 +915,8 @@ export async function analyzeDocumentWithAi(
     const batchOutcomes: Array<BatchOutcome | undefined> = new Array(
       batches.length
     );
-    const failedBatchReasons: string[] = [];
+    const failedBatchReasonsByIdx = new Map<number, string>();
+    const failedTransientIndices: number[] = [];
     let stopRemainingBatches = false;
     let hitQuotaWallStop = false;
 
@@ -874,6 +936,7 @@ export async function analyzeDocumentWithAi(
           reason: string;
           isConfigOrAuthError: boolean;
           isQuotaWall: boolean;
+          isTransientOverload: boolean;
         }
     > => {
       try {
@@ -900,22 +963,65 @@ export async function analyzeDocumentWithAi(
             reason: meta.reason,
             isConfigOrAuthError: meta.isConfigOrAuthError,
             isQuotaWall: meta.isQuotaWall,
+            isTransientOverload: meta.isTransientOverload,
           };
         }
         const json = (await res.json()) as Record<string, unknown>;
         mergeExhaustedModels(exhaustedModels, json?.exhaustedModels);
         return { ok: true, json };
       } catch (err) {
+        const isTimeout =
+          err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError");
         return {
           ok: false,
-          reason:
-            err instanceof Error &&
-            (err.name === "TimeoutError" || err.name === "AbortError")
-              ? "Timeout"
-              : "Server API AI tidak terjangkau",
+          reason: isTimeout ? "Timeout" : "Server API AI tidak terjangkau",
           isConfigOrAuthError: false,
           isQuotaWall: false,
+          isTransientOverload: isTimeout,
         };
+      }
+    };
+
+    const recordBatchOutcome = (
+      batchIdx: number,
+      json: Record<string, unknown>
+    ) => {
+      const allowedIndices = new Set(batches[batchIdx].map((p) => p.index));
+      const clean = sanitizeRawAiResponse(
+        json,
+        allowedIndices,
+        originalTextByIndex
+      );
+      const batchRequested = readJsonModelField(json, "requestedModel");
+      const batchModelUsed = readJsonModelField(json, "modelUsed");
+      const batchWinningModel =
+        readJsonModelField(json, "winningModel") ?? batchModelUsed;
+      const batchFallbackReason = readJsonModelField(json, "fallbackReason");
+
+      batchOutcomes[batchIdx] = {
+        requestedModel: batchRequested,
+        modelUsed: batchModelUsed,
+        winningModel: batchWinningModel,
+        fallbackOccurred: json?.fallbackOccurred === true,
+        fallbackReason: batchFallbackReason,
+        clean,
+      };
+      failedBatchReasonsByIdx.delete(batchIdx);
+
+      if (!requestedModel && batchRequested) {
+        requestedModel = batchRequested;
+      }
+      if (
+        typeof json?.activeKeyIndex === "number" &&
+        Number.isInteger(json.activeKeyIndex) &&
+        json.activeKeyIndex >= 0
+      ) {
+        preferredKeyIndex = json.activeKeyIndex;
+      }
+      if (batchWinningModel) {
+        winningModel = batchWinningModel;
+        pass2PreferredModel = batchWinningModel;
       }
     };
 
@@ -938,8 +1044,6 @@ export async function analyzeDocumentWithAi(
       }
 
       const batch = batches[idx];
-      const allowedIndices = new Set(batch.map((p) => p.index));
-
       let result = await executeBatchRequest(batch, pass2PreferredModel);
 
       // Jika batch gagal pada model non-lite dan -lite belum terkena 429/diuji,
@@ -976,6 +1080,7 @@ export async function analyzeDocumentWithAi(
                 : `${result.reason} | ${liteRetryResult.reason}`,
             isConfigOrAuthError: liteRetryResult.isConfigOrAuthError,
             isQuotaWall: liteRetryResult.isQuotaWall,
+            isTransientOverload: liteRetryResult.isTransientOverload,
           };
         }
       }
@@ -1003,7 +1108,37 @@ export async function analyzeDocumentWithAi(
           continue;
         }
 
-        failedBatchReasons.push(result.reason);
+        if (
+          result.isTransientOverload &&
+          overloadCooldownsUsed < MAX_OVERLOAD_COOLDOWNS
+        ) {
+          overloadCooldownsUsed++;
+          await waitForQuotaCooldown(
+            overloadCooldownMs,
+            idx + 1,
+            batches.length,
+            onProgress,
+            "Server AI padat — menunggu jeda singkat"
+          );
+          justFinishedCooldown = true;
+          onProgress?.({
+            currentBatch: idx + 1,
+            totalBatches: batches.length,
+            phase: "auditing",
+            message: `Mengulang batch ${idx + 1}/${batches.length}...`,
+          });
+          idx--;
+          continue;
+        }
+
+        failedBatchReasonsByIdx.set(idx, result.reason);
+        if (
+          result.isTransientOverload &&
+          !result.isConfigOrAuthError &&
+          !result.isQuotaWall
+        ) {
+          failedTransientIndices.push(idx);
+        }
         if (result.isConfigOrAuthError || result.isQuotaWall) {
           if (result.isQuotaWall) hitQuotaWallStop = true;
           stopRemainingBatches = true;
@@ -1021,41 +1156,7 @@ export async function analyzeDocumentWithAi(
         continue;
       }
 
-      const json = result.json;
-      const clean = sanitizeRawAiResponse(
-        json,
-        allowedIndices,
-        originalTextByIndex
-      );
-      const batchRequested = readJsonModelField(json, "requestedModel");
-      const batchModelUsed = readJsonModelField(json, "modelUsed");
-      const batchWinningModel =
-        readJsonModelField(json, "winningModel") ?? batchModelUsed;
-      const batchFallbackReason = readJsonModelField(json, "fallbackReason");
-
-      batchOutcomes[idx] = {
-        requestedModel: batchRequested,
-        modelUsed: batchModelUsed,
-        winningModel: batchWinningModel,
-        fallbackOccurred: json?.fallbackOccurred === true,
-        fallbackReason: batchFallbackReason,
-        clean,
-      };
-
-      if (!requestedModel && batchRequested) {
-        requestedModel = batchRequested;
-      }
-      if (
-        typeof json?.activeKeyIndex === "number" &&
-        Number.isInteger(json.activeKeyIndex) &&
-        json.activeKeyIndex >= 0
-      ) {
-        preferredKeyIndex = json.activeKeyIndex;
-      }
-      if (batchWinningModel) {
-        winningModel = batchWinningModel;
-        pass2PreferredModel = batchWinningModel;
-      }
+      recordBatchOutcome(idx, result.json);
 
       onProgress?.({
         currentBatch: idx + 1,
@@ -1064,6 +1165,50 @@ export async function analyzeDocumentWithAi(
       });
     }
 
+    // Pemulihan akhir untuk batch yang sempat gagal akibat 503/timeout (mis. 3/6 batch) agar temuan EYD/typo lengkap
+    if (
+      failedTransientIndices.length > 0 &&
+      !hitQuotaWallStop &&
+      !stopRemainingBatches
+    ) {
+      const recoveryDelayMs = Math.min(overloadCooldownMs, 5_000);
+      await waitForQuotaCooldown(
+        recoveryDelayMs,
+        failedTransientIndices[0] + 1,
+        batches.length,
+        onProgress,
+        "Memulihkan batch yang terdampak kepadatan server"
+      );
+      for (let rIdx = 0; rIdx < failedTransientIndices.length; rIdx++) {
+        const failedIdx = failedTransientIndices[rIdx];
+        if (rIdx > 0) {
+          await new Promise((resolve) => setTimeout(resolve, interBatchGapMs));
+        }
+        const retryResult = await executeBatchRequest(
+          batches[failedIdx],
+          pass2PreferredModel
+        );
+        if (retryResult.ok) {
+          recordBatchOutcome(failedIdx, retryResult.json);
+        } else {
+          failedBatchReasonsByIdx.set(failedIdx, retryResult.reason);
+          if (retryResult.isQuotaWall) {
+            hitQuotaWallStop = true;
+            break;
+          }
+          if (retryResult.isConfigOrAuthError) {
+            break;
+          }
+        }
+        onProgress?.({
+          currentBatch: failedIdx + 1,
+          totalBatches: batches.length,
+          phase: "auditing",
+        });
+      }
+    }
+
+    const failedBatchReasons = Array.from(failedBatchReasonsByIdx.values());
     const batchesTotal = batches.length;
     const batchesCompleted = batchOutcomes.filter(Boolean).length;
 

@@ -2748,6 +2748,74 @@ async function verifyHybridAiMode() {
     assert.ok(lite503Calls.every((u) => u.includes("gemini-3.5-flash-lite")), `Expected only lite calls, got ${JSON.stringify(lite503Calls)}`);
     assert.ok(Date.now() - lite503Start >= 1400, "Lite 503 retry must wait ~1500ms");
 
+    // gemini-3.5-flash-lite survives a 2x 503 burst (1500ms + 2500ms) on the same model, and persistent 503 preserves HTTP 503 status
+    let lite503BurstCalls = [];
+    globalThis.fetch = async (url) => {
+      lite503BurstCalls.push(String(url));
+      if (lite503BurstCalls.length <= 2) {
+        return new Response(
+          JSON.stringify({
+            error: { status: "UNAVAILABLE", message: "This model is currently experiencing high demand." },
+          }),
+          { status: 503 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      bab1StartIndex: null,
+                      paragraphDecisions: [{ index: 2, role: "body", italicTerms: [] }],
+                      editorialWarnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const resLite503Burst = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.15b" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji ketahanan 503 dua kali.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resLite503Burst.status, 200);
+    assert.equal(lite503BurstCalls.length, 3, `Expected 2 retries (3 calls total) on lite 503 burst; got ${lite503BurstCalls.length}`);
+    assert.ok(lite503BurstCalls.every((u) => u.includes("gemini-3.5-flash-lite")));
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: { status: "UNAVAILABLE", message: "High demand spike across models." },
+        }),
+        { status: 503 }
+      );
+    const resAll503Status = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.15c" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji status 503 penuh.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resAll503Status.status, 503, `Upstream 503 exhaustion must preserve HTTP 503 instead of 502; got ${resAll503Status.status}`);
+
     // 429 Quota short-circuit: NEVER retry 429 twice on same model in one loop, record in exhaustedModels, skip across requests, format concise reason without URL dumps
     let quota429Urls = [];
     // 1. Single retry on HTTP 429 for gemini-3.5-flash-lite using retryDelay/Retry-After -> recovers cleanly without exhausting
@@ -5565,6 +5633,23 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.equal(sameModel503Pill.label.includes("fallback dari"), false);
     assert.ok(sameModel503Pill.label.includes("sebagian batch server padat"));
 
+    const fullRecovery503Pill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "gemini-3.5-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      fallbackOccurred: false,
+      fallbackReason: "gemini-3.5-flash-lite: 503 (padat)",
+      batchesCompleted: 6,
+      batchesTotal: 6,
+      stats: { headingStructureCount: 8, pageBreakCount: 4, numberingFixCount: 0 },
+      editorialWarnings: [],
+    });
+    assert.equal(
+      fullRecovery503Pill.label.includes("sebagian batch server padat"),
+      false,
+      `Must NEVER say 'sebagian batch server padat' when all 6/6 batches completed; got ${fullRecovery503Pill.label}`
+    );
+
     const switchedModelPill = buildAiStatusPillSummary({
       source: "ai",
       requestedModel: "gemini-3.7-flash",
@@ -6096,14 +6181,14 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.ok(allKeys403NonLiteCalls[2].includes("gemini-3.5-flash-lite"));
 
       // All keys returning 403 across all models (Vertex array body + legacy object body echoing key):
-      // returns sanitized per-model/key diagnostic in both server console.warn and UI fallback JSON, NEVER leaking raw keys or stack traces
+      // returns concise sanitized fallback reason to UI (no overly long banner) while logging full project/reason/message via console.error without secrets
       process.env.GEMINI_API_KEYS = "AQ.DeadKeyOne11111, AIzaDeadKeyTwo22222";
       delete process.env.GEMINI_API_KEY;
       delete process.env.GEMINI_MODEL;
 
-      const capturedWarnLogs = [];
-      const prevWarn = console.warn;
-      console.warn = (...args) => capturedWarnLogs.push(args.map((a) => String(a)).join(" "));
+      const capturedErrorLogs = [];
+      const prevConsoleError = console.error;
+      console.error = (...args) => capturedErrorLogs.push(args.map((a) => String(a)).join(" "));
       try {
         globalThis.fetch = async (url, init) => {
           const u = String(url);
@@ -6114,8 +6199,8 @@ async function verifyUniversalArchetypesAndSelfHealing() {
                   error: {
                     code: 403,
                     status: "PERMISSION_DENIED",
-                    message: "Vertex Express project lacks billing for AQ.DeadKeyOne11111",
-                    details: [{ reason: "BILLING_DISABLED" }],
+                    message: "Vertex Express project 99887766 lacks billing for AQ.DeadKeyOne11111 on aiplatform.googleapis.com",
+                    details: [{ reason: "BILLING_DISABLED", metadata: { consumer: "projects/99887766", service: "aiplatform.googleapis.com" } }],
                   },
                 },
               ]),
@@ -6127,8 +6212,8 @@ async function verifyUniversalArchetypesAndSelfHealing() {
             JSON.stringify({
               error: {
                 status: "PERMISSION_DENIED",
-                message: `Generative Language API disabled for key ${badKey}`,
-                details: [{ reason: "SERVICE_DISABLED" }],
+                message: `Generative Language API disabled for project 11223344 key ${badKey}`,
+                details: [{ reason: "SERVICE_DISABLED", metadata: { consumer: "projects/11223344", service: "generativelanguage.googleapis.com" } }],
               },
             }),
             { status: 403 }
@@ -6157,20 +6242,137 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           body403Diag.reason.includes("key#1") &&
             body403Diag.reason.includes("key#2") &&
             body403Diag.reason.includes("BILLING_DISABLED") &&
-            body403Diag.reason.includes("SERVICE_DISABLED"),
-          `Expected sanitized per-key 403 reason details in fallback summary; got ${body403Diag.reason}`
+            body403Diag.reason.includes("SERVICE_DISABLED") &&
+            body403Diag.reason.length <= 260,
+          `Expected concise sanitized UI fallback summary (<=260 chars); got (${body403Diag.reason.length} chars): ${body403Diag.reason}`
         );
         assert.ok(
-          capturedWarnLogs.some((l) => l.includes("BILLING_DISABLED") && !l.includes("AQ.DeadKeyOne11111")),
-          `Server console.warn must log sanitized 403 reason without exposing API key; logs=${JSON.stringify(capturedWarnLogs)}`
+          capturedErrorLogs.some(
+            (l) =>
+              l.includes("BILLING_DISABLED") &&
+              l.includes("projects/99887766") &&
+              !l.includes("AQ.DeadKeyOne11111")
+          ),
+          `Server console.error must log full project/reason details without exposing API key; logs=${JSON.stringify(capturedErrorLogs)}`
         );
         assert.ok(
-          capturedWarnLogs.some((l) => l.includes("SERVICE_DISABLED") && !l.includes("AIzaDeadKeyTwo22222")),
-          `Server console.warn must log sanitized key#2 403 reason without exposing API key; logs=${JSON.stringify(capturedWarnLogs)}`
+          capturedErrorLogs.some(
+            (l) =>
+              l.includes("SERVICE_DISABLED") &&
+              l.includes("projects/11223344") &&
+              !l.includes("AIzaDeadKeyTwo22222")
+          ),
+          `Server console.error must log full key#2 project/reason details without exposing API key; logs=${JSON.stringify(capturedErrorLogs)}`
         );
       } finally {
-        console.warn = prevWarn;
+        console.error = prevConsoleError;
       }
+
+      // Unified AQ. AI Studio key support: Vertex 403 SERVICE_DISABLED ("Agent Platform API has not been used...")
+      // immediately switches that key to generativelanguage v1beta + x-goog-api-key (200 OK, fallbackOccurred=false)
+      // and caches the provider so subsequent requests go straight to AI Studio in 1 hop.
+      process.env.GEMINI_API_KEY = "AQ.AiStudioFallbackKey11";
+      delete process.env.GEMINI_API_KEYS;
+      process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+      const aqSwitchCalls = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        aqSwitchCalls.push({ url: u, xGoogKey: init?.headers?.["x-goog-api-key"] });
+        if (u.startsWith("https://aiplatform.googleapis.com/")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 403,
+                status: "PERMISSION_DENIED",
+                message: "Agent Platform API has not been used in project 770184884688 before or it is disabled.",
+                details: [
+                  {
+                    reason: "SERVICE_DISABLED",
+                    metadata: { consumer: "projects/770184884688", service: "aiplatform.googleapis.com" },
+                  },
+                ],
+              },
+            }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const resAqFirst = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.12" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Uji key AQ AI Studio lokal.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(resAqFirst.status, 200);
+      assert.equal(
+        aqSwitchCalls.length,
+        2,
+        `Expected Vertex 403 SERVICE_DISABLED -> AI Studio 200 in 2 calls; got ${JSON.stringify(aqSwitchCalls)}`
+      );
+      assert.ok(aqSwitchCalls[0].url.startsWith("https://aiplatform.googleapis.com/v1/"));
+      assert.equal(
+        aqSwitchCalls[1].url,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+      );
+      assert.equal(aqSwitchCalls[1].xGoogKey, "AQ.AiStudioFallbackKey11");
+      const jsonAqFirst = await resAqFirst.json();
+      assert.equal(jsonAqFirst.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonAqFirst.fallbackOccurred, false);
+      assert.equal(
+        JSON.stringify(jsonAqFirst).includes("AQ.AiStudioFallbackKey11"),
+        false,
+        "Response must never expose AQ. key"
+      );
+
+      // Subsequent request using the same cached AQ. key must hit AI Studio directly in 1 call
+      const resAqCached = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.13" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Uji cache AI Studio AQ key batch berikutnya.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(resAqCached.status, 200);
+      assert.equal(
+        aqSwitchCalls.length,
+        3,
+        `Expected cached AQ. key to call AI Studio directly in 1 hop (total 3); got ${aqSwitchCalls.length}`
+      );
+      assert.equal(
+        aqSwitchCalls[2].url,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+      );
     } finally {
       globalThis.fetch = prevFetchKeys;
       if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
@@ -6630,6 +6832,130 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           });
           assert.equal(capItalics.length, 0, "Caption without explicit AI foreign term must have 0 EYD italics");
         }
+      }
+    }
+
+    // Case I: Transient 503 Overload Cooldown & End-of-Pass Recovery Sweep (3/6 initial -> 6/6 recovered cleanly)
+    {
+      const overloadZip = new JSZip();
+      overloadZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      overloadZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      overloadZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`
+      );
+      const ovParts = [
+        `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+      ];
+      for (let i = 0; i < 470; i++) {
+        ovParts.push(
+          `<w:p><w:r><w:t>Paragraf uji pemulihan server padat ke-${i + 1} pada aplikasi berbasis cloud.</w:t></w:r></w:p>`
+        );
+      }
+      overloadZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${ovParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+      );
+      const ovFile = new File([await overloadZip.generateAsync({ type: "nodebuffer" })], "overload-6batch.docx", { type: DOCX_MIME });
+      const ovBlocks = await classifyDocxBlocksForAnalysis(ovFile, idSkripsiRule);
+
+      const prevFetchOv = globalThis.fetch;
+      const attemptCountByFirstIdx = new Map();
+      const ovProgress = [];
+      try {
+        globalThis.fetch = async (_url, init) => {
+          const payload = JSON.parse(String(init?.body ?? "{}"));
+          if (payload.mode === "pass1-map") {
+            return new Response(
+              JSON.stringify({
+                documentMap: {
+                  documentLanguage: "id",
+                  coverRange: [0, 0],
+                  frontMatterRange: null,
+                  tocRange: null,
+                  bab1StartIndex: 1,
+                  bibliographyHeadingIndex: null,
+                  appendixHeadingIndex: null,
+                  chapterIndices: [1],
+                  detectedProperNouns: [],
+                },
+                requestedModel: "gemini-3.5-flash-lite",
+                modelUsed: "gemini-3.5-flash-lite",
+                winningModel: "gemini-3.5-flash-lite",
+                fallbackOccurred: false,
+                source: "ai",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+
+          const firstIdx = payload.paragraphs?.[0]?.index ?? 0;
+          const count = (attemptCountByFirstIdx.get(firstIdx) ?? 0) + 1;
+          attemptCountByFirstIdx.set(firstIdx, count);
+
+          // Simulate batches 4..6 (firstIdx >= 270) failing initial pass + client retries + inline cooldowns (first 4 attempts each),
+          // then recovering cleanly on the end-of-Pass-2 sweep (attempt >= 5 / later retry)!
+          if (firstIdx >= 270 && count <= 4) {
+            return new Response(
+              JSON.stringify({
+                error: "AI_UPSTREAM_ERROR",
+                status: 503,
+                reason: "gemini-3.5-flash-lite: 503 (padat)",
+              }),
+              { status: 503, headers: { "Content-Type": "application/json" } }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              documentLanguage: "id",
+              detectedProperNouns: [],
+              bab1StartIndex: 1,
+              paragraphDecisions: payload.paragraphs.slice(0, 1).map((p) => ({
+                index: p.index,
+                role: p.index === 1 ? "heading1" : "body",
+                italicTerms: p.index > 1 ? ["cloud"] : [],
+              })),
+              editorialWarnings: [],
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+
+        const ovRes = await analyzeDocumentWithAi(
+          ovFile,
+          ovBlocks,
+          (ev) => ovProgress.push(ev),
+          idSkripsiRule,
+          { cooldownMs: 25 }
+        );
+        assert.equal(ovRes.source, "ai");
+        assert.equal(ovRes.batchesTotal, 6, `Expected 6 Pass 2 batches for 472 paras; got ${ovRes.batchesTotal}`);
+        assert.equal(
+          ovRes.batchesCompleted,
+          6,
+          `503 overload recovery sweep must recover all 6/6 batches; got ${ovRes.batchesCompleted}/${ovRes.batchesTotal}, reason=${ovRes.fallbackReason}`
+        );
+        assert.equal(ovRes.fallbackOccurred, false, "Full 6/6 recovery must clear transient fallbackOccurred");
+        assert.equal(ovRes.fallbackReason, undefined, "Full 6/6 recovery must not leave stale 503 failure reasons");
+        assert.ok(
+          ovProgress.some((e) => e.phase === "cooldown" && /kepadatan server|Server AI padat/i.test(e.message ?? "")),
+          `Expected live server-overload recovery progress message; got ${JSON.stringify(ovProgress)}`
+        );
+      } finally {
+        globalThis.fetch = prevFetchOv;
       }
     }
   }

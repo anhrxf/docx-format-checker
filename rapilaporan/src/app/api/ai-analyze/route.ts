@@ -269,10 +269,60 @@ const FALLBACK_MODEL_CHAIN = [
 const TOTAL_SERVER_BUDGET_MS = 50_000;
 const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
 const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
-const LITE_TIMEOUT_MS = 15_000;
+const LITE_TIMEOUT_MS = 22_000;
+const MAX_LITE_503_RETRIES = 2;
+const LITE_503_RETRY_DELAYS_MS = [1_500, 2_500] as const;
 
 function sanitizeApiKeyToken(value: string): string {
   return value.trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
+type GeminiApiProvider = "vertex" | "ai-studio";
+const MAX_AQ_PROVIDER_CACHE = 64;
+const aqKeyProviderCache = new Map<string, GeminiApiProvider>();
+
+function resolveInitialProviderForKey(apiKey: string): GeminiApiProvider {
+  if (!apiKey.startsWith("AQ.")) return "ai-studio";
+  return aqKeyProviderCache.get(apiKey) ?? "vertex";
+}
+
+function setCachedAqProvider(apiKey: string, provider: GeminiApiProvider): void {
+  if (!apiKey.startsWith("AQ.")) return;
+  if (
+    aqKeyProviderCache.size >= MAX_AQ_PROVIDER_CACHE &&
+    !aqKeyProviderCache.has(apiKey)
+  ) {
+    const oldestKey = aqKeyProviderCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      aqKeyProviderCache.delete(oldestKey);
+    }
+  }
+  aqKeyProviderCache.set(apiKey, provider);
+}
+
+function shouldSwitchAqProviderOnError(
+  status: number,
+  errorStatus: string,
+  errorReason: string,
+  errorMetadata: string,
+  fullErrorMessage: string
+): boolean {
+  const combined = `${errorStatus} ${errorReason} ${errorMetadata} ${fullErrorMessage}`;
+  if (status === 403) {
+    return (
+      errorReason === "SERVICE_DISABLED" ||
+      errorReason === "API_KEY_SERVICE_BLOCKED" ||
+      /has not been used in project|is disabled|SERVICE_DISABLED|API_KEY_SERVICE_BLOCKED/i.test(
+        combined
+      )
+    );
+  }
+  if (status === 401 || status === 400) {
+    return /API keys are not supported|API key not valid|INVALID_ARGUMENT/i.test(
+      combined
+    );
+  }
+  return false;
 }
 
 function resolveGeminiApiKeys(): string[] {
@@ -368,15 +418,23 @@ function formatConciseAttemptError(
   if (status === 503) return `${prefix}: 503 (padat)`;
   if (status === 404) return `${prefix}: 404 (tidak ada)`;
   if (status === 401 || status === 403) {
-    const cleanMsg = compactUpstreamErrorMessage(errorMessage, 95);
     const pieces: string[] = [];
-    for (const part of [errorStatus, errorReason, cleanMsg]) {
+    for (const part of [errorStatus, errorReason]) {
       const p = part.trim();
       if (!p) continue;
       if (pieces.some((existing) => existing.toLowerCase() === p.toLowerCase())) {
         continue;
       }
       pieces.push(p);
+    }
+    if (!errorReason.trim()) {
+      const shortMsg = compactUpstreamErrorMessage(errorMessage, 48);
+      if (
+        shortMsg &&
+        !pieces.some((existing) => existing.toLowerCase() === shortMsg.toLowerCase())
+      ) {
+        pieces.push(shortMsg);
+      }
     }
     const detail = pieces.join(": ") || "API key ditolak";
     return `${prefix}: ${status} (${detail})`;
@@ -392,6 +450,13 @@ function formatConciseAttemptError(
   const genericClean =
     compactUpstreamErrorMessage(errorMessage, 80) || errorStatus || errorReason;
   return genericClean ? `${prefix}: HTTP ${status} (${genericClean})` : `${prefix}: HTTP ${status}`;
+}
+
+function summarizeConciseFallbackReasons(entries: string[], maxEntries = 3): string {
+  if (entries.length === 0) return "";
+  if (entries.length <= maxEntries) return entries.join(" | ");
+  const shown = entries.slice(0, maxEntries).join(" | ");
+  return `${shown} | +${entries.length - maxEntries} percobaan lain`;
 }
 
 function parseDurationMs(value: unknown): number | undefined {
@@ -459,7 +524,9 @@ async function parseGeminiErrorBody(
 ): Promise<{
   errorStatus: string;
   errorMessage: string;
+  fullErrorMessage: string;
   errorReason: string;
+  errorMetadata: string;
   retryDelayMs?: number;
 }> {
   try {
@@ -468,7 +535,9 @@ async function parseGeminiErrorBody(
       return {
         errorStatus: "",
         errorMessage: "",
+        fullErrorMessage: "",
         errorReason: "",
+        errorMetadata: "",
         retryDelayMs: parseRetryDelayMs(res),
       };
     }
@@ -486,6 +555,7 @@ async function parseGeminiErrorBody(
             retryDelay?: unknown;
             reason?: unknown;
             message?: unknown;
+            metadata?: unknown;
           }>)
         : [];
       const firstDetailReason = details.find(
@@ -494,6 +564,17 @@ async function parseGeminiErrorBody(
       const firstDetailMsg = details.find(
         (d) => typeof d?.message === "string" && d.message.trim()
       )?.message;
+      const metaEntries: string[] = [];
+      for (const detail of details) {
+        if (!detail?.metadata || typeof detail.metadata !== "object") continue;
+        for (const [k, v] of Object.entries(
+          detail.metadata as Record<string, unknown>
+        )) {
+          if (typeof v === "string" && v.trim()) {
+            metaEntries.push(`${k}=${v.trim()}`);
+          }
+        }
+      }
 
       const errorStatus =
         typeof nestedError?.status === "string"
@@ -511,13 +592,22 @@ async function parseGeminiErrorBody(
           : typeof firstDetailMsg === "string"
             ? firstDetailMsg
             : "";
+      const fullErrorMessage = rawMsg
+        ? redactApiKeys(rawMsg.replace(/\s+/g, " ").trim().slice(0, 800), apiKeys)
+        : redactApiKeys(rawText.replace(/\s+/g, " ").trim().slice(0, 800), apiKeys);
       const errorMessage = rawMsg
         ? redactApiKeys(compactUpstreamErrorMessage(rawMsg, 180), apiKeys)
         : "";
+      const errorMetadata =
+        metaEntries.length > 0
+          ? redactApiKeys(metaEntries.slice(0, 6).join(", "), apiKeys)
+          : "";
       return {
         errorStatus,
         errorMessage,
+        fullErrorMessage,
         errorReason,
+        errorMetadata,
         retryDelayMs: parseRetryDelayMs(
           res,
           { message: rawMsg || rawText, details },
@@ -525,15 +615,27 @@ async function parseGeminiErrorBody(
         ),
       };
     } catch {
+      const cleanFull = redactApiKeys(
+        rawText.replace(/\s+/g, " ").trim().slice(0, 800),
+        apiKeys
+      );
       return {
         errorStatus: "",
         errorMessage: redactApiKeys(compactUpstreamErrorMessage(rawText, 180), apiKeys),
+        fullErrorMessage: cleanFull,
         errorReason: "",
+        errorMetadata: "",
         retryDelayMs: parseRetryDelayMs(res, undefined, rawText),
       };
     }
   } catch {
-    return { errorStatus: "", errorMessage: "", errorReason: "" };
+    return {
+      errorStatus: "",
+      errorMessage: "",
+      fullErrorMessage: "",
+      errorReason: "",
+      errorMetadata: "",
+    };
   }
 }
 
@@ -957,13 +1059,15 @@ export async function POST(req: Request) {
   let lastReason = "Koneksi ke Gemini API gagal";
   let stopChain = false;
 
-  const recordDiagnostic = (entry: string) => {
+  const recordDiagnostic = (entry: string, fullDetail?: string) => {
     const safe = redactApiKeys(entry, apiKeys);
-    if (!safe) return;
-    if (!diagnosticTrace.includes(safe)) {
+    const safeDetail = fullDetail ? redactApiKeys(fullDetail, apiKeys) : "";
+    if (safe && !diagnosticTrace.includes(safe)) {
       diagnosticTrace.push(safe);
     }
-    console.warn("[ai-analyze]", safe);
+    if (safe || safeDetail) {
+      console.error("[ai-analyze]", safeDetail || safe);
+    }
   };
 
   const rawPrefKeyIdx = bodyObj.preferredKeyIndex;
@@ -1006,15 +1110,33 @@ export async function POST(req: Request) {
 
     let omitThinkingConfig = !supportsLowThinking;
     let retriedThinking400 = false;
-    let retriedLite503 = false;
+    let lite503Retries = 0;
     let retriedLite429 = false;
     let vertexApiVersion: "v1" | "v1beta1" = "v1";
     let retriedVertexBeta404 = false;
-    const maxAttempts = Math.min(24, Math.max(4, apiKeys.length + 4));
+    let aqProvider: GeminiApiProvider = resolveInitialProviderForKey(
+      apiKeys[currentKeyIdx]
+    );
+    let triedAqProviderSwitch = false;
+    let pendingProviderDiag: { entry: string; detail: string } | null = null;
+    const resetPerKeyAttemptState = (keyIdx: number) => {
+      vertexApiVersion = "v1";
+      retriedVertexBeta404 = false;
+      aqProvider = resolveInitialProviderForKey(apiKeys[keyIdx]);
+      triedAqProviderSwitch = false;
+      pendingProviderDiag = null;
+    };
+    const flushPendingProviderDiag = () => {
+      if (!pendingProviderDiag) return;
+      recordDiagnostic(pendingProviderDiag.entry, pendingProviderDiag.detail);
+      pendingProviderDiag = null;
+    };
+    const maxAttempts = Math.min(32, Math.max(6, apiKeys.length * 2 + 4));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs < 3_500) {
+        flushPendingProviderDiag();
         attemptErrors.push(`${model}: Timeout`);
         lastError = "AI_TIMEOUT";
         lastStatus = 504;
@@ -1024,15 +1146,16 @@ export async function POST(req: Request) {
       }
 
       const activeApiKey = apiKeys[currentKeyIdx];
-      const isVertexExpressKey = activeApiKey.startsWith("AQ.");
-      const endpoint = isVertexExpressKey
+      const isAqKey = activeApiKey.startsWith("AQ.");
+      const isVertexEndpoint = aqProvider === "vertex";
+      const endpoint = isVertexEndpoint
         ? `https://aiplatform.googleapis.com/${vertexApiVersion}/publishers/google/models/${encodeURIComponent(
             model
           )}:generateContent?key=${encodeURIComponent(activeApiKey)}`
         : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
             model
           )}:generateContent`;
-      const requestHeaders: Record<string, string> = isVertexExpressKey
+      const requestHeaders: Record<string, string> = isVertexEndpoint
         ? { "Content-Type": "application/json" }
         : { "Content-Type": "application/json", "x-goog-api-key": activeApiKey };
 
@@ -1072,13 +1195,65 @@ export async function POST(req: Request) {
 
         if (!geminiRes.ok) {
           const status = geminiRes.status;
-          const { errorStatus, errorMessage, errorReason, retryDelayMs } =
-            await parseGeminiErrorBody(geminiRes, apiKeys);
+          const {
+            errorStatus,
+            errorMessage,
+            fullErrorMessage,
+            errorReason,
+            errorMetadata,
+            retryDelayMs,
+          } = await parseGeminiErrorBody(geminiRes, apiKeys);
           const keyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
+          const providerTag = isVertexEndpoint ? "vertex" : "ai-studio";
+          const serverFullDetail = `[${providerTag}] ${model}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${status}${errorStatus ? ` status=${errorStatus}` : ""}${errorReason ? ` reason=${errorReason}` : ""}${errorMetadata ? ` meta=(${errorMetadata})` : ""}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""}`;
+
+          if (
+            isAqKey &&
+            !triedAqProviderSwitch &&
+            deadlineAt - Date.now() > 4_000 &&
+            shouldSwitchAqProviderOnError(
+              status,
+              errorStatus,
+              errorReason,
+              errorMetadata,
+              fullErrorMessage
+            )
+          ) {
+            aqKeyProviderCache.delete(activeApiKey);
+            pendingProviderDiag = {
+              entry: formatConciseAttemptError(
+                model,
+                status,
+                errorStatus,
+                errorMessage,
+                errorReason,
+                `${keyLabel}(${providerTag})`
+              ),
+              detail: `${serverFullDetail} (${providerTag} -> ${isVertexEndpoint ? "ai-studio" : "vertex"})`,
+            };
+            triedAqProviderSwitch = true;
+            aqProvider = isVertexEndpoint ? "ai-studio" : "vertex";
+            vertexApiVersion = "v1";
+            retriedVertexBeta404 = false;
+            continue;
+          }
+
+          // Jika provider hasil switch langsung merespons 429/503/400 (bukan 401/403/404 penolakan key/endpoint),
+          // artinya key memang valid di provider tersebut: simpan cache & buang diagnosis 403 endpoint awal.
+          if (
+            isAqKey &&
+            triedAqProviderSwitch &&
+            status !== 401 &&
+            status !== 403 &&
+            status !== 404
+          ) {
+            pendingProviderDiag = null;
+            setCachedAqProvider(activeApiKey, aqProvider);
+          }
 
           if (
             status === 404 &&
-            isVertexExpressKey &&
+            isVertexEndpoint &&
             vertexApiVersion === "v1" &&
             !retriedVertexBeta404 &&
             deadlineAt - Date.now() > 4_000
@@ -1091,7 +1266,8 @@ export async function POST(req: Request) {
                 errorMessage,
                 errorReason,
                 `${keyLabel}(v1)`
-              )
+              ),
+              `${serverFullDetail} (v1 -> v1beta1)`
             );
             retriedVertexBeta404 = true;
             vertexApiVersion = "v1beta1";
@@ -1111,6 +1287,7 @@ export async function POST(req: Request) {
           }
 
           if (status === 401 || status === 403 || status === 429) {
+            flushPendingProviderDiag();
             const perKeyDiag = formatConciseAttemptError(
               model,
               status,
@@ -1119,7 +1296,7 @@ export async function POST(req: Request) {
               errorReason,
               keyLabel
             );
-            recordDiagnostic(perKeyDiag);
+            recordDiagnostic(perKeyDiag, serverFullDetail);
 
             modelFailedKeyIndexes.add(currentKeyIdx);
             if (status === 401) invalidKeyIndexes.add(currentKeyIdx);
@@ -1132,8 +1309,7 @@ export async function POST(req: Request) {
             );
             if (nextKeyIdx !== -1) {
               currentKeyIdx = nextKeyIdx;
-              vertexApiVersion = "v1";
-              retriedVertexBeta404 = false;
+              resetPerKeyAttemptState(currentKeyIdx);
               continue;
             }
 
@@ -1167,21 +1343,26 @@ export async function POST(req: Request) {
             break;
           }
 
-          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang 1x setelah 1500ms sebelum pindah ke model lambat.
+          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang hingga 2x (1500ms, 2500ms) sebelum pindah ke model cadangan.
           if (
             status === 503 &&
             isLiteModel &&
-            !retriedLite503 &&
-            deadlineAt - Date.now() > 5_200
+            lite503Retries < MAX_LITE_503_RETRIES
           ) {
-            recordDiagnostic(
-              formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel)
-            );
-            retriedLite503 = true;
-            await new Promise((resolve) => setTimeout(resolve, 1_500));
-            continue;
+            const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
+            if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
+              flushPendingProviderDiag();
+              recordDiagnostic(
+                formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel),
+                serverFullDetail
+              );
+              lite503Retries++;
+              await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
+              continue;
+            }
           }
 
+          flushPendingProviderDiag();
           const modelDiag = formatConciseAttemptError(
             model,
             status,
@@ -1190,14 +1371,19 @@ export async function POST(req: Request) {
             errorReason,
             keyLabel
           );
-          recordDiagnostic(modelDiag);
+          recordDiagnostic(modelDiag, serverFullDetail);
           attemptErrors.push(
             formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason)
           );
           lastError = "AI_UPSTREAM_ERROR";
-          lastStatus = 502;
+          lastStatus = status === 503 ? 503 : 502;
           lastReason = attemptErrors.join(" | ");
           break;
+        }
+
+        pendingProviderDiag = null;
+        if (isAqKey) {
+          setCachedAqProvider(activeApiKey, aqProvider);
         }
 
         const geminiJson = (await geminiRes.json()) as {
@@ -1280,6 +1466,7 @@ export async function POST(req: Request) {
           source: "ai" as const,
         });
       } catch (err) {
+        flushPendingProviderDiag();
         const isTimeout =
           err instanceof Error &&
           (err.name === "TimeoutError" || err.name === "AbortError");
@@ -1311,7 +1498,9 @@ export async function POST(req: Request) {
     diagnosticTrace.length > attemptErrors.length ? diagnosticTrace : attemptErrors;
   const safeAttemptErrors = finalDiagSource.map((e) => redactApiKeys(e, apiKeys));
   const safeReason = redactApiKeys(
-    safeAttemptErrors.length > 0 ? safeAttemptErrors.join(" | ") : lastReason,
+    safeAttemptErrors.length > 0
+      ? summarizeConciseFallbackReasons(safeAttemptErrors, 3)
+      : lastReason,
     apiKeys
   );
 
