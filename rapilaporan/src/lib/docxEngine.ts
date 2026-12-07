@@ -3440,6 +3440,10 @@ export interface AutoFixStats {
   numberingFixCount: number;
   typoFixedCount: number;
   foreignItalicCount: number;
+  appliedStructureCount?: number;
+  appliedPageBreakCount?: number;
+  appliedPatchCount?: number;
+  appliedItalicCount?: number;
 }
 
 const FOREIGN_BOILERPLATE_ZONE_START_RE =
@@ -3473,32 +3477,44 @@ function collectForeignEligibleBlocks(
     const txt = blk.text.trim();
     if (!txt) continue;
 
-    if (docMap && origParaIndicesMap) {
+    if (origParaIndicesMap) {
       const origIndices = origParaIndicesMap.get(blk.el) ?? [];
       if (origIndices.length > 0) {
         if (
-          docMap.coverRange &&
-          origIndices.some(
-            (idx) => idx >= docMap.coverRange![0] && idx <= docMap.coverRange![1]
-          )
+          (typeof docMap?.bab1StartIndex === "number" &&
+            origIndices.includes(docMap.bab1StartIndex)) ||
+          (typeof aiAnalysis?.bab1StartIndex === "number" &&
+            origIndices.includes(aiAnalysis.bab1StartIndex)) ||
+          (typeof docMap?.appendixHeadingIndex === "number" &&
+            origIndices.includes(docMap.appendixHeadingIndex))
         ) {
-          continue;
+          inBoilerplateZone = false;
         }
-        if (
-          docMap.tocRange &&
-          origIndices.some(
-            (idx) => idx >= docMap.tocRange![0] && idx <= docMap.tocRange![1]
-          )
-        ) {
-          inBoilerplateZone = true;
-          continue;
-        }
-        if (
-          docMap.bibliographyHeadingIndex !== null &&
-          origIndices.includes(docMap.bibliographyHeadingIndex)
-        ) {
-          inBoilerplateZone = true;
-          continue;
+        if (docMap) {
+          if (
+            docMap.coverRange &&
+            origIndices.some(
+              (idx) => idx >= docMap.coverRange![0] && idx <= docMap.coverRange![1]
+            )
+          ) {
+            continue;
+          }
+          if (
+            docMap.tocRange &&
+            origIndices.some(
+              (idx) => idx >= docMap.tocRange![0] && idx <= docMap.tocRange![1]
+            )
+          ) {
+            inBoilerplateZone = true;
+            continue;
+          }
+          if (
+            docMap.bibliographyHeadingIndex !== null &&
+            origIndices.includes(docMap.bibliographyHeadingIndex)
+          ) {
+            inBoilerplateZone = true;
+            continue;
+          }
         }
       }
     }
@@ -3546,7 +3562,12 @@ function collectForeignEligibleBlocks(
       continue;
     }
 
-    if (isStructuralMarker && FOREIGN_BODY_RESUME_RE.test(txt)) {
+    if (
+      isStructuralMarker &&
+      (FOREIGN_BODY_RESUME_RE.test(txt) ||
+        (!FOREIGN_BOILERPLATE_ZONE_START_RE.test(txt) &&
+          !BIB_HEADING_RE.test(txt)))
+    ) {
       inBoilerplateZone = false;
     }
 
@@ -3572,12 +3593,15 @@ function detectDominantBodyLanguage(
     }
   }
   const hasIndonesianBody = bodySamples.length > 0 && isIndonesianText(bodySamples);
+  const isStrongEnglishBody =
+    bodySamples.length >= 2 &&
+    isParagraphPredominantlyEnglish(bodySamples.join(" "));
   if (aiAnalysis?.source === "ai") {
     if (aiAnalysis.documentLanguage === "en" && !hasIndonesianBody) return "en";
     if (aiAnalysis.documentLanguage === "mixed") {
-      return hasIndonesianBody ? "mixed" : "en";
+      return isStrongEnglishBody && !hasIndonesianBody ? "en" : "mixed";
     }
-    if (!hasIndonesianBody && bodySamples.length >= 2) {
+    if (!hasIndonesianBody && isStrongEnglishBody) {
       return "en";
     }
     return aiAnalysis.documentLanguage;
@@ -5839,10 +5863,11 @@ export async function autoFixDocx(
   }
 ): Promise<Blob> {
   const isStrictTemplateMode = rule.autoCorrectStructure === false;
-  const autoCorrect =
-    !isStrictTemplateMode && options?.autoCorrectStructure !== false;
   const effectiveMode: ProcessingMode | "legacy" =
     options?.mode ?? (options?.aiAnalysis?.source === "ai" ? "ai" : "legacy");
+  const autoCorrect =
+    options?.autoCorrectStructure !== false &&
+    (effectiveMode === "ai" || !isStrictTemplateMode);
   const isStandardMode = effectiveMode === "standard";
   const isAiMode = effectiveMode === "ai";
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
@@ -7245,6 +7270,10 @@ export async function autoFixDocx(
     numberingFixCount: aiNumberingFixCount,
     typoFixedCount: aiTypoFixedCount,
     foreignItalicCount: aiForeignItalicCount,
+    appliedStructureCount: aiHeadingStructureCount,
+    appliedPageBreakCount: aiPageBreakCount,
+    appliedPatchCount: aiNumberingFixCount + aiTypoFixedCount,
+    appliedItalicCount: aiForeignItalicCount,
   });
 
   return await zip.generateAsync({

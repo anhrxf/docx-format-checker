@@ -55,7 +55,12 @@ const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/tem
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
 const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
-const { dedupeEditorialWarnings, sanitizeRawAiDocumentMap, sanitizeRawAiResponse } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
+const {
+  buildAiStatusPillSummary,
+  dedupeEditorialWarnings,
+  sanitizeRawAiDocumentMap,
+  sanitizeRawAiResponse,
+} = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
@@ -2588,8 +2593,8 @@ async function verifyHybridAiMode() {
     assert.equal(json200.paragraphDecisions[0].numberingFix, "BAB II TINJAUAN PUSTAKA");
     assert.equal(json200.editorialWarnings?.length, 1);
 
-    // Explicit GEMINI_MODEL=gemini-3.7-flash -> uses LOW thinking (never MINIMAL), temperature: 0, maxOutputTokens: 8192,
-    // and on 503 immediately falls over to gemini-3.5-flash-lite (second in chain) without touching 3.8-flash!
+    // Hybrid 2-Model Routing: even when GEMINI_MODEL=gemini-3.7-flash, Pass 2 (pass2-audit) runs DIRECTLY on gemini-3.5-flash-lite
+    // so multi-batch documents never waste timeout waiting on 3.7-flash; explicit preferredModel=gemini-3.8-flash tests LOW thinking + 503 failover.
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
     capturedGeminiUrls = [];
     capturedConfigs = [];
@@ -2597,7 +2602,7 @@ async function verifyHybridAiMode() {
       const urlStr = String(url);
       capturedGeminiUrls.push(urlStr);
       capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
-      if (urlStr.includes("gemini-3.7-flash")) {
+      if (urlStr.includes("gemini-3.8-flash")) {
         return new Response(
           JSON.stringify({ error: { status: "UNAVAILABLE", message: "Model overloaded" } }),
           { status: 503 }
@@ -2629,11 +2634,34 @@ async function verifyHybridAiMode() {
       );
     };
 
+    const resDirectPass2Lite = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.5" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resDirectPass2Lite.status, 200);
+    assert.equal(capturedGeminiUrls.length, 1, "Pass 2 with GEMINI_MODEL=gemini-3.7-flash must go straight to gemini-3.5-flash-lite without calling 3.7-flash");
+    assert.ok(capturedGeminiUrls[0].includes("gemini-3.5-flash-lite"));
+    assert.equal(capturedConfigs[0]?.thinkingConfig, undefined);
+    const jsonDirectPass2Lite = await resDirectPass2Lite.json();
+    assert.equal(jsonDirectPass2Lite.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(jsonDirectPass2Lite.fallbackOccurred, false);
+
+    // Explicit non-3.7 model (preferredModel: gemini-3.8-flash) uses LOW thinking and falls back immediately to gemini-3.5-flash-lite on 503
+    capturedGeminiUrls = [];
+    capturedConfigs = [];
     const resFallback200 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.5" },
         body: JSON.stringify({
+          mode: "pass2-audit",
+          preferredModel: "gemini-3.8-flash",
           paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
         }),
       })
@@ -2642,27 +2670,27 @@ async function verifyHybridAiMode() {
     assert.equal(
       capturedGeminiUrls.length,
       2,
-      `Expected 2 attempts (3.7 -> 3.5-flash-lite immediately without 3.8 timeout waste), got ${capturedGeminiUrls.length}`
+      `Expected 2 attempts (3.8 -> 3.5-flash-lite), got ${capturedGeminiUrls.length}`
     );
-    assert.ok(capturedGeminiUrls[0].includes("gemini-3.7-flash"));
+    assert.ok(capturedGeminiUrls[0].includes("gemini-3.8-flash"));
     assert.ok(capturedGeminiUrls[1].includes("gemini-3.5-flash-lite"));
-    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "LOW", "3.7-flash must use LOW thinking (never MINIMAL)");
+    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "LOW", "3.8-flash must use LOW thinking (never MINIMAL)");
     assert.equal(capturedConfigs[0]?.temperature, 0);
     assert.equal(capturedConfigs[0]?.maxOutputTokens, 8192);
     assert.equal(capturedConfigs[1]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
     assert.equal(capturedConfigs[1]?.temperature, 0);
     assert.equal(capturedConfigs[1]?.maxOutputTokens, 8192);
     const jsonFallback200 = await resFallback200.json();
-    assert.equal(jsonFallback200.requestedModel, "gemini-3.7-flash");
+    assert.equal(jsonFallback200.requestedModel, "gemini-3.8-flash");
     assert.equal(jsonFallback200.modelUsed, "gemini-3.5-flash-lite");
     assert.equal(jsonFallback200.winningModel, "gemini-3.5-flash-lite");
     assert.equal(jsonFallback200.fallbackOccurred, true);
     assert.ok(
-      jsonFallback200.fallbackReason?.includes("gemini-3.7-flash: HTTP 503 (Model overloaded)"),
+      jsonFallback200.fallbackReason?.includes("gemini-3.8-flash: HTTP 503 (Model overloaded)"),
       `Expected fallbackReason to carry upstream 503 message, got ${jsonFallback200.fallbackReason}`
     );
 
-    // Invalid GEMINI_MODEL defaults cleanly to gemini-3.5-flash-lite; explicit GEMINI_MODEL=gemini-3.7-flash + HTTP 400 thinkingConfig self-heals without thinkingConfig
+    // Invalid GEMINI_MODEL defaults cleanly to gemini-3.5-flash-lite; Pass 1 with GEMINI_MODEL=gemini-3.7-flash + HTTP 400 /thinking/i self-heals without thinkingConfig
     process.env.GEMINI_MODEL = "not a valid model!";
     capturedGeminiUrls = [];
     capturedConfigs = [];
@@ -2710,7 +2738,7 @@ async function verifyHybridAiMode() {
       }
       return new Response(
         JSON.stringify({
-          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [], editorialWarnings: [] }) }] } }],
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: null, frontMatterRange: null, tocRange: null, bab1StartIndex: null, bibliographyHeadingIndex: null, appendixHeadingIndex: null, chapterIndices: [], detectedProperNouns: [] }) }] } }],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
@@ -2720,7 +2748,8 @@ async function verifyHybridAiMode() {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.16" },
         body: JSON.stringify({
-          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+          mode: "pass1-map",
+          outline: [{ index: 2, text: "BAB I PENDAHULUAN", localRole: "h1" }],
         }),
       })
     );
@@ -4050,19 +4079,18 @@ async function verifyTwoPassAiAndVerifier() {
       skripsiRule
     );
     assert.equal(pass1Called, true);
-    assert.equal(pass2BatchCount, 4, `Expected 4 Pass 2 batches for 71 inputs (<=20 per batch), got ${pass2BatchCount}`);
+    assert.equal(pass2BatchCount, 3, `Expected 3 Pass 2 batches for 71 inputs (<=25 per batch), got ${pass2BatchCount}`);
     assert.equal(maxConcurrentPass2, 1, `Expected sequential Pass 2 concurrency = 1, got ${maxConcurrentPass2}`);
     assert.ok(
       pass2StartTimes[1] - pass2StartTimes[0] >= 300 &&
-        pass2StartTimes[2] - pass2StartTimes[1] >= 300 &&
-        pass2StartTimes[3] - pass2StartTimes[2] >= 300,
-      `Expected >= 350ms gap between sequential Pass 2 calls, got diffs [${pass2StartTimes[1] - pass2StartTimes[0]}, ${pass2StartTimes[2] - pass2StartTimes[1]}, ${pass2StartTimes[3] - pass2StartTimes[2]}]`
+        pass2StartTimes[2] - pass2StartTimes[1] >= 300,
+      `Expected >= 350ms gap between sequential Pass 2 calls, got diffs [${pass2StartTimes[1] - pass2StartTimes[0]}, ${pass2StartTimes[2] - pass2StartTimes[1]}]`
     );
     assert.equal(twoPassRes.requestedModel, "gemini-3.7-flash");
     assert.equal(twoPassRes.modelUsed, "gemini-3.8-flash");
     assert.equal(twoPassRes.winningModel, "gemini-3.8-flash");
-    assert.equal(twoPassRes.batchesCompleted, 4);
-    assert.equal(twoPassRes.batchesTotal, 4);
+    assert.equal(twoPassRes.batchesCompleted, 3);
+    assert.equal(twoPassRes.batchesTotal, 3);
     assert.equal(twoPassRes.fallbackOccurred, true);
     assert.ok(twoPassRes.fallbackReason?.includes("HTTP 503"));
     assert.equal(twoPassRes.editorialWarnings?.length, 3, "Expected 3 clean editorialWarnings merged from Pass 2");
@@ -4095,9 +4123,9 @@ async function verifyTwoPassAiAndVerifier() {
       "Paragraphs omitted from sparse decisions[] must default cleanly to body/Normal"
     );
 
-    // 3. End-to-end winningModel stickiness + batch timeout recovery + partial batch resilience (batchesCompleted < batchesTotal):
-    // Route /api/ai-analyze through real aiAnalyzePost while GEMINI_MODEL=gemini-3.7-flash times out on batch 1
-    // -> immediately fails over to gemini-3.5-flash-lite within budget and Batch 2 & 3 NEVER touch gemini-3.7-flash again!
+    // 3. End-to-end Hybrid 2-Model Routing + Pass 1 10s Timeout recovery + Partial Batch Resilience (2/3):
+    // When GEMINI_MODEL=gemini-3.7-flash: Pass 1 tries 3.7-flash (10s tight timeout -> immediately switches to 3.5-flash-lite),
+    // and Pass 2 batches run directly on gemini-3.5-flash-lite with ZERO 3.7-flash wait!
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
     let upstreamBatchCallIndex = 0;
     const upstreamBatchModelsByPhase = [];
@@ -4121,6 +4149,11 @@ async function verifyTwoPassAiAndVerifier() {
       upstreamBatchModelsByPhase.push({ phase: phaseLabel, url: urlStr });
 
       if (isPass1) {
+        if (urlStr.includes("gemini-3.7-flash")) {
+          const timeoutErr = new Error("Request timed out");
+          timeoutErr.name = "TimeoutError";
+          throw timeoutErr;
+        }
         return new Response(
           JSON.stringify({
             candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: [0, 2], frontMatterRange: [3, 6], tocRange: [5, 6], bab1StartIndex: 7, bibliographyHeadingIndex: 68, appendixHeadingIndex: 70, chapterIndices: [3, 5, 7, 68, 70], detectedProperNouns: [] }) }] } }],
@@ -4129,16 +4162,9 @@ async function verifyTwoPassAiAndVerifier() {
         );
       }
 
-      // Batch 1 (index 0) on gemini-3.7-flash throws TimeoutError -> must switch immediately to gemini-3.5-flash-lite!
-      if (urlStr.includes("gemini-3.7-flash") && !isPass1) {
-        const timeoutErr = new Error("Request timed out");
-        timeoutErr.name = "TimeoutError";
-        throw timeoutErr;
-      }
-
-      // Final batch (4th Pass 2 batch, starting >= index 60) fails hard on all models to verify partial batch retention (3/4)!
+      // Final batch (3rd Pass 2 batch, starting >= index 50) fails hard on all models to verify partial batch retention (2/3)!
       const firstIdx = userJson.paragraphs?.[0]?.index ?? 0;
-      if (firstIdx >= 60) {
+      if (firstIdx >= 50) {
         return new Response(
           JSON.stringify({ error: { status: "INTERNAL", message: "Simulated partial batch outage" } }),
           { status: 500 }
@@ -4156,30 +4182,30 @@ async function verifyTwoPassAiAndVerifier() {
     const partialRes = await analyzeDocumentWithAi(file2Pass, blocks2Pass, undefined, skripsiRule);
     delete process.env.GEMINI_MODEL;
     assert.equal(partialRes.source, "ai", "Partial batch failure must preserve AI results from successful batches instead of 0 heading/struktur fallback");
-    assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite", "After batch 1 timeout on 3.7-flash, winningModel must stick to gemini-3.5-flash-lite");
+    assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite");
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
-    assert.equal(partialRes.batchesCompleted, 3, `Expected 3/4 batches completed, got ${partialRes.batchesCompleted}`);
-    assert.equal(partialRes.batchesTotal, 4, `Expected batchesTotal=4, got ${partialRes.batchesTotal}`);
-    assert.ok(partialRes.fallbackReason?.includes("Timeout (22 detik)"), `Expected 22s timeout detail in fallbackReason, got ${partialRes.fallbackReason}`);
+    assert.equal(partialRes.batchesCompleted, 2, `Expected 2/3 batches completed, got ${partialRes.batchesCompleted}`);
+    assert.equal(partialRes.batchesTotal, 3, `Expected batchesTotal=3, got ${partialRes.batchesTotal}`);
+    assert.ok(partialRes.fallbackReason?.includes("Timeout (10 detik)"), `Expected 10s Pass 1 timeout detail in fallbackReason, got ${partialRes.fallbackReason}`);
 
-    const pass2Calls = upstreamBatchModelsByPhase.filter((e) => e.phase.startsWith("pass2:"));
-    const batch1Idx0Calls = pass2Calls.filter((e) => e.phase === "pass2:0");
-    assert.ok(
-      batch1Idx0Calls.some((e) => e.url.includes("gemini-3.7-flash")) &&
-        batch1Idx0Calls.some((e) => e.url.includes("gemini-3.5-flash-lite")),
-      `Batch 1 must failover from 3.7-flash to 3.5-flash-lite; got ${JSON.stringify(batch1Idx0Calls)}`
+    const pass2SuccessCalls = upstreamBatchModelsByPhase.filter(
+      (e) => e.phase === "pass2:0" || e.phase === "pass2:25"
     );
-    const laterBatchKeys = Array.from(new Set(pass2Calls.map((e) => e.phase))).filter((ph) => ph !== "pass2:0");
-    assert.ok(laterBatchKeys.length >= 2);
-    const laterCallsToBatch2 = pass2Calls.filter((e) => e.phase === laterBatchKeys[0]);
     assert.equal(
-      laterCallsToBatch2.some((e) => e.url.includes("gemini-3.7-flash")),
+      pass2SuccessCalls.length,
+      2,
+      `Expected 1 call each on pass2:0 and pass2:25, got ${JSON.stringify(pass2SuccessCalls)}`
+    );
+    assert.equal(
+      pass2SuccessCalls.some((e) => e.url.includes("gemini-3.7-flash")),
       false,
-      `Batch 2 must reuse winningModel gemini-3.5-flash-lite directly without retrying timed-out 3.7-flash; got ${JSON.stringify(laterCallsToBatch2)}`
+      `Hybrid 2-Model Routing must run ALL Pass 2 batches directly on gemini-3.5-flash-lite without calling 3.7-flash; got ${JSON.stringify(pass2SuccessCalls)}`
     );
 
-    // 4. Sparse empty decisions: [] alongside Pass 1 documentMap must STILL hydrate heading/struktur > 0 & curated EYD > 0
-    // on Indonesian prose (tools, framework, rule), while Mode Standar adds 0 italics & English papers add 0 English italics!
+    // 4. Regression check: empty decisions: [] + textPatches: [] + non-empty editorialWarnings: [...]
+    // (even alongside numbered chapter "1. PENDAHULUAN" after DAFTAR ISI and template rule autoCorrectStructure=false)
+    // MUST STILL hydrate appliedStructureCount > 0, appliedItalicCount >= 3 (tools, framework, rule),
+    // and render exact applied counters cleanly in buildAiStatusPillSummary!
     const emptySparseAiAnalysis = {
       documentLanguage: "id",
       detectedProperNouns: ["Universitas Gadjah Mada"],
@@ -4192,16 +4218,30 @@ async function verifyTwoPassAiAndVerifier() {
         frontMatterRange: [3, 6],
         tocRange: [5, 6],
         bab1StartIndex: 7,
-        bibliographyHeadingIndex: 68,
-        appendixHeadingIndex: 70,
-        chapterIndices: [3, 5, 7, 68, 70],
+        bibliographyHeadingIndex: null,
+        appendixHeadingIndex: null,
+        chapterIndices: [3, 5, 7],
         detectedProperNouns: ["Universitas Gadjah Mada"],
       },
-      editorialWarnings: [],
+      editorialWarnings: [
+        {
+          index: 8,
+          category: "typo",
+          snippet: "validasi pada",
+          issue: "Contoh temuan editorial",
+          suggestion: "Periksa ejaan",
+        },
+        {
+          index: 4,
+          category: "draft_note",
+          snippet: "Ringkasan",
+          issue: "Catatan draf contoh",
+        },
+      ],
       winningModel: "gemini-3.5-flash-lite",
       modelUsed: "gemini-3.5-flash-lite",
-      batchesCompleted: 4,
-      batchesTotal: 4,
+      batchesCompleted: 3,
+      batchesTotal: 3,
       source: "ai",
     };
 
@@ -4223,8 +4263,8 @@ async function verifyTwoPassAiAndVerifier() {
         `<w:p><w:r><w:t>INTISARI</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Ringkasan penelitian membahas evaluasi sistem berbasis data di kampus.</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t xml:space="preserve">BAB I PENDAHULUAN\t1</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">1. PENDAHULUAN\t1</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>1. PENDAHULUAN</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Sistem menerapkan tools dan framework serta rule validasi pada tanggal tertentu untuk pelanggan tunggal secara massal di Universitas Gadjah Mada.</w:t></w:r></w:p>` +
         `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
         `</w:body></w:document>`
@@ -4233,29 +4273,44 @@ async function verifyTwoPassAiAndVerifier() {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
 
+    const templateStrictRule = { ...skripsiRule, autoCorrectStructure: false, badge: "Dari Template" };
     let emptySparseAiStats = null;
-    const fixedEmptySparseBlob = await autoFixDocx(sparseRuleFile, skripsiRule, {
+    const fixedEmptySparseBlob = await autoFixDocx(sparseRuleFile, templateStrictRule, {
       mode: "ai",
-      aiAnalysis: {
-        ...emptySparseAiAnalysis,
-        documentMap: {
-          ...emptySparseAiAnalysis.documentMap,
-          bibliographyHeadingIndex: null,
-          appendixHeadingIndex: null,
-          chapterIndices: [3, 5, 7],
-        },
-      },
+      autoCorrectStructure: true,
+      aiAnalysis: emptySparseAiAnalysis,
       onStats: (s) => {
         emptySparseAiStats = s;
       },
     });
     assert.ok(
-      (emptySparseAiStats?.headingStructureCount ?? 0) > 0,
-      `Even when Pass 2 returns empty decisions: [], Pass 1 documentMap must hydrate headingStructureCount > 0; got ${JSON.stringify(emptySparseAiStats)}`
+      (emptySparseAiStats?.appliedStructureCount ?? 0) > 0 &&
+        (emptySparseAiStats?.headingStructureCount ?? 0) > 0,
+      `Even when Pass 2 returns empty decisions: [] + template rule, Mode AI must hydrate appliedStructureCount > 0; got ${JSON.stringify(emptySparseAiStats)}`
     );
     assert.ok(
-      (emptySparseAiStats?.foreignItalicCount ?? 0) >= 3,
-      `Mode AI curated EYD on omitted Indonesian prose must italicize tools/framework/rule (>=3); got ${JSON.stringify(emptySparseAiStats)}`
+      (emptySparseAiStats?.appliedItalicCount ?? 0) >= 3 &&
+        (emptySparseAiStats?.foreignItalicCount ?? 0) >= 3,
+      `Mode AI curated EYD after '1. PENDAHULUAN' must italicize tools/framework/rule (>=3); got ${JSON.stringify(emptySparseAiStats)}`
+    );
+    const statusPillSummary = buildAiStatusPillSummary({
+      source: "ai",
+      winningModel: emptySparseAiAnalysis.winningModel,
+      modelUsed: emptySparseAiAnalysis.modelUsed,
+      batchesCompleted: emptySparseAiAnalysis.batchesCompleted,
+      batchesTotal: emptySparseAiAnalysis.batchesTotal,
+      editorialWarnings: emptySparseAiAnalysis.editorialWarnings,
+      stats: emptySparseAiStats,
+    });
+    assert.ok(
+      statusPillSummary &&
+        statusPillSummary.tone === "ai" &&
+        !statusPillSummary.label.includes("0 heading/struktur") &&
+        !statusPillSummary.label.includes("0 istilah asing EYD") &&
+        statusPillSummary.label.includes(`${emptySparseAiStats.appliedStructureCount} heading/struktur`) &&
+        statusPillSummary.label.includes(`${emptySparseAiStats.appliedItalicCount} istilah asing EYD`) &&
+        statusPillSummary.label.includes("2 temuan editorial"),
+      `UI summary helper must reflect non-zero applied counts instead of raw decisions.length; got ${JSON.stringify(statusPillSummary)}`
     );
     const fixedEmptySparseDoc = parser.parseFromString(
       await (await JSZip.loadAsync(await fixedEmptySparseBlob.arrayBuffer())).file("word/document.xml").async("text"),

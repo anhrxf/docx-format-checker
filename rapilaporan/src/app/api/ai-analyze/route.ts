@@ -109,12 +109,10 @@ CORE RULES:
    - "id" or "mixed": Indonesian dominant body -> apply Indonesian EYD V foreign-term italicization rules.
 2. "bab1StartIndex": exact integer index if BAB I / BAB 1 / Chapter 1 main body starts in this batch (else match documentMap or null).
 3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms in ANY domain. NEVER italicize them.
-4. SPARSE "paragraphDecisions" OUTPUT RULE (ACCURATE + COMPACT):
-   - In sparse mode, you may omit ONLY plain "body" paragraphs that have NO foreign terms, NO typos/patches, NO alignment change, and NO pageBreakBefore.
-   - You MUST ALWAYS include entries in "paragraphDecisions" for:
-     * EVERY heading (BAB I..V, chapter, sub-chapter), front-matter title (INTISARI, ABSTRAK, KATA PENGANTAR, DAFTAR ISI), cover line, caption, and bibliography entry needing a role/alignment/pageBreakBefore, AND
-     * EVERY Indonesian body or list paragraph that contains unassimilated foreign technical/Latin terms ("italicTerms"), homonym "excludeTerms", "numberingFix", "textPatches", or "pageBreakBefore".
-   - NEVER return "paragraphDecisions": [] when the batch contains headings, chapters, front-matter titles, captions, or body text with foreign/technical terms.
+4. EXPLICIT PER-PARAGRAPH CLASSIFICATION RULE (MANDATORY — NEVER RETURN EMPTY ARRAY):
+   - You MUST return one compact entry in "paragraphDecisions" for EVERY paragraph in "paragraphs" ("index", "role", "italicTerms").
+   - NEVER return "paragraphDecisions": [] or omit paragraphs when "paragraphs" contains items. Classify every heading ("heading1".."heading4", "front_matter_title"), "cover", "toc", "caption_table"/"caption_figure", "bibliography", and every "body"/"list_item" paragraph explicitly. Keep "italicTerms": [] empty on headings/pure-Indonesian lines so JSON stays compact and fast.
+   - MANDATORY "textPatches" FOR TYPOS: Whenever ANY paragraph has an unambiguous spelling error (typo), missing space after punctuation, split word, or stray duplicate punctuation ("typo"), you MUST emit a literal { find, replace, reason } patch in that paragraph's "textPatches" inside "paragraphDecisions". Do NOT place fixable typos ONLY in "editorialWarnings" without emitting a corresponding "textPatches" entry.
 5. "paragraphDecisions" structural rules (respect activeRules strictly):
    - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
    - Keep trailing cover lines (institution, city, year) as "role": "cover".
@@ -186,7 +184,7 @@ const PASS2_RESPONSE_SCHEMA = {
       type: "ARRAY",
       items: {
         type: "OBJECT",
-        required: ["index"],
+        required: ["index", "role", "italicTerms"],
         properties: {
           index: { type: "INTEGER" },
           role: {
@@ -267,7 +265,8 @@ const FALLBACK_MODEL_CHAIN = [
   "gemini-3.8-flash",
 ] as const;
 const TOTAL_SERVER_BUDGET_MS = 50_000;
-const PRIMARY_TIMEOUT_MS = 22_000;
+const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
+const PASS2_PRIMARY_TIMEOUT_MS = 22_000;
 const LITE_TIMEOUT_MS = 18_000;
 
 function resolveEnvGeminiModel(): string {
@@ -656,18 +655,36 @@ export async function POST(req: Request) {
       ? bodyObj.preferredModel.trim()
       : "";
   const envPrimaryModel = resolveEnvGeminiModel();
-  const requestedModel = preferredModel || primaryModel;
-  const modelChain = Array.from(
-    new Set(
-      [
-        preferredModel,
-        ...(preferredModel ? [] : [envPrimaryModel]),
-        ...FALLBACK_MODEL_CHAIN,
-      ]
-        .map((m) => m.trim())
-        .filter(Boolean)
-    )
-  );
+  // Hybrid 2-Model Routing: Pass 1 (pass1-map outline ringkas) mencoba GEMINI_MODEL (10s timeout -> fallback -lite);
+  // Pass 2 (batch audit per paragraf) berjalan langsung di gemini-3.5-flash-lite agar batch selesai 2-5 detik tanpa menunggu timeout 3.7-flash.
+  const effectivePass2Pref =
+    preferredModel && preferredModel !== "gemini-3.7-flash"
+      ? preferredModel
+      : "gemini-3.5-flash-lite";
+  const requestedModel =
+    mode === "pass1-map"
+      ? preferredModel || primaryModel
+      : effectivePass2Pref;
+  const modelChain =
+    mode === "pass1-map"
+      ? Array.from(
+          new Set(
+            [
+              preferredModel,
+              ...(preferredModel ? [] : [envPrimaryModel]),
+              ...FALLBACK_MODEL_CHAIN,
+            ]
+              .map((m) => m.trim())
+              .filter(Boolean)
+          )
+        )
+      : Array.from(
+          new Set(
+            [effectivePass2Pref, ...FALLBACK_MODEL_CHAIN, envPrimaryModel]
+              .map((m) => m.trim())
+              .filter(Boolean)
+          )
+        );
 
   const systemInstructionText =
     mode === "pass1-map" ? PASS1_SYSTEM_INSTRUCTION : PASS2_SYSTEM_INSTRUCTION;
@@ -700,7 +717,11 @@ export async function POST(req: Request) {
     )}:generateContent`;
 
     const isLiteModel = /-lite(?:-|$)/i.test(model);
-    const perModelTimeoutMs = isLiteModel ? LITE_TIMEOUT_MS : PRIMARY_TIMEOUT_MS;
+    const perModelTimeoutMs = isLiteModel
+      ? LITE_TIMEOUT_MS
+      : mode === "pass1-map"
+        ? PASS1_PRIMARY_TIMEOUT_MS
+        : PASS2_PRIMARY_TIMEOUT_MS;
     const supportsLowThinking =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);

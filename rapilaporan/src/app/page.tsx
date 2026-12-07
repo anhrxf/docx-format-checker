@@ -28,7 +28,10 @@ import {
   type ProcessingMode,
 } from "@/lib/docxEngine";
 import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
-import type { AiEditorialWarning } from "@/lib/aiAnalyzerTypes";
+import {
+  buildAiStatusPillSummary,
+  type AiEditorialWarning,
+} from "@/lib/aiAnalyzerTypes";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import {
@@ -473,7 +476,12 @@ export default function HomePage() {
     setError(null);
     try {
       const isTemplateRule = Boolean(ruleSourceTab === "template" && templateAnalysis);
-      const baseAutoCorrect = isTemplateRule ? { autoCorrectStructure: autoCorrectTemplate } : {};
+      const baseAutoCorrect = isTemplateRule
+        ? {
+            autoCorrectStructure:
+              processingMode === "ai" ? true : autoCorrectTemplate,
+          }
+        : {};
 
       let resultBlob: Blob;
       if (processingMode === "ai") {
@@ -503,6 +511,10 @@ export default function HomePage() {
             numberingFixCount: 0,
             typoFixedCount: 0,
             foreignItalicCount: 0,
+            appliedStructureCount: 0,
+            appliedPageBreakCount: 0,
+            appliedPatchCount: 0,
+            appliedItalicCount: 0,
           };
           resultBlob = await autoFixDocx(file, rule, {
             ...baseAutoCorrect,
@@ -542,6 +554,10 @@ export default function HomePage() {
               numberingFixCount: 0,
               typoFixedCount: 0,
               foreignItalicCount: 0,
+              appliedStructureCount: 0,
+              appliedPageBreakCount: 0,
+              appliedPatchCount: 0,
+              appliedItalicCount: 0,
             },
           });
         }
@@ -587,53 +603,7 @@ export default function HomePage() {
         : "Ikuti Template · Murni"
       : "Preset Standar";
 
-  const aiStatusPill = aiResultStatus
-    ? aiResultStatus.source === "ai"
-      ? (() => {
-          const isPartialBatches =
-            typeof aiResultStatus.batchesCompleted === "number" &&
-            typeof aiResultStatus.batchesTotal === "number" &&
-            aiResultStatus.batchesCompleted < aiResultStatus.batchesTotal;
-          const activeModelName =
-            aiResultStatus.winningModel || aiResultStatus.modelUsed || "gemini";
-          const modelDisplay =
-            aiResultStatus.fallbackReason ||
-            (aiResultStatus.fallbackOccurred &&
-              aiResultStatus.requestedModel &&
-              aiResultStatus.requestedModel !== activeModelName)
-              ? `${activeModelName} · fallback dari ${
-                  aiResultStatus.requestedModel || "model utama"
-                }: ${
-                  aiResultStatus.fallbackReason || "dialihkan ke model cadangan"
-                }`
-              : activeModelName;
-          const partialBatchNote = isPartialBatches
-            ? ` · ${aiResultStatus.batchesCompleted}/${aiResultStatus.batchesTotal} batch berhasil`
-            : "";
-          return {
-            tone: isPartialBatches ? ("fallback" as const) : ("ai" as const),
-            label: `Mode AI Aktif (${modelDisplay}) · ${
-              aiResultStatus.stats.headingStructureCount
-            } heading/struktur · ${
-              aiResultStatus.stats.pageBreakCount
-            } page-break${
-              aiResultStatus.stats.numberingFixCount > 0
-                ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran`
-                : ""
-            } · ${aiResultStatus.stats.typoFixedCount} typo diperbaiki · ${
-              aiResultStatus.stats.foreignItalicCount
-            } istilah asing EYD · ${
-              aiResultStatus.editorialWarnings?.length ?? 0
-            } temuan editorial${partialBatchNote}`,
-          };
-        })()
-      : {
-          tone: "fallback" as const,
-          label: `Mode AI tidak tersedia (${
-            aiResultStatus.fallbackReason || "Mode AI tidak merespons"
-          }). Hasil diproses dengan Mode Standar.`,
-        }
-    : null;
+  const aiStatusPill = buildAiStatusPillSummary(aiResultStatus);
 
   const buildTechnicalFeedbackPayload = () => {
     const ua = typeof navigator !== "undefined" ? navigator.userAgent : "Unknown";

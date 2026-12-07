@@ -27,8 +27,8 @@ import {
 
 const MAX_SINGLE_CALL_PARAGRAPHS = 20;
 const MAX_SINGLE_CALL_CHARS = 7_000;
-const MAX_BATCH_PARAGRAPHS = 20;
-const MAX_BATCH_CHARS = 7_000;
+const MAX_BATCH_PARAGRAPHS = 25;
+const MAX_BATCH_CHARS = 8_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
@@ -531,7 +531,7 @@ export async function analyzeDocumentWithAi(
       totalInputChars <= MAX_SINGLE_CALL_CHARS;
 
     // Dokumen ringkas (<= 20 paragraf & <= 7.000 karakter) dikirim dalam 1 panggilan AI gabungan;
-    // dokumen lebih panjang dipecah ketat <= 20 paragraf & <= 7.000 karakter per batch sekuensial.
+    // dokumen lebih panjang dipecah ketat <= 25 paragraf & <= 8.000 karakter per batch sekuensial.
     const batches: AiParagraphInput[][] = [];
     if (useSingleCombinedCall) {
       batches.push(inputs);
@@ -677,6 +677,11 @@ export async function analyzeDocumentWithAi(
       }
     };
 
+    // Hybrid 2-Model Routing: bila Pass 1 memakai gemini-3.7-flash, arahkan Pass 2 langsung ke gemini-3.5-flash-lite
+    // (sedangkan fallback lain seperti gemini-3.8-flash tetap dipertahankan lintas batch).
+    let pass2PreferredModel: string | undefined =
+      winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
+
     for (
       let idx = 0;
       idx < batches.length && !stopRemainingBatches && PASS2_CONCURRENCY >= 1;
@@ -691,14 +696,14 @@ export async function analyzeDocumentWithAi(
       const batch = batches[idx];
       const allowedIndices = new Set(batch.map((p) => p.index));
 
-      let result = await executeBatchRequest(batch, winningModel);
+      let result = await executeBatchRequest(batch, pass2PreferredModel);
 
       // Jika batch gagal pada model non-lite (mis. 3.7/3.8) dan -lite belum sempat diuji pada attempt tsb,
       // wajib coba ulang batch yang sama pada gemini-3.5-flash-lite lalu promosikan winningModel.
       if (
         !result.ok &&
         !result.isConfigOrAuthError &&
-        winningModel !== FAST_FALLBACK_MODEL &&
+        pass2PreferredModel !== FAST_FALLBACK_MODEL &&
         !result.reason.includes(FAST_FALLBACK_MODEL)
       ) {
         const liteRetryResult = await executeBatchRequest(
@@ -708,12 +713,13 @@ export async function analyzeDocumentWithAi(
         if (liteRetryResult.ok) {
           anyFallbackOccurred = true;
           fallbackReasonParts.push(
-            `${winningModel || "model utama"}: ${result.reason}`
+            `${pass2PreferredModel || "model utama"}: ${result.reason}`
           );
           winningModel =
             readJsonModelField(liteRetryResult.json, "winningModel") ??
             readJsonModelField(liteRetryResult.json, "modelUsed") ??
             FAST_FALLBACK_MODEL;
+          pass2PreferredModel = winningModel;
           result = liteRetryResult;
         } else {
           result = {
@@ -733,8 +739,9 @@ export async function analyzeDocumentWithAi(
           stopRemainingBatches = true;
           break;
         }
-        if (winningModel !== FAST_FALLBACK_MODEL) {
+        if (pass2PreferredModel !== FAST_FALLBACK_MODEL) {
           winningModel = FAST_FALLBACK_MODEL;
+          pass2PreferredModel = FAST_FALLBACK_MODEL;
         }
         onProgress?.({
           currentBatch: idx + 1,
@@ -770,6 +777,7 @@ export async function analyzeDocumentWithAi(
       }
       if (batchWinningModel) {
         winningModel = batchWinningModel;
+        pass2PreferredModel = batchWinningModel;
       }
 
       onProgress?.({

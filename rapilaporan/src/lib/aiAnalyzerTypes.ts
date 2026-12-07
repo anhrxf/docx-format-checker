@@ -124,6 +124,79 @@ export interface AiDocumentAnalysis {
   fallbackReason?: string;
 }
 
+export interface AiAppliedSummaryStats {
+  headingStructureCount: number;
+  pageBreakCount: number;
+  numberingFixCount: number;
+  typoFixedCount: number;
+  foreignItalicCount: number;
+  appliedStructureCount?: number;
+  appliedPageBreakCount?: number;
+  appliedPatchCount?: number;
+  appliedItalicCount?: number;
+}
+
+export interface AiStatusPillInput {
+  source: "ai" | "fallback-local";
+  requestedModel?: string;
+  modelUsed?: string;
+  winningModel?: string;
+  batchesCompleted?: number;
+  batchesTotal?: number;
+  fallbackOccurred?: boolean;
+  fallbackReason?: string;
+  editorialWarnings?: AiEditorialWarning[];
+  stats: AiAppliedSummaryStats;
+}
+
+export function buildAiStatusPillSummary(
+  status: AiStatusPillInput | null
+): { tone: "ai" | "fallback"; label: string } | null {
+  if (!status) return null;
+  if (status.source !== "ai") {
+    return {
+      tone: "fallback",
+      label: `Mode AI tidak tersedia (${
+        status.fallbackReason || "Mode AI tidak merespons"
+      }). Hasil diproses dengan Mode Standar.`,
+    };
+  }
+  const structureCount =
+    status.stats.appliedStructureCount ?? status.stats.headingStructureCount;
+  const pageBreakCount =
+    status.stats.appliedPageBreakCount ?? status.stats.pageBreakCount;
+  const typoPatchCount = status.stats.typoFixedCount;
+  const italicCount =
+    status.stats.appliedItalicCount ?? status.stats.foreignItalicCount;
+  const isPartialBatches =
+    typeof status.batchesCompleted === "number" &&
+    typeof status.batchesTotal === "number" &&
+    status.batchesCompleted < status.batchesTotal;
+  const activeModelName = status.winningModel || status.modelUsed || "gemini";
+  const modelDisplay =
+    status.fallbackReason ||
+    (status.fallbackOccurred &&
+      status.requestedModel &&
+      status.requestedModel !== activeModelName)
+      ? `${activeModelName} · fallback dari ${
+          status.requestedModel || "model utama"
+        }: ${status.fallbackReason || "dialihkan ke model cadangan"}`
+      : activeModelName;
+  const partialBatchNote = isPartialBatches
+    ? ` · ${status.batchesCompleted}/${status.batchesTotal} batch berhasil`
+    : "";
+  return {
+    tone: isPartialBatches ? "fallback" : "ai",
+    label: `Mode AI Aktif (${modelDisplay}) · ${structureCount} heading/struktur · ${pageBreakCount} page-break${
+      status.stats.numberingFixCount > 0
+        ? ` · ${status.stats.numberingFixCount} perbaikan penomoran`
+        : ""
+    } · ${typoPatchCount} typo diperbaiki · ${italicCount} istilah asing EYD · ${
+      status.editorialWarnings?.length ?? 0
+    } temuan editorial${partialBatchNote}`,
+  };
+}
+
 export type SanitizedAiRawResponse = Omit<
   AiDocumentAnalysis,
   | "source"
