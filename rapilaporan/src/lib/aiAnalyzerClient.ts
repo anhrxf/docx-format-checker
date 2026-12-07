@@ -320,20 +320,30 @@ function buildPass1Outline(inputs: AiParagraphInput[]): AiParagraphInput[] {
 async function extractHttpErrorMeta(res: Response): Promise<{
   reason: string;
   isConfigOrAuthError: boolean;
+  exhaustedModels: string[];
 }> {
   let serverReason = "";
   let serverErrorCode = "";
+  const exhaustedModels: string[] = [];
   try {
     const errPayload = (await res.json()) as {
       reason?: string;
       error?: string;
       status?: number;
+      exhaustedModels?: unknown;
     };
     if (typeof errPayload?.reason === "string" && errPayload.reason.trim()) {
       serverReason = errPayload.reason.trim();
     }
     if (typeof errPayload?.error === "string" && errPayload.error.trim()) {
       serverErrorCode = errPayload.error.trim();
+    }
+    if (Array.isArray(errPayload?.exhaustedModels)) {
+      for (const m of errPayload.exhaustedModels) {
+        if (typeof m === "string" && m.trim()) {
+          exhaustedModels.push(m.trim().toLowerCase());
+        }
+      }
     }
   } catch {
     // Abaikan payload non-JSON
@@ -342,19 +352,19 @@ async function extractHttpErrorMeta(res: Response): Promise<{
     serverErrorCode === "AI_NOT_CONFIGURED" ||
     res.status === 401 ||
     res.status === 403 ||
-    /API key (?:belum diset|ditolak)/i.test(serverReason);
+    /API key (?:belum diset|ditolak|API key)/i.test(serverReason);
   const reason =
     serverReason ||
     (res.status === 503
       ? "API key belum diset di server"
       : res.status === 429
-        ? "Rate limit 429"
+        ? "429 (kuota)"
         : res.status === 504
-          ? "Timeout batas server (50 detik)"
+          ? "Timeout"
           : res.status === 404
             ? "Endpoint AI 404 / tidak ditemukan"
             : `HTTP ${res.status}`);
-  return { reason, isConfigOrAuthError };
+  return { reason, isConfigOrAuthError, exhaustedModels };
 }
 
 function readJsonModelField(
@@ -363,6 +373,18 @@ function readJsonModelField(
 ): string | undefined {
   const val = json?.[key];
   return typeof val === "string" && val.trim() ? val.trim() : undefined;
+}
+
+function mergeExhaustedModels(
+  target: Set<string>,
+  rawList: unknown
+): void {
+  if (!Array.isArray(rawList)) return;
+  for (const item of rawList) {
+    if (typeof item === "string" && item.trim()) {
+      target.add(item.trim().toLowerCase());
+    }
+  }
 }
 
 async function postAiAnalyzeWithRetry(
@@ -559,6 +581,7 @@ export async function analyzeDocumentWithAi(
     let winningModel: string | undefined;
     let anyFallbackOccurred = false;
     const fallbackReasonParts: string[] = [];
+    const exhaustedModels = new Set<string>();
 
     if (!useSingleCombinedCall) {
       // PASS 1: Peta Struktur Global (Document Map) untuk dokumen panjang
@@ -593,6 +616,7 @@ export async function analyzeDocumentWithAi(
         }
 
         const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
+        mergeExhaustedModels(exhaustedModels, pass1Json?.exhaustedModels);
         requestedModel = readJsonModelField(pass1Json, "requestedModel");
         winningModel =
           readJsonModelField(pass1Json, "winningModel") ??
@@ -652,10 +676,16 @@ export async function analyzeDocumentWithAi(
           paragraphs: batch,
           ...(documentMap ? { documentMap } : {}),
           ...(activeRules ? { activeRules } : {}),
-          ...(preferredModelPref ? { preferredModel: preferredModelPref } : {}),
+          ...(preferredModelPref && !exhaustedModels.has(preferredModelPref.toLowerCase())
+            ? { preferredModel: preferredModelPref }
+            : {}),
+          ...(exhaustedModels.size > 0
+            ? { exhaustedModels: Array.from(exhaustedModels) }
+            : {}),
         });
         if (!res.ok) {
           const meta = await extractHttpErrorMeta(res);
+          mergeExhaustedModels(exhaustedModels, meta.exhaustedModels);
           return {
             ok: false,
             reason: meta.reason,
@@ -663,6 +693,7 @@ export async function analyzeDocumentWithAi(
           };
         }
         const json = (await res.json()) as Record<string, unknown>;
+        mergeExhaustedModels(exhaustedModels, json?.exhaustedModels);
         return { ok: true, json };
       } catch (err) {
         return {
@@ -670,7 +701,7 @@ export async function analyzeDocumentWithAi(
           reason:
             err instanceof Error &&
             (err.name === "TimeoutError" || err.name === "AbortError")
-              ? "Timeout koneksi ke server AI"
+              ? "Timeout"
               : "Server API AI tidak terjangkau",
           isConfigOrAuthError: false,
         };
@@ -678,9 +709,12 @@ export async function analyzeDocumentWithAi(
     };
 
     // Hybrid 2-Model Routing: bila Pass 1 memakai gemini-3.7-flash, arahkan Pass 2 langsung ke gemini-3.5-flash-lite
-    // (sedangkan fallback lain seperti gemini-3.8-flash tetap dipertahankan lintas batch).
+    // sambil melewati model yang sudah terkena 429 pada batch sebelumnya.
     let pass2PreferredModel: string | undefined =
       winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
+    if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
+      pass2PreferredModel = undefined;
+    }
 
     for (
       let idx = 0;
@@ -693,17 +727,22 @@ export async function analyzeDocumentWithAi(
         );
       }
 
+      if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
+        pass2PreferredModel = undefined;
+      }
+
       const batch = batches[idx];
       const allowedIndices = new Set(batch.map((p) => p.index));
 
       let result = await executeBatchRequest(batch, pass2PreferredModel);
 
-      // Jika batch gagal pada model non-lite (mis. 3.7/3.8) dan -lite belum sempat diuji pada attempt tsb,
-      // wajib coba ulang batch yang sama pada gemini-3.5-flash-lite lalu promosikan winningModel.
+      // Jika batch gagal pada model non-lite dan -lite belum terkena 429/diuji,
+      // coba ulang batch yang sama pada gemini-3.5-flash-lite lalu promosikan winningModel.
       if (
         !result.ok &&
         !result.isConfigOrAuthError &&
         pass2PreferredModel !== FAST_FALLBACK_MODEL &&
+        !exhaustedModels.has(FAST_FALLBACK_MODEL) &&
         !result.reason.includes(FAST_FALLBACK_MODEL)
       ) {
         const liteRetryResult = await executeBatchRequest(
@@ -883,6 +922,9 @@ export async function analyzeDocumentWithAi(
       ...(requestedModel ? { requestedModel } : {}),
       ...(resolvedModelUsed ? { modelUsed: resolvedModelUsed } : {}),
       ...(winningModel ? { winningModel } : {}),
+      ...(exhaustedModels.size > 0
+        ? { exhaustedModels: Array.from(exhaustedModels) }
+        : {}),
       batchesCompleted,
       batchesTotal,
       fallbackOccurred: anyFallbackOccurred || batchesCompleted < batchesTotal,

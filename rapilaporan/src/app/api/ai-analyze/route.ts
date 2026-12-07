@@ -251,6 +251,8 @@ const PASS2_RESPONSE_SCHEMA = {
             enum: ["delete_paragraph", "replace_text"],
           },
           replacementText: { type: "STRING" },
+          find: { type: "STRING" },
+          replace: { type: "STRING" },
         },
       },
     },
@@ -278,11 +280,46 @@ function resolvePrimaryGeminiModel(): string {
   return resolveEnvGeminiModel() || DEFAULT_PRIMARY_MODEL;
 }
 
-function compactUpstreamErrorMessage(raw: string, maxLen = 180): string {
-  const oneLine = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+function compactUpstreamErrorMessage(raw: string, maxLen = 120): string {
+  const withoutUrls = raw.replace(/https?:\/\/\S+/gi, "").replace(/<[^>]+>/g, " ");
+  const oneLine = withoutUrls.replace(/\s+/g, " ").trim();
   if (!oneLine) return "";
   if (oneLine.length <= maxLen) return oneLine;
   return `${oneLine.slice(0, maxLen - 3)}...`;
+}
+
+function dedupeModelChain(models: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of models) {
+    const trimmed = m.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function formatConciseAttemptError(
+  model: string,
+  status: number,
+  errorStatus: string,
+  errorMessage: string
+): string {
+  if (status === 429) return `${model}: 429 (kuota)`;
+  if (status === 503) return `${model}: 503 (padat)`;
+  if (status === 404) return `${model}: 404 (tidak ada)`;
+  if (status === 401 || status === 403) return `${model}: ${status} (API key)`;
+  if (status === 400) {
+    const clean =
+      compactUpstreamErrorMessage(errorMessage, 100) ||
+      errorStatus ||
+      "request invalid";
+    return `${model}: 400 (${clean})`;
+  }
+  return `${model}: HTTP ${status}`;
 }
 
 async function parseGeminiErrorBody(res: Response): Promise<{
@@ -649,6 +686,15 @@ export async function POST(req: Request) {
       ? sanitizeRawAiDocumentMap(bodyObj.documentMap)
       : undefined;
 
+  const exhaustedModels = new Set<string>();
+  if (Array.isArray(bodyObj.exhaustedModels)) {
+    for (const item of bodyObj.exhaustedModels) {
+      if (typeof item === "string" && VALID_GEMINI_MODEL_RE.test(item.trim())) {
+        exhaustedModels.add(item.trim().toLowerCase());
+      }
+    }
+  }
+
   const preferredModel =
     typeof bodyObj.preferredModel === "string" &&
     VALID_GEMINI_MODEL_RE.test(bodyObj.preferredModel.trim())
@@ -661,30 +707,44 @@ export async function POST(req: Request) {
     preferredModel && preferredModel !== "gemini-3.7-flash"
       ? preferredModel
       : "gemini-3.5-flash-lite";
+  const modelChain =
+    mode === "pass1-map"
+      ? dedupeModelChain([
+          preferredModel,
+          ...(preferredModel ? [] : [envPrimaryModel]),
+          ...FALLBACK_MODEL_CHAIN,
+        ])
+      : dedupeModelChain([
+          effectivePass2Pref,
+          ...FALLBACK_MODEL_CHAIN,
+          envPrimaryModel,
+        ]);
   const requestedModel =
     mode === "pass1-map"
       ? preferredModel || primaryModel
       : effectivePass2Pref;
-  const modelChain =
-    mode === "pass1-map"
-      ? Array.from(
-          new Set(
-            [
-              preferredModel,
-              ...(preferredModel ? [] : [envPrimaryModel]),
-              ...FALLBACK_MODEL_CHAIN,
-            ]
-              .map((m) => m.trim())
-              .filter(Boolean)
-          )
-        )
-      : Array.from(
-          new Set(
-            [effectivePass2Pref, ...FALLBACK_MODEL_CHAIN, envPrimaryModel]
-              .map((m) => m.trim())
-              .filter(Boolean)
-          )
-        );
+
+  const activeModels = modelChain.filter(
+    (m) => !exhaustedModels.has(m.toLowerCase())
+  );
+  if (activeModels.length === 0) {
+    const quotaReason = modelChain
+      .map((m) => `${m}: 429 (kuota)`)
+      .join(" | ");
+    return NextResponse.json(
+      {
+        error: "AI_UPSTREAM_ERROR",
+        status: 429,
+        reason: quotaReason,
+        requestedModel,
+        exhaustedModels: Array.from(exhaustedModels),
+        attemptErrors: modelChain.map((m) => `${m}: 429 (kuota)`),
+        batchesCompleted: 0,
+        batchesTotal: 1,
+      },
+      { status: 429 }
+    );
+  }
 
   const systemInstructionText =
     mode === "pass1-map" ? PASS1_SYSTEM_INSTRUCTION : PASS2_SYSTEM_INSTRUCTION;
@@ -710,8 +770,11 @@ export async function POST(req: Request) {
   let lastReason = "Koneksi ke Gemini API gagal";
   let stopChain = false;
 
-  for (let mIdx = 0; mIdx < modelChain.length && !stopChain; mIdx++) {
-    const model = modelChain[mIdx];
+  for (let mIdx = 0; mIdx < activeModels.length && !stopChain; mIdx++) {
+    const model = activeModels[mIdx];
+    const modelLower = model.toLowerCase();
+    if (exhaustedModels.has(modelLower)) continue;
+
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent`;
@@ -728,12 +791,12 @@ export async function POST(req: Request) {
 
     let omitThinkingConfig = !supportsLowThinking;
     let retriedThinking400 = false;
-    let retriedTransient = false;
+    let retriedLite503 = false;
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs < 3_500) {
-        attemptErrors.push(`${model}: Timeout (batas server 50 detik)`);
+        attemptErrors.push(`${model}: Timeout`);
         lastError = "AI_TIMEOUT";
         lastStatus = 504;
         lastReason = attemptErrors.join(" | ");
@@ -794,29 +857,32 @@ export async function POST(req: Request) {
             continue;
           }
 
-          // Hanya retry 1200ms pada model yang sama jika ini model -lite atau model terakhir;
-          // jika model non-lite lambat mengalami 503/429 sementara fallback -lite tersedia, langsung promosi ke model berikutnya!
-          const hasFallbackModel = mIdx + 1 < modelChain.length;
+          if (status === 429) {
+            exhaustedModels.add(modelLower);
+            attemptErrors.push(`${model}: 429 (kuota)`);
+            lastError = "AI_UPSTREAM_ERROR";
+            lastStatus = 429;
+            lastReason = attemptErrors.join(" | ");
+            break;
+          }
+
+          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang 1x setelah 1500ms sebelum pindah ke model lambat.
           if (
-            (status === 429 || status === 503) &&
-            !retriedTransient &&
-            (isLiteModel || !hasFallbackModel) &&
+            status === 503 &&
+            isLiteModel &&
+            !retriedLite503 &&
             deadlineAt - Date.now() > 5_200
           ) {
-            retriedTransient = true;
-            await new Promise((resolve) => setTimeout(resolve, 1_200));
+            retriedLite503 = true;
+            await new Promise((resolve) => setTimeout(resolve, 1_500));
             continue;
           }
 
-          const shortDetail =
-            errorMessage ||
-            errorStatus ||
-            (status === 401 || status === 403
-              ? "API key ditolak"
-              : "Permintaan ditolak upstream");
-          attemptErrors.push(`${model}: HTTP ${status} (${shortDetail})`);
+          attemptErrors.push(
+            formatConciseAttemptError(model, status, errorStatus, errorMessage)
+          );
           lastError = "AI_UPSTREAM_ERROR";
-          lastStatus = status === 429 ? 429 : 502;
+          lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
 
           if (status === 401 || status === 403) {
@@ -843,11 +909,11 @@ export async function POST(req: Request) {
           .trim();
 
         if (!stripped) {
-          attemptErrors.push(`${model}: HTTP 502 (Respons AI kosong)`);
+          attemptErrors.push(`${model}: 502 (respons kosong)`);
           lastError = "AI_EMPTY_RESPONSE";
           lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
-          if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
+          if (mIdx + 1 < activeModels.length && deadlineAt - Date.now() > 4_400) {
             // Langsung coba model cadangan berikutnya
           } else {
             stopChain = true;
@@ -873,6 +939,7 @@ export async function POST(req: Request) {
             requestedModel,
             modelUsed: model,
             winningModel: model,
+            exhaustedModels: Array.from(exhaustedModels),
             batchesCompleted: 1,
             batchesTotal: 1,
             fallbackOccurred,
@@ -892,6 +959,7 @@ export async function POST(req: Request) {
           requestedModel,
           modelUsed: model,
           winningModel: model,
+          exhaustedModels: Array.from(exhaustedModels),
           batchesCompleted: 1,
           batchesTotal: 1,
           fallbackOccurred,
@@ -903,22 +971,18 @@ export async function POST(req: Request) {
           err instanceof Error &&
           (err.name === "TimeoutError" || err.name === "AbortError");
         const isJsonErr = err instanceof SyntaxError;
-        const errDetail = isTimeout
-          ? `Timeout (${Math.round(perModelTimeoutMs / 1000)} detik)`
-          : isJsonErr
-            ? "Format JSON respons AI tidak valid"
-            : compactUpstreamErrorMessage(
-                err instanceof Error ? err.message : "Koneksi ke Gemini API gagal",
-                120
-              ) || "Koneksi ke Gemini API gagal";
         attemptErrors.push(
-          `${model}: ${isTimeout ? errDetail : `HTTP 502 (${errDetail})`}`
+          isTimeout
+            ? `${model}: Timeout`
+            : isJsonErr
+              ? `${model}: 502 (JSON invalid)`
+              : `${model}: 502 (koneksi gagal)`
         );
         lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
         lastStatus = isTimeout ? 504 : 502;
         lastReason = attemptErrors.join(" | ");
 
-        if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
+        if (mIdx + 1 < activeModels.length && deadlineAt - Date.now() > 4_400) {
           if (!isTimeout) {
             await new Promise((resolve) => setTimeout(resolve, 250));
           }
@@ -936,6 +1000,7 @@ export async function POST(req: Request) {
       status: lastStatus,
       reason: attemptErrors.length > 0 ? attemptErrors.join(" | ") : lastReason,
       requestedModel,
+      exhaustedModels: Array.from(exhaustedModels),
       attemptErrors,
       batchesCompleted: 0,
       batchesTotal: 1,

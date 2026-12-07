@@ -2686,8 +2686,143 @@ async function verifyHybridAiMode() {
     assert.equal(jsonFallback200.winningModel, "gemini-3.5-flash-lite");
     assert.equal(jsonFallback200.fallbackOccurred, true);
     assert.ok(
-      jsonFallback200.fallbackReason?.includes("gemini-3.8-flash: HTTP 503 (Model overloaded)"),
-      `Expected fallbackReason to carry upstream 503 message, got ${jsonFallback200.fallbackReason}`
+      jsonFallback200.fallbackReason?.includes("gemini-3.8-flash: 503 (padat)"),
+      `Expected concise 503 fallbackReason, got ${jsonFallback200.fallbackReason}`
+    );
+
+    // gemini-3.5-flash-lite transient 503 must retry once after 1500ms and succeed without calling slower models
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    let lite503Calls = [];
+    const lite503Start = Date.now();
+    globalThis.fetch = async (url) => {
+      lite503Calls.push(String(url));
+      if (lite503Calls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: "UNAVAILABLE",
+              message: "Service temporarily overloaded. See https://ai.google.dev/gemini-api/docs/rate-limits for details.",
+            },
+          }),
+          { status: 503 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      bab1StartIndex: null,
+                      paragraphDecisions: [{ index: 2, role: "body", italicTerms: ["in vitro"] }],
+                      editorialWarnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const resLite503Retry = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.15" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji metode in vitro.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resLite503Retry.status, 200);
+    assert.equal(lite503Calls.length, 2, "gemini-3.5-flash-lite must retry once on 503 before failing over");
+    assert.ok(lite503Calls.every((u) => u.includes("gemini-3.5-flash-lite")), `Expected only lite calls, got ${JSON.stringify(lite503Calls)}`);
+    assert.ok(Date.now() - lite503Start >= 1400, "Lite 503 retry must wait ~1500ms");
+
+    // 429 Quota short-circuit: NEVER retry 429 twice on same model in one loop, record in exhaustedModels, skip across requests, format concise reason without URL dumps
+    let quota429Urls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      quota429Urls.push(u);
+      if (u.includes("gemini-3.5-flash-lite")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: "RESOURCE_EXHAUSTED",
+              message: "Quota exceeded for quota metric 'Generate Content API requests'. Visit https://ai.google.dev/gemini-api/docs/rate-limits",
+            },
+          }),
+          { status: 429 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      bab1StartIndex: null,
+                      paragraphDecisions: [{ index: 2, role: "body", italicTerms: [] }],
+                      editorialWarnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const res429Fallback = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.18" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji kuota.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(res429Fallback.status, 200);
+    assert.equal(
+      quota429Urls.filter((u) => u.includes("gemini-3.5-flash-lite")).length,
+      1,
+      `429 must NEVER retry the same model twice; got ${JSON.stringify(quota429Urls)}`
+    );
+    const json429Fallback = await res429Fallback.json();
+    assert.equal(json429Fallback.fallbackReason, "gemini-3.5-flash-lite: 429 (kuota)");
+    assert.equal(json429Fallback.fallbackReason.includes("https://"), false);
+    assert.ok(json429Fallback.exhaustedModels?.includes("gemini-3.5-flash-lite"));
+
+    // Subsequent batch passing exhaustedModels MUST skip gemini-3.5-flash-lite immediately without hitting 429 again
+    quota429Urls = [];
+    const resShortCircuitNextBatch = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.19" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          exhaustedModels: json429Fallback.exhaustedModels,
+          paragraphs: [{ index: 2, text: "Batch berikutnya.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(resShortCircuitNextBatch.status, 200);
+    assert.equal(
+      quota429Urls.some((u) => u.includes("gemini-3.5-flash-lite")),
+      false,
+      `Subsequent batch must skip exhausted gemini-3.5-flash-lite immediately; got ${JSON.stringify(quota429Urls)}`
     );
 
     // Invalid GEMINI_MODEL defaults cleanly to gemini-3.5-flash-lite; Pass 1 with GEMINI_MODEL=gemini-3.7-flash + HTTP 400 /thinking/i self-heals without thinkingConfig
@@ -2785,12 +2920,12 @@ async function verifyHybridAiMode() {
     assert.equal(res400Diag.status, 502);
     const json400Diag = await res400Diag.json();
     assert.ok(
-      json400Diag.reason.includes("gemini-3.5-flash-lite: HTTP 400 (Invalid JSON payload schema violation at field X)") &&
-        json400Diag.reason.includes("gemini-3.7-flash: HTTP 400 (Invalid JSON payload schema violation at field X)"),
+      json400Diag.reason.includes("gemini-3.5-flash-lite: 400 (Invalid JSON payload schema violation at field X)") &&
+        json400Diag.reason.includes("gemini-3.7-flash: 400 (Invalid JSON payload schema violation at field X)"),
       `Expected full multi-model HTTP 400 diagnostics, got ${json400Diag.reason}`
     );
 
-    // Full chain failure (404, 429, TimeoutError) surfaces exact per-model attemptErrors diagnostics & batchesCompleted=0
+    // Full chain failure (404, 429, TimeoutError) surfaces concise per-model diagnostics & batchesCompleted=0
     globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
     const res404 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
@@ -2802,14 +2937,23 @@ async function verifyHybridAiMode() {
     assert.equal(res404.status, 502);
     const json404 = await res404.json();
     assert.ok(
-      json404.reason.includes("gemini-3.5-flash-lite: HTTP 404") &&
-        json404.reason.includes("gemini-3.7-flash: HTTP 404"),
+      json404.reason.includes("gemini-3.5-flash-lite: 404 (tidak ada)") &&
+        json404.reason.includes("gemini-3.7-flash: 404 (tidak ada)"),
       `Expected per-model 404 reason, got ${json404.reason}`
     );
     assert.equal(json404.batchesCompleted, 0);
     assert.equal(json404.batchesTotal, 1);
 
-    globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota exceeded" } }), { status: 429 });
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            status: "RESOURCE_EXHAUSTED",
+            message: "Quota exceeded. See https://ai.google.dev/gemini-api/docs/rate-limits",
+          },
+        }),
+        { status: 429 }
+      );
     const res429 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
@@ -2819,7 +2963,11 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res429.status, 429);
     const json429 = await res429.json();
-    assert.ok(json429.reason.includes("HTTP 429 (Quota exceeded)"), `Expected 429 reason with Gemini message, got ${json429.reason}`);
+    assert.ok(
+      json429.reason.includes("gemini-3.5-flash-lite: 429 (kuota)") &&
+        !json429.reason.includes("https://"),
+      `Expected concise 429 reason without URL dump, got ${json429.reason}`
+    );
 
     globalThis.fetch = async () => {
       const err = new Error("Aborted");
@@ -2836,9 +2984,8 @@ async function verifyHybridAiMode() {
     assert.equal(resTimeout.status, 504);
     const jsonTimeout = await resTimeout.json();
     assert.ok(
-      jsonTimeout.reason.includes("Timeout") &&
-        jsonTimeout.reason.includes("gemini-3.5-flash-lite"),
-      `Expected per-model timeout diagnostic, got ${jsonTimeout.reason}`
+      jsonTimeout.reason.includes("gemini-3.5-flash-lite: Timeout"),
+      `Expected concise per-model timeout diagnostic, got ${jsonTimeout.reason}`
     );
     assert.equal(jsonTimeout.batchesCompleted, 0);
 
@@ -3842,7 +3989,7 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(jsonPass1.batchesCompleted, 1);
     assert.equal(jsonPass1.batchesTotal, 1);
     assert.equal(jsonPass1.fallbackOccurred, true);
-    assert.ok(jsonPass1.fallbackReason?.includes("HTTP 503"), `Expected 503 fallbackReason on Pass 1, got ${jsonPass1.fallbackReason}`);
+    assert.ok(jsonPass1.fallbackReason?.includes("gemini-3.7-flash: 503 (padat)"), `Expected concise 503 fallbackReason on Pass 1, got ${jsonPass1.fallbackReason}`);
     assert.deepEqual(jsonPass1.documentMap.coverRange, [0, 2]);
     assert.equal(jsonPass1.documentMap.bab1StartIndex, 7);
     assert.equal(jsonPass1.documentMap.bibliographyHeadingIndex, 70);
@@ -4186,7 +4333,7 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
     assert.equal(partialRes.batchesCompleted, 2, `Expected 2/3 batches completed, got ${partialRes.batchesCompleted}`);
     assert.equal(partialRes.batchesTotal, 3, `Expected batchesTotal=3, got ${partialRes.batchesTotal}`);
-    assert.ok(partialRes.fallbackReason?.includes("Timeout (10 detik)"), `Expected 10s Pass 1 timeout detail in fallbackReason, got ${partialRes.fallbackReason}`);
+    assert.ok(partialRes.fallbackReason?.includes("gemini-3.7-flash: Timeout"), `Expected concise Timeout in fallbackReason, got ${partialRes.fallbackReason}`);
 
     const pass2SuccessCalls = upstreamBatchModelsByPhase.filter(
       (e) => e.phase === "pass2:0" || e.phase === "pass2:25"
@@ -4228,8 +4375,16 @@ async function verifyTwoPassAiAndVerifier() {
           index: 8,
           category: "typo",
           snippet: "validasi pada",
-          issue: "Contoh temuan editorial",
+          issue: "Contoh temuan editorial non-otomatis",
           suggestion: "Periksa ejaan",
+        },
+        {
+          index: 8,
+          category: "typo",
+          snippet: "metodee",
+          find: "metodee",
+          replace: "metode",
+          issue: "Typo ejaan ganda pada 'metodee'",
         },
         {
           index: 4,
@@ -4265,7 +4420,7 @@ async function verifyTwoPassAiAndVerifier() {
         `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t xml:space="preserve">1. PENDAHULUAN\t1</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>1. PENDAHULUAN</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t>Sistem menerapkan tools dan framework serta rule validasi pada tanggal tertentu untuk pelanggan tunggal secara massal di Universitas Gadjah Mada.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Sistem menerapkan tools dan framework serta rule metodee validasi pada tanggal tertentu untuk pelanggan tunggal secara massal di Universitas Gadjah Mada.</w:t></w:r></w:p>` +
         `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
         `</w:body></w:document>`
     );
@@ -4293,13 +4448,40 @@ async function verifyTwoPassAiAndVerifier() {
         (emptySparseAiStats?.foreignItalicCount ?? 0) >= 3,
       `Mode AI curated EYD after '1. PENDAHULUAN' must italicize tools/framework/rule (>=3); got ${JSON.stringify(emptySparseAiStats)}`
     );
+    assert.ok(
+      emptySparseAiStats?.appliedPatches?.some(
+        (p) => p.find === "metodee" && p.replace === "metode"
+      ),
+      `Unambiguous typo warning must be promoted into appliedPatches; got ${JSON.stringify(emptySparseAiStats?.appliedPatches)}`
+    );
+    assert.equal(
+      emptySparseAiStats?.remainingEditorialWarnings?.some((w) => w.find === "metodee"),
+      false,
+      "Promoted & applied typo warning must be removed from remainingEditorialWarnings"
+    );
+    assert.equal(
+      emptySparseAiStats?.remainingEditorialWarnings?.length,
+      2,
+      `Expected 2 remaining warnings (non-auto typo + draft_note), got ${JSON.stringify(emptySparseAiStats?.remainingEditorialWarnings)}`
+    );
+    const fixedEmptyXmlText = await (
+      await JSZip.loadAsync(await fixedEmptySparseBlob.arrayBuffer())
+    )
+      .file("word/document.xml")
+      .async("text");
+    assert.equal(
+      fixedEmptyXmlText.includes("metodee"),
+      false,
+      "Promoted typo patch must rewrite 'metodee' -> 'metode' in output OOXML"
+    );
+    assert.ok(fixedEmptyXmlText.includes("metode "));
     const statusPillSummary = buildAiStatusPillSummary({
       source: "ai",
       winningModel: emptySparseAiAnalysis.winningModel,
       modelUsed: emptySparseAiAnalysis.modelUsed,
       batchesCompleted: emptySparseAiAnalysis.batchesCompleted,
       batchesTotal: emptySparseAiAnalysis.batchesTotal,
-      editorialWarnings: emptySparseAiAnalysis.editorialWarnings,
+      editorialWarnings: emptySparseAiStats.remainingEditorialWarnings,
       stats: emptySparseAiStats,
     });
     assert.ok(
@@ -4308,6 +4490,7 @@ async function verifyTwoPassAiAndVerifier() {
         !statusPillSummary.label.includes("0 heading/struktur") &&
         !statusPillSummary.label.includes("0 istilah asing EYD") &&
         statusPillSummary.label.includes(`${emptySparseAiStats.appliedStructureCount} heading/struktur`) &&
+        statusPillSummary.label.includes(`${emptySparseAiStats.typoFixedCount} typo diperbaiki`) &&
         statusPillSummary.label.includes(`${emptySparseAiStats.appliedItalicCount} istilah asing EYD`) &&
         statusPillSummary.label.includes("2 temuan editorial"),
       `UI summary helper must reflect non-zero applied counts instead of raw decisions.length; got ${JSON.stringify(statusPillSummary)}`

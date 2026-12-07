@@ -533,7 +533,10 @@ export default function HomePage() {
             batchesTotal: aiAnalysis.batchesTotal,
             fallbackOccurred: aiAnalysis.fallbackOccurred,
             fallbackReason: aiAnalysis.fallbackReason,
-            editorialWarnings: aiAnalysis.editorialWarnings ?? [],
+            editorialWarnings:
+              measuredStats.remainingEditorialWarnings ??
+              aiAnalysis.editorialWarnings ??
+              [],
             stats: measuredStats,
           });
         } else {

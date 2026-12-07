@@ -74,11 +74,13 @@ import {
   parseNumberingMap,
 } from "./docxClassifier";
 import {
+  extractSafeTypoPatchFromWarning,
   isLatinAcademicTermForEnglishDoc,
   isSafeMechanicalNumberingFix,
   isSafeTextPatch,
   type AiBlueprintRole,
   type AiDocumentAnalysis,
+  type AiEditorialWarning,
   type AiParagraphItalicDecision,
   type AiTextPatch,
 } from "./aiAnalyzerTypes";
@@ -3444,6 +3446,8 @@ export interface AutoFixStats {
   appliedPageBreakCount?: number;
   appliedPatchCount?: number;
   appliedItalicCount?: number;
+  appliedPatches?: Array<AiTextPatch & { index: number }>;
+  remainingEditorialWarnings?: AiEditorialWarning[];
 }
 
 const FOREIGN_BOILERPLATE_ZONE_START_RE =
@@ -5941,6 +5945,12 @@ export async function autoFixDocx(
 
   const aiSpecialRoleMap = new WeakMap<Element, AiBlueprintRole>();
   const aiDecisionByEl = new WeakMap<Element, AiParagraphItalicDecision>();
+  const promotedTypoWarningsByEl = new Map<
+    Element,
+    Array<{ warningIdx: number; patch: AiTextPatch }>
+  >();
+  const appliedPromotedWarningIndices = new Set<number>();
+  const appliedPatchesList: Array<AiTextPatch & { index: number }> = [];
   let aiHeadingStructureCount = 0;
   let aiPageBreakCount = 0;
   let aiNumberingFixCount = 0;
@@ -5963,6 +5973,76 @@ export async function autoFixDocx(
       aiSpecialRoleMap,
       aiDecisionByEl
     );
+
+    const rawWarnings = options.aiAnalysis.editorialWarnings ?? [];
+    if (rawWarnings.length > 0) {
+      const patchSafeRoles = new Set<BlockRole>([
+        "body",
+        "list",
+        "abstract-body",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "caption",
+      ]);
+      const blockByOrigIndex = new Map<number, ClassifiedBlock>();
+      for (const blk of blocks) {
+        if (blk.el.localName !== "p") continue;
+        for (const origIdx of origParaIndicesMap.get(blk.el) ?? []) {
+          blockByOrigIndex.set(origIdx, blk);
+        }
+      }
+
+      for (let wIdx = 0; wIdx < rawWarnings.length; wIdx++) {
+        const w = rawWarnings[wIdx];
+        if (!w || w.category !== "typo") continue;
+        const targetBlk = blockByOrigIndex.get(w.index);
+        if (!targetBlk || !patchSafeRoles.has(targetBlk.role)) continue;
+        const special = aiSpecialRoleMap.get(targetBlk.el);
+        if (
+          special === "cover" ||
+          special === "toc" ||
+          special === "code" ||
+          special === "skip" ||
+          special === "bibliography"
+        ) {
+          continue;
+        }
+        if (
+          hasParagraphDrawing(targetBlk.el) ||
+          hasParagraphMath(targetBlk.el) ||
+          hasTextboxContent(targetBlk.el)
+        ) {
+          continue;
+        }
+        const promotedPatch = extractSafeTypoPatchFromWarning(
+          w,
+          getParagraphText(targetBlk.el)
+        );
+        if (!promotedPatch) continue;
+
+        const existingQueue = promotedTypoWarningsByEl.get(targetBlk.el) ?? [];
+        const existingDecision = aiDecisionByEl.get(targetBlk.el);
+        const dupInDecision = existingDecision?.textPatches?.some(
+          (p) => p.find === promotedPatch.find && p.replace === promotedPatch.replace
+        );
+        const dupInQueue = existingQueue.some(
+          (q) =>
+            q.patch.find === promotedPatch.find &&
+            q.patch.replace === promotedPatch.replace
+        );
+        if (dupInDecision || dupInQueue) {
+          if (dupInDecision) {
+            existingQueue.push({ warningIdx: wIdx, patch: promotedPatch });
+            promotedTypoWarningsByEl.set(targetBlk.el, existingQueue);
+          }
+          continue;
+        }
+        existingQueue.push({ warningIdx: wIdx, patch: promotedPatch });
+        promotedTypoWarningsByEl.set(targetBlk.el, existingQueue);
+      }
+    }
   }
 
   // Lindungi heading utama (DAFTAR PUSTAKA, REFERENSI, LAMPIRAN, dll.) agar tidak pernah mendapat indentasi gantung bibliography
@@ -6262,8 +6342,6 @@ export async function autoFixDocx(
       }
       if (
         isAiMode &&
-        aiDec?.textPatches &&
-        aiDec.textPatches.length > 0 &&
         (blk.role === "body" ||
           blk.role === "list" ||
           blk.role === "abstract-body" ||
@@ -6273,7 +6351,32 @@ export async function autoFixDocx(
           blk.role === "h4" ||
           blk.role === "caption")
       ) {
-        aiTypoFixedCount += applyTextPatchesToRuns(el, aiDec.textPatches);
+        const appliedKeysOnPara = new Set<string>();
+        if (aiDec?.textPatches && aiDec.textPatches.length > 0) {
+          for (const patch of aiDec.textPatches) {
+            if (applyTextPatchesToRuns(el, [patch]) > 0) {
+              aiTypoFixedCount++;
+              appliedPatchesList.push({ ...patch, index: blk.index });
+              appliedKeysOnPara.add(`${patch.find}\u0000${patch.replace}`);
+            }
+          }
+        }
+        const promotedForEl = promotedTypoWarningsByEl.get(el);
+        if (promotedForEl && promotedForEl.length > 0) {
+          for (const item of promotedForEl) {
+            const k = `${item.patch.find}\u0000${item.patch.replace}`;
+            if (appliedKeysOnPara.has(k)) {
+              appliedPromotedWarningIndices.add(item.warningIdx);
+              continue;
+            }
+            if (applyTextPatchesToRuns(el, [item.patch]) > 0) {
+              aiTypoFixedCount++;
+              appliedPatchesList.push({ ...item.patch, index: blk.index });
+              appliedKeysOnPara.add(k);
+              appliedPromotedWarningIndices.add(item.warningIdx);
+            }
+          }
+        }
       }
       cleanSpacesInParagraph(el);
       if (
@@ -7263,6 +7366,10 @@ export async function autoFixDocx(
     }
   }
 
+  const remainingEditorialWarnings = (
+    options?.aiAnalysis?.editorialWarnings ?? []
+  ).filter((_w, idx) => !appliedPromotedWarningIndices.has(idx));
+
   options?.onStats?.({
     mode: isStandardMode ? "standard" : "ai",
     headingStructureCount: aiHeadingStructureCount,
@@ -7274,6 +7381,8 @@ export async function autoFixDocx(
     appliedPageBreakCount: aiPageBreakCount,
     appliedPatchCount: aiNumberingFixCount + aiTypoFixedCount,
     appliedItalicCount: aiForeignItalicCount,
+    appliedPatches: appliedPatchesList,
+    remainingEditorialWarnings,
   });
 
   return await zip.generateAsync({

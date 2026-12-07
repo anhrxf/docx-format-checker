@@ -78,6 +78,8 @@ export interface AiEditorialWarning {
   suggestion?: string;
   suggestedAction?: AiEditorialSuggestedAction;
   replacementText?: string;
+  find?: string;
+  replace?: string;
 }
 
 export interface AiTextPatch {
@@ -117,6 +119,7 @@ export interface AiDocumentAnalysis {
   requestedModel?: string;
   modelUsed?: string;
   winningModel?: string;
+  exhaustedModels?: string[];
   batchesCompleted?: number;
   batchesTotal?: number;
   fallbackOccurred?: boolean;
@@ -203,6 +206,7 @@ export type SanitizedAiRawResponse = Omit<
   | "requestedModel"
   | "modelUsed"
   | "winningModel"
+  | "exhaustedModels"
   | "batchesCompleted"
   | "batchesTotal"
   | "warning"
@@ -295,6 +299,82 @@ export function isSafeTextPatch(
   return true;
 }
 
+const EDITORIAL_COMMENTARY_VERB_RE =
+  /^(?:periksa|cek|hapus|ganti|ubah|tambahkan|sesuaikan|perlu|gunakan|hindari|pastikan|lengkapi|isi|perhatikan|koreksi|review|check|fix|delete|remove)\b/i;
+
+function computeTokenCharSimilarity(a: string, b: string): number {
+  const la = a.toLowerCase().replace(/\s+/g, "");
+  const lb = b.toLowerCase().replace(/\s+/g, "");
+  if (!la || !lb) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of la) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let overlap = 0;
+  for (const ch of lb) {
+    const left = counts.get(ch) ?? 0;
+    if (left > 0) {
+      overlap++;
+      counts.set(ch, left - 1);
+    }
+  }
+  return (2 * overlap) / (la.length + lb.length);
+}
+
+/**
+ * Mempromosikan temuan editorial `category === "typo"` yang memiliki kandidat
+ * perbaikan jelas & aman menjadi `AiTextPatch` bedah saat Auto-Correct aktif.
+ */
+export function extractSafeTypoPatchFromWarning(
+  warning: AiEditorialWarning,
+  originalText: string
+): AiTextPatch | null {
+  if (!warning || warning.category !== "typo") return null;
+  if (warning.suggestedAction === "delete_paragraph") return null;
+
+  if (
+    typeof warning.find === "string" &&
+    typeof warning.replace === "string" &&
+    isSafeTextPatch(warning.find, warning.replace, originalText)
+  ) {
+    return { find: warning.find, replace: warning.replace, reason: warning.issue };
+  }
+
+  if (
+    warning.suggestedAction === "replace_text" &&
+    typeof warning.replacementText === "string" &&
+    isSafeTextPatch(warning.snippet, warning.replacementText, originalText)
+  ) {
+    return {
+      find: warning.snippet,
+      replace: warning.replacementText,
+      reason: warning.issue,
+    };
+  }
+
+  if (typeof warning.suggestion === "string") {
+    const snip = warning.snippet.trim();
+    const sug = warning.suggestion.trim();
+    const snipWords = snip.split(/\s+/);
+    const sugWords = sug.split(/\s+/);
+    if (
+      snip.length >= 3 &&
+      snip.length <= 45 &&
+      sug.length >= 2 &&
+      sug.length <= 50 &&
+      snip !== sug &&
+      snipWords.length <= 3 &&
+      sugWords.length <= 3 &&
+      Math.abs(snipWords.length - sugWords.length) <= 1 &&
+      !EDITORIAL_COMMENTARY_VERB_RE.test(sug) &&
+      computeTokenCharSimilarity(snip, sug) >= 0.45 &&
+      isSafeTextPatch(snip, sug, originalText)
+    ) {
+      return { find: snip, replace: sug, reason: warning.issue };
+    }
+  }
+
+  return null;
+}
+
 export function buildAiActiveRulesSummary(
   rule?: FormatRule | null
 ): AiActiveRulesSummary | undefined {
@@ -353,6 +433,14 @@ export function dedupeEditorialWarnings(
       w.replacementText.trim().length > 0
         ? w.replacementText.trim().slice(0, 1800)
         : undefined;
+    const find =
+      typeof w.find === "string" && w.find.trim().length > 0
+        ? w.find.slice(0, 120)
+        : undefined;
+    const replace =
+      typeof w.replace === "string" && w.replace.trim().length > 0
+        ? w.replace.slice(0, 140)
+        : undefined;
     const dedupeKey = `${w.index}:${w.category}:${snippet.toLowerCase().slice(0, 48)}:${issue.toLowerCase().slice(0, 60)}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -364,6 +452,8 @@ export function dedupeEditorialWarnings(
       ...(suggestion ? { suggestion } : {}),
       ...(suggestedAction ? { suggestedAction } : {}),
       ...(replacementText ? { replacementText } : {}),
+      ...(find ? { find } : {}),
+      ...(replace ? { replace } : {}),
     });
   }
   return out;
@@ -690,6 +780,14 @@ export function sanitizeRawAiResponse(
         rec.replacementText.trim()
           ? rec.replacementText.trim()
           : undefined;
+      const find =
+        typeof rec.find === "string" && rec.find.trim()
+          ? rec.find.trim()
+          : undefined;
+      const replace =
+        typeof rec.replace === "string" && rec.replace.trim()
+          ? rec.replace.trim()
+          : undefined;
       rawEditorialWarnings.push({
         index,
         category: rawCat as AiEditorialCategory,
@@ -698,6 +796,8 @@ export function sanitizeRawAiResponse(
         ...(suggestion ? { suggestion } : {}),
         ...(suggestedAction ? { suggestedAction } : {}),
         ...(replacementText ? { replacementText } : {}),
+        ...(find ? { find } : {}),
+        ...(replace ? { replace } : {}),
       });
     }
   }
