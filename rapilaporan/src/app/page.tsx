@@ -501,6 +501,7 @@ export default function HomePage() {
             headingStructureCount: 0,
             pageBreakCount: 0,
             numberingFixCount: 0,
+            typoFixedCount: 0,
             foreignItalicCount: 0,
           };
           resultBlob = await autoFixDocx(file, rule, {
@@ -539,6 +540,7 @@ export default function HomePage() {
               headingStructureCount: 0,
               pageBreakCount: 0,
               numberingFixCount: 0,
+              typoFixedCount: 0,
               foreignItalicCount: 0,
             },
           });
@@ -618,7 +620,9 @@ export default function HomePage() {
               aiResultStatus.stats.numberingFixCount > 0
                 ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran`
                 : ""
-            } · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${
+            } · ${aiResultStatus.stats.typoFixedCount} typo diperbaiki · ${
+              aiResultStatus.stats.foreignItalicCount
+            } istilah asing EYD · ${
               aiResultStatus.editorialWarnings?.length ?? 0
             } temuan editorial${partialBatchNote}`,
           };

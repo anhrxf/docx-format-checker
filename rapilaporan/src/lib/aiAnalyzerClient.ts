@@ -25,10 +25,10 @@ import {
   hasParagraphMath,
 } from "./ooxml";
 
-const MAX_SINGLE_CALL_PARAGRAPHS = 25;
-const MAX_SINGLE_CALL_CHARS = 8_000;
-const MAX_BATCH_PARAGRAPHS = 25;
-const MAX_BATCH_CHARS = 8_000;
+const MAX_SINGLE_CALL_PARAGRAPHS = 20;
+const MAX_SINGLE_CALL_CHARS = 7_000;
+const MAX_BATCH_PARAGRAPHS = 20;
+const MAX_BATCH_CHARS = 7_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
@@ -530,8 +530,8 @@ export async function analyzeDocumentWithAi(
       inputs.length <= MAX_SINGLE_CALL_PARAGRAPHS &&
       totalInputChars <= MAX_SINGLE_CALL_CHARS;
 
-    // Dokumen ringkas (<= 25 paragraf & <= 8.000 karakter) dikirim dalam 1 panggilan AI gabungan;
-    // dokumen lebih panjang dipecah ketat <= 25 paragraf & <= 8.000 karakter per batch sekuensial.
+    // Dokumen ringkas (<= 20 paragraf & <= 7.000 karakter) dikirim dalam 1 panggilan AI gabungan;
+    // dokumen lebih panjang dipecah ketat <= 20 paragraf & <= 7.000 karakter per batch sekuensial.
     const batches: AiParagraphInput[][] = [];
     if (useSingleCombinedCall) {
       batches.push(inputs);
@@ -718,7 +718,10 @@ export async function analyzeDocumentWithAi(
         } else {
           result = {
             ok: false,
-            reason: `${result.reason} | ${liteRetryResult.reason}`,
+            reason:
+              liteRetryResult.reason === result.reason
+                ? result.reason
+                : `${result.reason} | ${liteRetryResult.reason}`,
             isConfigOrAuthError: liteRetryResult.isConfigOrAuthError,
           };
         }

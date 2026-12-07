@@ -368,7 +368,7 @@ const FOREIGN_SINGLE_WORDS = new Set([
   "profile", "account", "role", "roles", "permission", "permissions",
   "host", "hosting", "bucket", "storage", "socket", "stream", "response",
   "request", "body", "code", "script", "table", "column", "row", "record",
-  "view", "router", "route", "path", "slug", "link", "backlink", "traffic",
+  "view", "router", "route", "rule", "rules", "path", "slug", "link", "backlink", "traffic",
   "bounce", "lead", "leads", "growth", "revenue", "profit", "cost", "budget",
   "fee", "tax", "billing", "cart", "wishlist", "order", "buyer", "seller",
   "merchant", "retail", "wholesale", "stock", "supply", "demand", "forecast",

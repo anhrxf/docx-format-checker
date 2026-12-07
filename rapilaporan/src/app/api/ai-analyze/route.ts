@@ -109,10 +109,12 @@ CORE RULES:
    - "id" or "mixed": Indonesian dominant body -> apply Indonesian EYD V foreign-term italicization rules.
 2. "bab1StartIndex": exact integer index if BAB I / BAB 1 / Chapter 1 main body starts in this batch (else match documentMap or null).
 3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms in ANY domain. NEVER italicize them.
-4. SPARSE "paragraphDecisions" OUTPUT RULE (CRITICAL FOR TOKEN SPEED):
-   - Emit an entry in "paragraphDecisions" ONLY for paragraphs that actually need an action: "role" != "body", OR "pageBreakBefore" === true, OR non-empty "italicTerms" / "excludeTerms" / "textPatches", OR explicit "alignment" (not "keep") / "numberingFix".
-   - OMIT ordinary "body" paragraphs that need no edits or italics — any omitted paragraph index defaults safely to "body".
-   - Never emit redundant "italicTerms": [] when no italics apply and another field is unchanged.
+4. SPARSE "paragraphDecisions" OUTPUT RULE (ACCURATE + COMPACT):
+   - In sparse mode, you may omit ONLY plain "body" paragraphs that have NO foreign terms, NO typos/patches, NO alignment change, and NO pageBreakBefore.
+   - You MUST ALWAYS include entries in "paragraphDecisions" for:
+     * EVERY heading (BAB I..V, chapter, sub-chapter), front-matter title (INTISARI, ABSTRAK, KATA PENGANTAR, DAFTAR ISI), cover line, caption, and bibliography entry needing a role/alignment/pageBreakBefore, AND
+     * EVERY Indonesian body or list paragraph that contains unassimilated foreign technical/Latin terms ("italicTerms"), homonym "excludeTerms", "numberingFix", "textPatches", or "pageBreakBefore".
+   - NEVER return "paragraphDecisions": [] when the batch contains headings, chapters, front-matter titles, captions, or body text with foreign/technical terms.
 5. "paragraphDecisions" structural rules (respect activeRules strictly):
    - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
    - Keep trailing cover lines (institution, city, year) as "role": "cover".
@@ -265,8 +267,8 @@ const FALLBACK_MODEL_CHAIN = [
   "gemini-3.8-flash",
 ] as const;
 const TOTAL_SERVER_BUDGET_MS = 50_000;
-const PRIMARY_TIMEOUT_MS = 14_000;
-const LITE_TIMEOUT_MS = 20_000;
+const PRIMARY_TIMEOUT_MS = 22_000;
+const LITE_TIMEOUT_MS = 18_000;
 
 function resolveEnvGeminiModel(): string {
   const raw = process.env.GEMINI_MODEL?.trim() ?? "";
@@ -699,11 +701,11 @@ export async function POST(req: Request) {
 
     const isLiteModel = /-lite(?:-|$)/i.test(model);
     const perModelTimeoutMs = isLiteModel ? LITE_TIMEOUT_MS : PRIMARY_TIMEOUT_MS;
-    const supportsMinimalThinking =
+    const supportsLowThinking =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
 
-    let omitThinkingConfig = !supportsMinimalThinking;
+    let omitThinkingConfig = !supportsLowThinking;
     let retriedThinking400 = false;
     let retriedTransient = false;
 
@@ -722,7 +724,7 @@ export async function POST(req: Request) {
         temperature: 0,
         maxOutputTokens: 8192,
         ...(!omitThinkingConfig
-          ? { thinkingConfig: { thinkingLevel: "MINIMAL" } }
+          ? { thinkingConfig: { thinkingLevel: "LOW" } }
           : {}),
         responseMimeType: "application/json",
         responseSchema,
@@ -763,7 +765,7 @@ export async function POST(req: Request) {
             status === 400 &&
             !omitThinkingConfig &&
             !retriedThinking400 &&
-            /(?:thinkingConfig|thinkingLevel)/i.test(`${errorStatus} ${errorMessage}`) &&
+            /thinking/i.test(`${errorStatus} ${errorMessage}`) &&
             deadlineAt - Date.now() > 4_000
           ) {
             retriedThinking400 = true;

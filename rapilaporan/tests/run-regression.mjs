@@ -2588,7 +2588,7 @@ async function verifyHybridAiMode() {
     assert.equal(json200.paragraphDecisions[0].numberingFix, "BAB II TINJAUAN PUSTAKA");
     assert.equal(json200.editorialWarnings?.length, 1);
 
-    // Explicit GEMINI_MODEL=gemini-3.7-flash -> uses MINIMAL thinking (never LOW/MEDIUM/HIGH), temperature: 0, maxOutputTokens: 8192,
+    // Explicit GEMINI_MODEL=gemini-3.7-flash -> uses LOW thinking (never MINIMAL), temperature: 0, maxOutputTokens: 8192,
     // and on 503 immediately falls over to gemini-3.5-flash-lite (second in chain) without touching 3.8-flash!
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
     capturedGeminiUrls = [];
@@ -2646,7 +2646,7 @@ async function verifyHybridAiMode() {
     );
     assert.ok(capturedGeminiUrls[0].includes("gemini-3.7-flash"));
     assert.ok(capturedGeminiUrls[1].includes("gemini-3.5-flash-lite"));
-    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "MINIMAL", "3.7-flash must use MINIMAL thinking (never LOW/MEDIUM/HIGH)");
+    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "LOW", "3.7-flash must use LOW thinking (never MINIMAL)");
     assert.equal(capturedConfigs[0]?.temperature, 0);
     assert.equal(capturedConfigs[0]?.maxOutputTokens, 8192);
     assert.equal(capturedConfigs[1]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
@@ -2702,7 +2702,7 @@ async function verifyHybridAiMode() {
           JSON.stringify({
             error: {
               status: "INVALID_ARGUMENT",
-              message: "Unknown name 'thinkingLevel' at 'generation_config.thinking_config'",
+              message: "Thinking level LOW is not supported for this preview variant",
             },
           }),
           { status: 400 }
@@ -2724,11 +2724,11 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(resThinking400Healed.status, 200, "HTTP 400 mentioning thinkingConfig must auto-retry same model without thinkingConfig");
+    assert.equal(resThinking400Healed.status, 200, "HTTP 400 matching /thinking/i must auto-retry same model without thinkingConfig");
     assert.equal(thinking400Urls.length, 2);
     assert.ok(thinking400Urls[0].includes("gemini-3.7-flash"));
     assert.ok(thinking400Urls[1].includes("gemini-3.7-flash"));
-    assert.equal(thinking400Configs[0]?.thinkingConfig?.thinkingLevel, "MINIMAL");
+    assert.equal(thinking400Configs[0]?.thinkingConfig?.thinkingLevel, "LOW");
     assert.equal(thinking400Configs[1]?.thinkingConfig, undefined);
     const jsonThinkingHealed = await resThinking400Healed.json();
     assert.equal(jsonThinkingHealed.modelUsed, "gemini-3.7-flash");
@@ -2892,9 +2892,9 @@ async function verifyHybridAiMode() {
       "route.ts must comply strictly with Gemini OpenAPI 3.0 subset and exclude 2.5-flash"
     );
     assert.equal(
-      /thinkingLevel:\s*["'](?:LOW|MEDIUM|HIGH)["']/i.test(routeSource),
+      /thinkingLevel:\s*["'](?:MINIMAL|MEDIUM|HIGH)["']/i.test(routeSource),
       false,
-      "route.ts must NEVER send LOW/MEDIUM/HIGH thinkingLevel"
+      "route.ts must NEVER send MINIMAL/MEDIUM/HIGH thinkingLevel"
     );
 
     // Client-side single 1200ms retry when API returns 429 before succeeding cleanly
@@ -3098,7 +3098,7 @@ async function verifyHybridAiMode() {
     });
     assert.ok(aiStats && aiStats.headingStructureCount >= 4, `Expected AI structural upgrades >= 4, got ${JSON.stringify(aiStats)}`);
     assert.ok(aiStats.pageBreakCount >= 1, `Expected pageBreakCount >= 1, got ${JSON.stringify(aiStats)}`);
-    assert.ok(aiStats.numberingFixCount >= 2, `Expected numberingFixCount >= 2, got ${JSON.stringify(aiStats)}`);
+    assert.ok(aiStats.numberingFixCount >= 1 && (aiStats.numberingFixCount + aiStats.typoFixedCount) >= 2, `Expected numbering + typo fixes >= 2, got ${JSON.stringify(aiStats)}`);
     assert.ok(aiStats.foreignItalicCount >= 4, `Expected foreignItalicCount >= 4, got ${JSON.stringify(aiStats)}`);
 
     const fixedZip = await JSZip.loadAsync(await fixedHybridBlob.arrayBuffer());
@@ -3730,7 +3730,7 @@ async function verifyTwoPassAiAndVerifier() {
     process.env.GEMINI_API_KEY = "dummy-test-key";
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
 
-    // 1. /api/ai-analyze Pass 1 (pass1-map) + immediate 503->lite fallback (omits thinkingConfig on -lite, MINIMAL on 3.7)
+    // 1. /api/ai-analyze Pass 1 (pass1-map) + immediate 503->lite fallback (omits thinkingConfig on -lite, LOW on 3.7)
     const pass1Configs = [];
     const pass1Urls = [];
     globalThis.fetch = async (url, init) => {
@@ -3804,7 +3804,7 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(pass1Urls.length, 2, `Expected 2 attempts (3.7 -> 3.5-lite), got ${pass1Urls.length}`);
     assert.ok(pass1Urls[0].includes("gemini-3.7-flash"));
     assert.ok(pass1Urls[1].includes("gemini-3.5-flash-lite"));
-    assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingLevel, "MINIMAL");
+    assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingLevel, "LOW");
     assert.equal(pass1Configs[1]?.thinkingConfig, undefined, "Lite fallback MUST omit thinkingConfig on Pass 1");
     const jsonPass1 = await resPass1.json();
     assert.equal(jsonPass1.requestedModel, "gemini-3.7-flash");
@@ -4050,18 +4050,19 @@ async function verifyTwoPassAiAndVerifier() {
       skripsiRule
     );
     assert.equal(pass1Called, true);
-    assert.equal(pass2BatchCount, 3, `Expected 3 Pass 2 batches for 71 inputs, got ${pass2BatchCount}`);
+    assert.equal(pass2BatchCount, 4, `Expected 4 Pass 2 batches for 71 inputs (<=20 per batch), got ${pass2BatchCount}`);
     assert.equal(maxConcurrentPass2, 1, `Expected sequential Pass 2 concurrency = 1, got ${maxConcurrentPass2}`);
     assert.ok(
       pass2StartTimes[1] - pass2StartTimes[0] >= 300 &&
-        pass2StartTimes[2] - pass2StartTimes[1] >= 300,
-      `Expected >= 350ms gap between sequential Pass 2 calls, got diffs [${pass2StartTimes[1] - pass2StartTimes[0]}, ${pass2StartTimes[2] - pass2StartTimes[1]}]`
+        pass2StartTimes[2] - pass2StartTimes[1] >= 300 &&
+        pass2StartTimes[3] - pass2StartTimes[2] >= 300,
+      `Expected >= 350ms gap between sequential Pass 2 calls, got diffs [${pass2StartTimes[1] - pass2StartTimes[0]}, ${pass2StartTimes[2] - pass2StartTimes[1]}, ${pass2StartTimes[3] - pass2StartTimes[2]}]`
     );
     assert.equal(twoPassRes.requestedModel, "gemini-3.7-flash");
     assert.equal(twoPassRes.modelUsed, "gemini-3.8-flash");
     assert.equal(twoPassRes.winningModel, "gemini-3.8-flash");
-    assert.equal(twoPassRes.batchesCompleted, 3);
-    assert.equal(twoPassRes.batchesTotal, 3);
+    assert.equal(twoPassRes.batchesCompleted, 4);
+    assert.equal(twoPassRes.batchesTotal, 4);
     assert.equal(twoPassRes.fallbackOccurred, true);
     assert.ok(twoPassRes.fallbackReason?.includes("HTTP 503"));
     assert.equal(twoPassRes.editorialWarnings?.length, 3, "Expected 3 clean editorialWarnings merged from Pass 2");
@@ -4135,9 +4136,9 @@ async function verifyTwoPassAiAndVerifier() {
         throw timeoutErr;
       }
 
-      // Final batch (3rd Pass 2 batch, starting >= index 50) fails hard on all models to verify partial batch retention (2/3)!
+      // Final batch (4th Pass 2 batch, starting >= index 60) fails hard on all models to verify partial batch retention (3/4)!
       const firstIdx = userJson.paragraphs?.[0]?.index ?? 0;
-      if (firstIdx >= 49) {
+      if (firstIdx >= 60) {
         return new Response(
           JSON.stringify({ error: { status: "INTERNAL", message: "Simulated partial batch outage" } }),
           { status: 500 }
@@ -4157,9 +4158,9 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(partialRes.source, "ai", "Partial batch failure must preserve AI results from successful batches instead of 0 heading/struktur fallback");
     assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite", "After batch 1 timeout on 3.7-flash, winningModel must stick to gemini-3.5-flash-lite");
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
-    assert.equal(partialRes.batchesCompleted, 2, `Expected 2/3 batches completed, got ${partialRes.batchesCompleted}`);
-    assert.equal(partialRes.batchesTotal, 3, `Expected batchesTotal=3, got ${partialRes.batchesTotal}`);
-    assert.ok(partialRes.fallbackReason?.includes("Timeout (14 detik)"), `Expected 14s timeout detail in fallbackReason, got ${partialRes.fallbackReason}`);
+    assert.equal(partialRes.batchesCompleted, 3, `Expected 3/4 batches completed, got ${partialRes.batchesCompleted}`);
+    assert.equal(partialRes.batchesTotal, 4, `Expected batchesTotal=4, got ${partialRes.batchesTotal}`);
+    assert.ok(partialRes.fallbackReason?.includes("Timeout (22 detik)"), `Expected 22s timeout detail in fallbackReason, got ${partialRes.fallbackReason}`);
 
     const pass2Calls = upstreamBatchModelsByPhase.filter((e) => e.phase.startsWith("pass2:"));
     const batch1Idx0Calls = pass2Calls.filter((e) => e.phase === "pass2:0");
@@ -4176,6 +4177,163 @@ async function verifyTwoPassAiAndVerifier() {
       false,
       `Batch 2 must reuse winningModel gemini-3.5-flash-lite directly without retrying timed-out 3.7-flash; got ${JSON.stringify(laterCallsToBatch2)}`
     );
+
+    // 4. Sparse empty decisions: [] alongside Pass 1 documentMap must STILL hydrate heading/struktur > 0 & curated EYD > 0
+    // on Indonesian prose (tools, framework, rule), while Mode Standar adds 0 italics & English papers add 0 English italics!
+    const emptySparseAiAnalysis = {
+      documentLanguage: "id",
+      detectedProperNouns: ["Universitas Gadjah Mada"],
+      bab1StartIndex: 7,
+      paragraphDecisions: [],
+      roleSuggestions: [],
+      documentMap: {
+        documentLanguage: "id",
+        coverRange: [0, 2],
+        frontMatterRange: [3, 6],
+        tocRange: [5, 6],
+        bab1StartIndex: 7,
+        bibliographyHeadingIndex: 68,
+        appendixHeadingIndex: 70,
+        chapterIndices: [3, 5, 7, 68, 70],
+        detectedProperNouns: ["Universitas Gadjah Mada"],
+      },
+      editorialWarnings: [],
+      winningModel: "gemini-3.5-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      batchesCompleted: 4,
+      batchesTotal: 4,
+      source: "ai",
+    };
+
+    const sparseRuleZip = new JSZip();
+    sparseRuleZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+    );
+    sparseRuleZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    sparseRuleZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>JUDUL PENELITIAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Tahun 2025</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>INTISARI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Ringkasan penelitian membahas evaluasi sistem berbasis data di kampus.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">BAB I PENDAHULUAN\t1</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Sistem menerapkan tools dan framework serta rule validasi pada tanggal tertentu untuk pelanggan tunggal secara massal di Universitas Gadjah Mada.</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+    const sparseRuleFile = new File([await sparseRuleZip.generateAsync({ type: "nodebuffer" })], "sparse-empty.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    let emptySparseAiStats = null;
+    const fixedEmptySparseBlob = await autoFixDocx(sparseRuleFile, skripsiRule, {
+      mode: "ai",
+      aiAnalysis: {
+        ...emptySparseAiAnalysis,
+        documentMap: {
+          ...emptySparseAiAnalysis.documentMap,
+          bibliographyHeadingIndex: null,
+          appendixHeadingIndex: null,
+          chapterIndices: [3, 5, 7],
+        },
+      },
+      onStats: (s) => {
+        emptySparseAiStats = s;
+      },
+    });
+    assert.ok(
+      (emptySparseAiStats?.headingStructureCount ?? 0) > 0,
+      `Even when Pass 2 returns empty decisions: [], Pass 1 documentMap must hydrate headingStructureCount > 0; got ${JSON.stringify(emptySparseAiStats)}`
+    );
+    assert.ok(
+      (emptySparseAiStats?.foreignItalicCount ?? 0) >= 3,
+      `Mode AI curated EYD on omitted Indonesian prose must italicize tools/framework/rule (>=3); got ${JSON.stringify(emptySparseAiStats)}`
+    );
+    const fixedEmptySparseDoc = parser.parseFromString(
+      await (await JSZip.loadAsync(await fixedEmptySparseBlob.arrayBuffer())).file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const sparseOutPs = Array.from(fixedEmptySparseDoc.getElementsByTagNameNS(W_NS, "p"));
+    const sparseProseP = sparseOutPs.find((p) => getParaText(p).includes("tools dan framework"));
+    assert.ok(sparseProseP);
+    const sparseProseRuns = directChildren(sparseProseP, "r").map((r) => ({
+      text: getParaText(r),
+      italic: Boolean(
+        directChild(directChild(r, "rPr"), "i") &&
+          attrW(directChild(directChild(r, "rPr"), "i"), "val") !== "0"
+      ),
+    }));
+    for (const kw of ["tools", "framework", "rule"]) {
+      assert.ok(
+        sparseProseRuns.some((r) => r.italic && r.text.toLowerCase().includes(kw)),
+        `Expected '${kw}' italicized in Mode AI empty-decisions fallback; got ${JSON.stringify(sparseProseRuns)}`
+      );
+    }
+    for (const safeWord of ["tanggal", "pelanggan", "tunggal", "massal", "Universitas Gadjah Mada"]) {
+      assert.equal(
+        sparseProseRuns.some((r) => r.italic && r.text.toLowerCase().includes(safeWord.toLowerCase())),
+        false,
+        `Safe/KBBI/ProperNoun word '${safeWord}' must remain upright; got ${JSON.stringify(sparseProseRuns)}`
+      );
+    }
+
+    // Mode Standar on the exact same document must keep 0 EYD italics
+    let emptySparseStdStats = null;
+    await autoFixDocx(sparseRuleFile, skripsiRule, {
+      mode: "standard",
+      onStats: (s) => {
+        emptySparseStdStats = s;
+      },
+    });
+    assert.equal(emptySparseStdStats?.foreignItalicCount, 0, "Mode Standar must keep 0 EYD italics");
+
+    // Predominantly English academic document with empty decisions: [] must NEVER italicize English technical nouns
+    const enPaperZip = new JSZip();
+    enPaperZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+    );
+    enPaperZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    enPaperZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>1. INTRODUCTION</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>This study evaluates automated tools and validation framework components with rule verification for academic publishing across institutional repositories.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>The proposed system improves structural consistency and formatting accuracy for university manuscripts.</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+    const enPaperFile = new File([await enPaperZip.generateAsync({ type: "nodebuffer" })], "en-paper.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    let enStats = null;
+    await autoFixDocx(enPaperFile, FORMAT_PRESETS.find((r) => r.id === "ieee-conference") ?? skripsiRule, {
+      mode: "ai",
+      aiAnalysis: {
+        documentLanguage: "en",
+        detectedProperNouns: [],
+        bab1StartIndex: 0,
+        paragraphDecisions: [],
+        roleSuggestions: [],
+        editorialWarnings: [],
+        source: "ai",
+      },
+      onStats: (s) => {
+        enStats = s;
+      },
+    });
+    assert.equal(enStats?.foreignItalicCount, 0, "English academic papers must NOT italicize English technical nouns");
 
     // Cover <w:sectPr> must sit ON "Tahun 2025", never on an earlier cover paragraph
     const yearPara = outPs.find((p) => getParaText(p) === "Tahun 2025");

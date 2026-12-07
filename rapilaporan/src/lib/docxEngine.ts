@@ -3438,6 +3438,7 @@ export interface AutoFixStats {
   headingStructureCount: number;
   pageBreakCount: number;
   numberingFixCount: number;
+  typoFixedCount: number;
   foreignItalicCount: number;
 }
 
@@ -3601,10 +3602,7 @@ function shouldCheckForeignTerms(
         d.italicTerms.some((term) => isLatinAcademicTermForEnglishDoc(term))
       );
     }
-    return (
-      rule.italicizeForeignTerms !== false ||
-      aiAnalysis.paragraphDecisions.some((d) => d.italicTerms.length > 0)
-    );
+    return true;
   }
   if (!rule.italicizeForeignTerms) return false;
   const samples: string[] = [];
@@ -3955,6 +3953,11 @@ function applyAiBlueprintDirectives(
   let headingStructureCount = 0;
   let inBibliographyZone = false;
   const docMap = aiAnalysis.documentMap;
+  const chapterIndexSet = new Set(docMap?.chapterIndices ?? []);
+  const inOrigRange = (range: [number, number] | null | undefined, indices: number[]) =>
+    Boolean(range && indices.some((idx) => idx >= range[0] && idx <= range[1]));
+  const matchesOrigIndex = (targetIdx: number | null | undefined, indices: number[]) =>
+    typeof targetIdx === "number" && indices.includes(targetIdx);
 
   for (const blk of blocks) {
     if (blk.el.localName !== "p") continue;
@@ -3967,19 +3970,61 @@ function applyAiBlueprintDirectives(
 
     const trimmed = blk.text.trim();
     const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+    const hasProtectedMedia =
+      hasParagraphDrawing(blk.el) ||
+      hasParagraphMath(blk.el) ||
+      hasTextboxContent(blk.el);
+
+    if (
+      !hasProtectedMedia &&
+      trimmed &&
+      inOrigRange(docMap?.coverRange, origIndices) &&
+      !dec?.role
+    ) {
+      aiSpecialRoleMap.set(blk.el, "cover");
+      if (blk.role !== "cover" && blk.role !== "cover-table") {
+        blk.role = "cover";
+      }
+      headingStructureCount++;
+      continue;
+    }
+
+    if (
+      !hasProtectedMedia &&
+      trimmed &&
+      inOrigRange(docMap?.tocRange, origIndices) &&
+      !dec?.role
+    ) {
+      if (
+        blk.role === "toc-heading" ||
+        /^(?:DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:TABLES|FIGURES))\b/i.test(
+          trimmed
+        )
+      ) {
+        blk.role = "toc-heading";
+        aiSpecialRoleMap.set(blk.el, "front_matter_title");
+        headingStructureCount++;
+      } else if (
+        blk.role !== "toc-entry" &&
+        blk.role !== "toc" &&
+        !/^TOC\d*$/i.test(blk.pStyleVal)
+      ) {
+        aiSpecialRoleMap.set(blk.el, "toc");
+        blk.role = "toc";
+        headingStructureCount++;
+      }
+      continue;
+    }
+
     const isBibHeadingParagraph =
       BIB_HEADING_RE.test(trimmed) ||
-      (docMap?.bibliographyHeadingIndex !== null &&
-        docMap?.bibliographyHeadingIndex !== undefined &&
-        origIndices.includes(docMap.bibliographyHeadingIndex));
+      matchesOrigIndex(docMap?.bibliographyHeadingIndex, origIndices);
     const exitsBibToPostSection =
       /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(trimmed) ||
       /^APPENDIX\b/i.test(trimmed) ||
       /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
       /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|AUTHOR\s+BIOGRAPHY)\b/i.test(trimmed) ||
-      (docMap?.appendixHeadingIndex !== null &&
-        docMap?.appendixHeadingIndex !== undefined &&
-        origIndices.includes(docMap.appendixHeadingIndex));
+      matchesOrigIndex(docMap?.appendixHeadingIndex, origIndices);
 
     if (exitsBibToPostSection) {
       inBibliographyZone = false;
@@ -4000,9 +4045,7 @@ function applyAiBlueprintDirectives(
       (AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) &&
         !isProtectedTopHeadingText(trimmed) &&
         origApplyHeadingLevel === 0) ||
-      hasParagraphDrawing(blk.el) ||
-      hasParagraphMath(blk.el) ||
-      hasTextboxContent(blk.el)
+      hasProtectedMedia
     ) {
       continue;
     }
@@ -4021,12 +4064,39 @@ function applyAiBlueprintDirectives(
       continue;
     }
 
+    const inDocMapChapter =
+      !inBibliographyZone &&
+      origIndices.some((idx) => chapterIndexSet.has(idx)) &&
+      trimmed.length <= 140;
+    const isDocMapBibHeading =
+      isBibHeadingParagraph ||
+      matchesOrigIndex(docMap?.bibliographyHeadingIndex, origIndices);
+    const isDocMapAppendixHeading = matchesOrigIndex(
+      docMap?.appendixHeadingIndex,
+      origIndices
+    );
+    const isDocMapBab1 = matchesOrigIndex(docMap?.bab1StartIndex, origIndices);
+    const inDocMapFrontMatter = inOrigRange(docMap?.frontMatterRange, origIndices);
+    const hasDocMapHeadingSignal =
+      inDocMapChapter ||
+      isDocMapBibHeading ||
+      isDocMapAppendixHeading ||
+      isDocMapBab1 ||
+      (inDocMapFrontMatter && FRONT_MATTER_HEADING_RE.test(trimmed));
+
     if (
       (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
-      origApplyHeadingLevel > 0
+      origApplyHeadingLevel > 0 ||
+      hasDocMapHeadingSignal
     ) {
       const targetRole: BlockRole =
-        isProtectedTopHeadingText(trimmed) || origApplyHeadingLevel === 1
+        isProtectedTopHeadingText(trimmed) ||
+        origApplyHeadingLevel === 1 ||
+        inDocMapChapter ||
+        isDocMapBibHeading ||
+        isDocMapAppendixHeading ||
+        isDocMapBab1 ||
+        (inDocMapFrontMatter && FRONT_MATTER_HEADING_RE.test(trimmed))
           ? blk.role === "toc-heading"
             ? "toc-heading"
             : "h1"
@@ -4036,7 +4106,11 @@ function applyAiBlueprintDirectives(
       if (blk.role !== targetRole) {
         blk.role = targetRole;
         headingStructureCount++;
-      } else if (dec?.role && dec.role !== "body" && dec.role !== "skip") {
+      } else if (
+        (dec?.role && dec.role !== "body" && dec.role !== "skip") ||
+        hasDocMapHeadingSignal ||
+        origApplyHeadingLevel > 0
+      ) {
         headingStructureCount++;
       }
       if (
@@ -4044,10 +4118,12 @@ function applyAiBlueprintDirectives(
         (FRONT_MATTER_HEADING_RE.test(trimmed) ||
           (!isBibHeadingParagraph &&
             !/^LAMPIRAN\b/i.test(trimmed) &&
+            !/^APPENDIX\b/i.test(trimmed) &&
             !/^BAB\s+/i.test(trimmed) &&
-            origApplyHeadingLevel === 1 &&
-            typeof docMap?.bab1StartIndex === "number" &&
-            origIndices.some((idx) => idx < docMap.bab1StartIndex!))) &&
+            (inDocMapFrontMatter ||
+              (origApplyHeadingLevel === 1 &&
+                typeof docMap?.bab1StartIndex === "number" &&
+                origIndices.some((idx) => idx < docMap.bab1StartIndex!))))) &&
         !isBibHeadingParagraph &&
         !/^LAMPIRAN\b/i.test(trimmed)
       ) {
@@ -4379,9 +4455,11 @@ function buildHybridForeignFinder(
 
   const aiItalicTerms: string[] = [];
   const aiExcludeTerms: string[] = [];
+  let hasExplicitDecision = false;
   for (const idx of origIndices) {
     const dec = decisionMap.get(idx);
     if (!dec) continue;
+    hasExplicitDecision = true;
     if (dec.italicTerms.length > 0) aiItalicTerms.push(...dec.italicTerms);
     if (dec.excludeTerms && dec.excludeTerms.length > 0) {
       aiExcludeTerms.push(...dec.excludeTerms);
@@ -4393,8 +4471,11 @@ function buildHybridForeignFinder(
       ? aiItalicTerms.filter((term) => isLatinAcademicTermForEnglishDoc(term))
       : aiItalicTerms;
 
+  // Bila paragraf Bahasa Indonesia dilewati oleh sparse Pass 2 (!hasExplicitDecision),
+  // jalankan leksikon EYD terkurasi presisi tinggi agar istilah asing tetap dimiringkan
+  // sementara penolakan eksplisit AI (italicTerms: []) pada paragraf yang sudah dinilai tetap otoritatif.
   const opts: HybridForeignOptions = {
-    aiAuthoritative: true,
+    aiAuthoritative: dominantLanguage === "en" || hasExplicitDecision,
     aiProperNouns: aiAnalysis.detectedProperNouns,
     aiItalicTerms: effectiveItalicTerms,
     aiExcludeTerms: dominantLanguage === "en" ? [] : aiExcludeTerms,
@@ -5838,6 +5919,7 @@ export async function autoFixDocx(
   let aiHeadingStructureCount = 0;
   let aiPageBreakCount = 0;
   let aiNumberingFixCount = 0;
+  let aiTypoFixedCount = 0;
   let aiForeignItalicCount = 0;
 
   if (autoCorrect && isAiMode && options?.aiAnalysis?.source === "ai") {
@@ -6166,7 +6248,7 @@ export async function autoFixDocx(
           blk.role === "h4" ||
           blk.role === "caption")
       ) {
-        aiNumberingFixCount += applyTextPatchesToRuns(el, aiDec.textPatches);
+        aiTypoFixedCount += applyTextPatchesToRuns(el, aiDec.textPatches);
       }
       cleanSpacesInParagraph(el);
       if (
@@ -6176,7 +6258,7 @@ export async function autoFixDocx(
           blk.role === "abstract-body")
       ) {
         if (cleanStrayBodyPunctuationInRuns(el)) {
-          aiNumberingFixCount++;
+          aiTypoFixedCount++;
         }
       }
     }
@@ -7161,6 +7243,7 @@ export async function autoFixDocx(
     headingStructureCount: aiHeadingStructureCount,
     pageBreakCount: aiPageBreakCount,
     numberingFixCount: aiNumberingFixCount,
+    typoFixedCount: aiTypoFixedCount,
     foreignItalicCount: aiForeignItalicCount,
   });
 
