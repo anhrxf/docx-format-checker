@@ -2471,13 +2471,14 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res413Chars.status, 413, `Expected 413 for >25k chars, got ${res413Chars.status}`);
 
-    // C. Route Handler: Mocked 200 Gemini JSON response + thinkingConfig / thought part / sanitizer
-    delete process.env.GEMINI_MODEL; // verify default gemini-3.8-flash behavior
-    let capturedGeminiUrl = "";
-    let capturedGeminiInit = null;
+    // C. Route Handler: Default model chain (gemini-3.5-flash-lite -> 3.7-flash -> 3.8-flash -> 2.5-flash-lite) + Anti-503 fallback + expanded blueprint
+    delete process.env.GEMINI_MODEL;
+    let capturedGeminiUrls = [];
+    let capturedConfigs = [];
     globalThis.fetch = async (url, init) => {
-      capturedGeminiUrl = String(url);
-      capturedGeminiInit = init;
+      capturedGeminiUrls.push(String(url));
+      const parsedBody = JSON.parse(String(init?.body ?? "{}"));
+      capturedConfigs.push({ headers: init?.headers, generationConfig: parsedBody.generationConfig });
       const upstreamPayload = {
         candidates: [
           {
@@ -2491,20 +2492,26 @@ async function verifyHybridAiMode() {
                   text: JSON.stringify({
                     documentLanguage: "id",
                     detectedProperNouns: ["PT Nusantara Smart Logistics"],
+                    bab1StartIndex: 2,
                     paragraphDecisions: [
                       {
                         index: 2,
+                        role: "heading1",
+                        pageBreakBefore: true,
+                        alignment: "center",
+                        numberingFix: "BAB II TINJAUAN PUSTAKA",
+                        italicTerms: [],
+                      },
+                      {
+                        index: 3,
+                        role: "body",
                         italicTerms: ["in vitro", "accrual basis", "actus reus"],
                         excludeTerms: ["modal"],
                       },
                       {
-                        index: 999, // invalid index must be stripped by sanitizeRawAiResponse
+                        index: 999, // invalid index must be stripped
                         italicTerms: ["hallucinated"],
                       },
-                    ],
-                    roleSuggestions: [
-                      { index: 3, suggestedRole: "h2", confidence: "high" },
-                      { index: 999, suggestedRole: "h1", confidence: "high" },
                     ],
                   }),
                 },
@@ -2525,31 +2532,64 @@ async function verifyHybridAiMode() {
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.4" },
         body: JSON.stringify({
           paragraphs: [
-            { index: 2, text: "Penelitian memakai in vitro dan accrual basis.", localRole: "body" },
-            { index: 3, text: "Tinjauan Farmakologi Klinis", localRole: "body" },
+            { index: 2, text: "BAB IITINJAUAN PUSTAKA", localRole: "body", isBold: true },
+            { index: 3, text: "Penelitian memakai in vitro dan accrual basis.", localRole: "body" },
           ],
         }),
       })
     );
     assert.equal(res200.status, 200, `Expected 200 from /api/ai-analyze, got ${res200.status}`);
     assert.ok(
-      capturedGeminiUrl.includes("gemini-3.8-flash:generateContent"),
-      `Expected default gemini-3.8-flash endpoint, got ${capturedGeminiUrl}`
+      capturedGeminiUrls[0].includes("gemini-3.5-flash-lite:generateContent"),
+      `Expected default primary model gemini-3.5-flash-lite, got ${capturedGeminiUrls[0]}`
     );
-    assert.equal(capturedGeminiInit?.headers?.["x-goog-api-key"], "dummy-test-key");
-    const parsed38Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
-    assert.equal(parsed38Body.generationConfig?.thinkingConfig?.thinkingLevel, "LOW");
-    assert.equal(parsed38Body.generationConfig?.temperature, undefined);
-    const json200 = await res200.json();
-    assert.deepEqual(json200.detectedProperNouns, ["PT Nusantara Smart Logistics"]);
-    assert.equal(json200.paragraphDecisions.length, 1);
-    assert.equal(json200.paragraphDecisions[0].index, 2);
-    assert.equal(json200.roleSuggestions.length, 1);
-    assert.equal(json200.roleSuggestions[0].index, 3);
+    assert.equal(capturedConfigs[0]?.headers?.["x-goog-api-key"], "dummy-test-key");
+    assert.equal(capturedConfigs[0]?.generationConfig?.thinkingConfig, undefined, "gemini-3.5-flash-lite must omit thinkingConfig");
+    assert.equal(capturedConfigs[0]?.generationConfig?.temperature, undefined, "Gemini 3.x must omit temperature");
 
-    // Non-3.x model (gemini-2.5-flash) uses temperature and omits Gemini 3 thinkingLevel
-    process.env.GEMINI_MODEL = "gemini-2.5-flash";
-    const res25 = await aiAnalyzePost(
+    const json200 = await res200.json();
+    assert.equal(json200.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(json200.bab1StartIndex, 2);
+    assert.deepEqual(json200.detectedProperNouns, ["PT Nusantara Smart Logistics"]);
+    assert.equal(json200.paragraphDecisions.length, 2);
+    assert.equal(json200.paragraphDecisions[0].numberingFix, "BAB II TINJAUAN PUSTAKA");
+
+    // Anti-503 Model Fallback Chain: first model returns 503 -> automatically waits & succeeds on gemini-3.7-flash with thinkingLevel="LOW"
+    capturedGeminiUrls = [];
+    capturedConfigs = [];
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      capturedGeminiUrls.push(urlStr);
+      capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
+      if (urlStr.includes("gemini-3.5-flash-lite")) {
+        return new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      bab1StartIndex: null,
+                      paragraphDecisions: [
+                        { index: 2, role: "body", italicTerms: ["in vitro"] },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const resFallback200 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.5" },
@@ -2558,14 +2598,28 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(res25.status, 200);
-    const parsed25Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
-    assert.equal(parsed25Body.generationConfig?.temperature, 0.1);
-    assert.equal(parsed25Body.generationConfig?.thinkingConfig, undefined);
+    assert.equal(resFallback200.status, 200, "Anti-503 fallback chain must return 200 when second model succeeds");
+    assert.equal(capturedGeminiUrls.length, 2, `Expected 2 model attempts, got ${capturedGeminiUrls.length}`);
+    assert.ok(capturedGeminiUrls[0].includes("gemini-3.5-flash-lite"));
+    assert.ok(capturedGeminiUrls[1].includes("gemini-3.7-flash"));
+    assert.equal(capturedConfigs[0]?.thinkingConfig, undefined, "First lite attempt omits thinkingConfig");
+    assert.equal(capturedConfigs[1]?.thinkingConfig?.thinkingLevel, "LOW", "gemini-3.7-flash attempt sets thinkingLevel LOW");
+    const jsonFallback200 = await resFallback200.json();
+    assert.equal(jsonFallback200.modelUsed, "gemini-3.7-flash");
 
-    // Gemini 3 lite variant omits unsupported thinkingLevel and temperature
-    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
-    const res35Lite = await aiAnalyzePost(
+    // Non-3.x model (gemini-2.5-flash-lite) uses temperature and omits thinkingConfig
+    process.env.GEMINI_MODEL = "gemini-2.5-flash-lite";
+    capturedConfigs = [];
+    globalThis.fetch = async (_url, init) => {
+      capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [] }) }] } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const res25Lite = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.6" },
@@ -2574,13 +2628,12 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(res35Lite.status, 200);
-    const parsed35Body = JSON.parse(String(capturedGeminiInit?.body ?? "{}"));
-    assert.equal(parsed35Body.generationConfig?.thinkingConfig, undefined);
-    assert.equal(parsed35Body.generationConfig?.temperature, undefined);
+    assert.equal(res25Lite.status, 200);
+    assert.equal(capturedConfigs[0]?.temperature, 0.1);
+    assert.equal(capturedConfigs[0]?.thinkingConfig, undefined);
 
-    // Upstream 404, 429, and TimeoutError return explicit non-sensitive reasons
-    process.env.GEMINI_MODEL = "gemini-3.8-flash";
+    // Full chain failure (all 4 models return 404, 429, TimeoutError) surfaces exact non-sensitive reason
+    delete process.env.GEMINI_MODEL;
     globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
     const res404 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
@@ -2656,10 +2709,12 @@ async function verifyHybridAiMode() {
         `<w:p><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Terima kasih untuk Pendamping dan anggaran dukungan software uji.</w:t></w:r></w:p>` +
         `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t xml:space="preserve">Penelitian di PT Nusantara Smart Logistics meneliti uji in vitro, pencatatan accrual basis, asas actus reus (Brown et al., 2021; Smith, 2020), investasi modal, serta komponen modal dialog untuk pelanggan tunggal secara massal daring melalui sistem web normalisasi dan label produk pada tanggal tersebut. Lampiran https://example.com/api serta laporan_keuangan.csv memakai API HTML dan user_id_key.</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t>Pengujian memakai alur workflow dan database terpisah.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">Penelitian di PT Nusantara Smart Logistics meneliti uji in vitro, pencatatan accrual basis, asas actus reus (Brown et al., 2021; Smith, 2020), investasi modal, serta komponen modal dialog untuk pelanggan tunggal secara massal daring melalui sistem web normalisasi dan label produk pada tanggal tersebut. . Lampiran https://example.com/api serta laporan_keuangan.csv memakai API HTML dan user_id_key.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>BAB IITINJAUAN PUSTAKA</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Tinjauan Farmakologi Klinis</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t>Pembahasan ini melengkapi kajian klinis serta evaluasi audit anggaran perusahaan.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Pengujian memakai alur workflow dan database terpisah.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Tabel 1. Hasil Evaluasi Klinis</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Sumber: Olahan Data Peneliti (2025)</w:t></w:r></w:p>` +
         `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
         `</w:body></w:document>`
     );
@@ -2686,24 +2741,40 @@ async function verifyHybridAiMode() {
     assert.equal(fallbackResult.fallbackReason, "Model 404 / tidak ditemukan (gemini-3.8-flash)");
     assert.ok(fallbackResult.warning?.includes("Model 404 / tidak ditemukan"));
 
-    // Simulate /api/ai-analyze returning rich hybrid guidance INCLUDING deliberate KBBI/URL/citation traps
+    // Simulate /api/ai-analyze returning full "Siap Jadi" blueprint INCLUDING deliberate KBBI/URL/citation traps
     globalThis.fetch = async (_url, init) => {
       const reqPayload = JSON.parse(String(init?.body ?? "{}"));
       const sentTexts = reqPayload.paragraphs.map((p) => p.text);
-      for (const excludedText of [/Pendamping dan Dekan/i, /Motto kami/i, /plagiarisme/i, /anggaran dukungan/i]) {
+      for (const excludedText of [/Pendamping dan Dekan/i, /plagiarisme/i]) {
         assert.equal(
           sentTexts.some((t) => excludedText.test(t)),
           false,
-          `Front-matter boilerplate (${excludedText}) must never be uploaded to AI`
+          `Pengesahan/Pernyataan Keaslian (${excludedText}) must never be uploaded to AI`
         );
       }
       return new Response(
         JSON.stringify({
           documentLanguage: "id",
           detectedProperNouns: ["PT Nusantara Smart Logistics"],
+          bab1StartIndex: 8,
+          modelUsed: "gemini-3.7-flash",
           paragraphDecisions: [
             {
+              index: 2,
+              role: "front_matter_title",
+              pageBreakBefore: true,
+              alignment: "center",
+              italicTerms: [],
+            },
+            {
+              index: 3,
+              role: "front_matter_body",
+              alignment: "center",
+              italicTerms: ["software"], // must stay guarded out on front_matter_body!
+            },
+            {
               index: 9,
+              role: "body",
               italicTerms: [
                 "in vitro",
                 "accrual basis",
@@ -2723,10 +2794,36 @@ async function verifyHybridAiMode() {
             },
             {
               index: 10,
-              italicTerms: [], // AI explicitly chose NO italics here (whereas Local Mode WOULD italicize workflow/database!)
+              role: "heading1",
+              pageBreakBefore: true,
+              alignment: "center",
+              numberingFix: "BAB II TINJAUAN PUSTAKA",
+              italicTerms: [],
+            },
+            {
+              index: 11,
+              role: "heading2",
+              alignment: "left",
+              italicTerms: [],
+            },
+            {
+              index: 12,
+              role: "body",
+              italicTerms: [], // AI chose no italics here -> AI must be authoritative!
+            },
+            {
+              index: 13,
+              role: "caption_table",
+              alignment: "center",
+              italicTerms: [],
+            },
+            {
+              index: 14,
+              role: "table_source",
+              alignment: "left",
+              italicTerms: [],
             },
           ],
-          roleSuggestions: [{ index: 11, suggestedRole: "h2", confidence: "high" }],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
@@ -2734,15 +2831,17 @@ async function verifyHybridAiMode() {
 
     const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks);
     assert.equal(aiAnalysis.source, "ai");
+    assert.equal(aiAnalysis.modelUsed, "gemini-3.7-flash");
+    assert.equal(aiAnalysis.bab1StartIndex, 8);
 
-    // Local Mode OFF run vs AI Mode ON run MUST differ meaningfully (AI is authoritative!)
-    const fixedLocalBlob = await autoFixDocx(hybridFile, rule);
-    const localZip = await JSZip.loadAsync(await fixedLocalBlob.arrayBuffer());
-    const localDoc = parser.parseFromString(
-      await localZip.file("word/document.xml").async("text"),
+    // 1. Mode Standar (Non-AI): Clean typography/margins/headings, ZERO foreign italics, ZERO text/numbering edits, ZERO forced pageBreakBefore/keepNext
+    const fixedStandardBlob = await autoFixDocx(hybridFile, rule, { mode: "standard" });
+    const stdZip = await JSZip.loadAsync(await fixedStandardBlob.arrayBuffer());
+    const stdDoc = parser.parseFromString(
+      await stdZip.file("word/document.xml").async("text"),
       "application/xml"
     );
-    const localPs = Array.from(localDoc.getElementsByTagNameNS(W_NS, "p"));
+    const stdPs = Array.from(stdDoc.getElementsByTagNameNS(W_NS, "p"));
     const collectItalicRunsText = (pEl) => {
       const styled = [];
       for (const r of directChildren(pEl, "r")) {
@@ -2755,36 +2854,74 @@ async function verifyHybridAiMode() {
       }
       return styled;
     };
-    const localPara10 = localPs.find((p) => getParaText(p).includes("alur workflow dan database"));
-    assert.ok(
-      collectItalicRunsText(localPara10).some((rs) => rs.italic && rs.text.includes("workflow")),
-      "Local Mode OFF should italicize dictionary word 'workflow'"
+    const stdBody9 = stdPs.find((p) => getParaText(p).includes("PT Nusantara Smart Logistics"));
+    assert.equal(
+      collectItalicRunsText(stdBody9).some((rs) => rs.italic),
+      false,
+      "Mode Standar must perform ZERO foreign-word italicization"
     );
-    // Boilerplate paragraphs must remain completely non-italic even in Local Mode
-    for (const bpText of ["Pendamping dan Dekan", "Motto kami", "tanggal 12 Maret", "anggaran dukungan"]) {
-      const bp = localPs.find((p) => getParaText(p).includes(bpText));
-      assert.ok(bp, `Missing boilerplate para '${bpText}'`);
-      assert.equal(
-        collectItalicRunsText(bp).some((rs) => rs.italic),
-        false,
-        `Boilerplate '${bpText}' must stay plain upright in Local Mode`
-      );
-    }
+    const stdBody12 = stdPs.find((p) => getParaText(p).includes("alur workflow dan database"));
+    assert.equal(
+      collectItalicRunsText(stdBody12).some((rs) => rs.italic),
+      false,
+      "Mode Standar must keep workflow/database non-italic (EYD is AI-only)"
+    );
+    assert.ok(
+      stdPs.some((p) => getParaText(p) === "BAB IITINJAUAN PUSTAKA"),
+      "Mode Standar must NOT rewrite text/numbering spacing"
+    );
+    assert.ok(
+      getParaText(stdBody9).includes(". ."),
+      "Mode Standar must NOT mutate stray double periods in body prose"
+    );
+    const stdBab1 = stdPs.find((p) => getParaText(p) === "BAB I PENDAHULUAN");
+    assert.equal(
+      directChild(directChild(stdBab1, "pPr"), "pageBreakBefore"),
+      null,
+      "Mode Standar must NOT force speculative pageBreakBefore"
+    );
 
-    // E. Apply Hybrid AI autoFixDocx with Auto-Correct ON
-    const fixedHybridBlob = await autoFixDocx(hybridFile, rule, { aiAnalysis });
+    // 2. Mode AI Pintar ("Siap Jadi"): Elevated structure, numberingFix, stray dot cleanup, keepNext, pageBreakBefore & EYD italics
+    let aiStats = null;
+    const fixedHybridBlob = await autoFixDocx(hybridFile, rule, {
+      mode: "ai",
+      aiAnalysis,
+      onStats: (s) => {
+        aiStats = s;
+      },
+    });
+    assert.ok(aiStats && aiStats.headingStructureCount >= 4, `Expected AI structural upgrades >= 4, got ${JSON.stringify(aiStats)}`);
+    assert.ok(aiStats.pageBreakCount >= 1, `Expected pageBreakCount >= 1, got ${JSON.stringify(aiStats)}`);
+    assert.ok(aiStats.numberingFixCount >= 2, `Expected numberingFixCount >= 2, got ${JSON.stringify(aiStats)}`);
+    assert.ok(aiStats.foreignItalicCount >= 4, `Expected foreignItalicCount >= 4, got ${JSON.stringify(aiStats)}`);
+
     const fixedZip = await JSZip.loadAsync(await fixedHybridBlob.arrayBuffer());
     const fixedXml = await fixedZip.file("word/document.xml").async("text");
     const fixedDoc = parser.parseFromString(fixedXml, "application/xml");
     const fixedPs = Array.from(fixedDoc.getElementsByTagNameNS(W_NS, "p"));
+
+    const bab2Fixed = fixedPs.find((p) => getParaText(p) === "BAB II TINJAUAN PUSTAKA");
+    assert.ok(bab2Fixed, "Mode AI must fix stuck heading 'BAB IITINJAUAN PUSTAKA' -> 'BAB II TINJAUAN PUSTAKA'");
+    assert.equal(attrW(directChild(directChild(bab2Fixed, "pPr"), "pStyle"), "val"), "Heading1");
+    assert.ok(directChild(directChild(bab2Fixed, "pPr"), "pageBreakBefore"), "BAB II must receive pageBreakBefore");
+    assert.ok(directChild(directChild(bab2Fixed, "pPr"), "keepNext"), "BAB II must receive keepNext anti-orphan");
+
     const bodyPara = fixedPs.find((p) => getParaText(p).includes("PT Nusantara Smart Logistics"));
     assert.ok(bodyPara, "Hybrid body paragraph missing after autoFixDocx");
+    assert.equal(getParaText(bodyPara).includes(". ."), false, "Mode AI must clean stray '. .' into single period");
 
-    const aiPara10 = fixedPs.find((p) => getParaText(p).includes("alur workflow dan database"));
+    const aiPara12 = fixedPs.find((p) => getParaText(p).includes("alur workflow dan database"));
     assert.equal(
-      collectItalicRunsText(aiPara10).some((rs) => rs.italic),
+      collectItalicRunsText(aiPara12).some((rs) => rs.italic),
       false,
       "Mode AI ON must be authoritative (must NOT union with Local Mode 'workflow'/'database' when AI returned italicTerms: [])"
+    );
+
+    const mottoBody = fixedPs.find((p) => getParaText(p).includes("Motto kami membantu pelanggan"));
+    assert.equal(
+      collectItalicRunsText(mottoBody).some((rs) => rs.italic),
+      false,
+      "Mode AI must never italicize inside front_matter_body boilerplate"
     );
 
     const runStates = collectItalicRunsText(bodyPara);
@@ -2824,14 +2961,22 @@ async function verifyHybridAiMode() {
       );
     }
 
-    // H2 suggestion ("Tinjauan Farmakologi Klinis", idx 4) must be promoted to Heading2 when autoCorrectStructure !== false
+    // H2 blueprint ("Tinjauan Farmakologi Klinis", idx 11) must be promoted to Heading2 with keepNext in AI Mode
     const promotedH2 = fixedPs.find((p) => getParaText(p) === "Tinjauan Farmakologi Klinis");
     assert.ok(promotedH2, "Promoted heading paragraph missing");
     assert.equal(
       attrW(directChild(directChild(promotedH2, "pPr"), "pStyle"), "val"),
       "Heading2",
-      "High-confidence AI roleSuggestion should format heading as Heading2 in Auto-Correct ON mode"
+      "AI blueprint should format heading as Heading2 in Mode AI"
     );
+    assert.ok(
+      directChild(directChild(promotedH2, "pPr"), "keepNext"),
+      "Heading2 must receive keepNext in Mode AI"
+    );
+    const tableCapP = fixedPs.find((p) => getParaText(p) === "Tabel 1. Hasil Evaluasi Klinis");
+    assert.ok(tableCapP && directChild(directChild(tableCapP, "pPr"), "keepNext"), "Table caption must get keepNext");
+    const srcCapP = fixedPs.find((p) => getParaText(p) === "Sumber: Olahan Data Peneliti (2025)");
+    assert.ok(srcCapP && attrW(directChild(directChild(srcCapP, "pPr"), "jc"), "val") === "left", "Table source must align left");
 
     // Verify PPR_SEQUENCE ordering inside all paragraphs
     for (const pEl of fixedPs) {

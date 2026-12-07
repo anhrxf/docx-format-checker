@@ -20,10 +20,14 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
-import { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis } from "@/lib/docxEngine";
+import {
+  auditDocx,
+  autoFixDocx,
+  classifyDocxBlocksForAnalysis,
+  type AutoFixStats,
+  type ProcessingMode,
+} from "@/lib/docxEngine";
 import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
-import type { AiDocumentAnalysis } from "@/lib/aiAnalyzerTypes";
-import { isValidAiItalicCandidate } from "@/lib/foreignDetector";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
@@ -71,14 +75,12 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [fixingLabel, setFixingLabel] = useState<string | null>(null);
-  const [aiModeEnabled, setAiModeEnabled] = useState(false);
+  const [processingMode, setProcessingMode] = useState<ProcessingMode>("standard");
   const [aiResultStatus, setAiResultStatus] = useState<{
     source: "ai" | "fallback-local";
-    warning?: string;
+    modelUsed?: string;
     fallbackReason?: string;
-    documentLanguage: "id" | "en" | "mixed";
-    italicCount: number;
-    properNounCount: number;
+    stats: AutoFixStats;
   } | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
@@ -170,12 +172,16 @@ export default function HomePage() {
     void runQualityChecks(nextBlob);
   };
 
-  const runAudit = async (targetFile: File, targetRule: FormatRule) => {
+  const runAudit = async (
+    targetFile: File,
+    targetRule: FormatRule,
+    targetMode: ProcessingMode = processingMode
+  ) => {
     setLoading(true);
     setError(null);
     void runQualityChecks(targetFile);
     try {
-      const res = await auditDocx(targetFile, targetRule);
+      const res = await auditDocx(targetFile, targetRule, { mode: targetMode });
       setReport(res);
     } catch (err) {
       setReport(null);
@@ -388,15 +394,11 @@ export default function HomePage() {
     setFixingLabel(null);
     setError(null);
     try {
-      const fixOptions: {
-        autoCorrectStructure?: boolean;
-        aiAnalysis?: AiDocumentAnalysis;
-      } =
-        ruleSourceTab === "template" && templateAnalysis
-          ? { autoCorrectStructure: autoCorrectTemplate }
-          : {};
+      const isTemplateRule = Boolean(ruleSourceTab === "template" && templateAnalysis);
+      const baseAutoCorrect = isTemplateRule ? { autoCorrectStructure: autoCorrectTemplate } : {};
 
-      if (aiModeEnabled) {
+      let resultBlob: Blob;
+      if (processingMode === "ai") {
         setFixingLabel("Menyiapkan teks untuk analisis AI...");
         const blocks = await classifyDocxBlocksForAnalysis(file, rule);
         const aiAnalysis = await analyzeDocumentWithAi(
@@ -404,39 +406,63 @@ export default function HomePage() {
           blocks,
           ({ currentBatch, totalBatches }) => {
             setFixingLabel(
-              `Menganalisis konteks bahasa dengan AI (bagian ${currentBatch}/${totalBatches})...`
+              `Menganalisis konteks bahasa & struktur (bagian ${currentBatch}/${totalBatches})...`
             );
           }
         );
-        fixOptions.aiAnalysis = aiAnalysis;
-        const validContextualTerms = new Set(
-          aiAnalysis.paragraphDecisions.flatMap((d) =>
-            d.italicTerms
-              .map((t) => t.trim())
-              .filter((t) => isValidAiItalicCandidate(t))
-              .map((t) => t.toLowerCase())
-          )
-        );
-        setAiResultStatus({
-          source: aiAnalysis.source,
-          warning: aiAnalysis.warning,
-          fallbackReason: aiAnalysis.fallbackReason,
-          documentLanguage: aiAnalysis.documentLanguage,
-          italicCount: validContextualTerms.size,
-          properNounCount: aiAnalysis.detectedProperNouns.length,
+
+        if (aiAnalysis.source === "ai") {
+          setFixingLabel("Menerapkan blueprint AI ke OOXML...");
+          let measuredStats: AutoFixStats = {
+            mode: "ai",
+            headingStructureCount: 0,
+            pageBreakCount: 0,
+            numberingFixCount: 0,
+            foreignItalicCount: 0,
+          };
+          resultBlob = await autoFixDocx(file, rule, {
+            ...baseAutoCorrect,
+            mode: "ai",
+            aiAnalysis,
+            onStats: (s) => {
+              measuredStats = s;
+            },
+          });
+          setAiResultStatus({
+            source: "ai",
+            modelUsed: aiAnalysis.modelUsed,
+            stats: measuredStats,
+          });
+        } else {
+          setFixingLabel("Memproses dengan Mode Standar...");
+          resultBlob = await autoFixDocx(file, rule, {
+            ...baseAutoCorrect,
+            mode: "standard",
+          });
+          setAiResultStatus({
+            source: "fallback-local",
+            fallbackReason: aiAnalysis.fallbackReason,
+            stats: {
+              mode: "standard",
+              headingStructureCount: 0,
+              pageBreakCount: 0,
+              numberingFixCount: 0,
+              foreignItalicCount: 0,
+            },
+          });
+        }
+      } else {
+        setFixingLabel("Merapikan format standar...");
+        resultBlob = await autoFixDocx(file, rule, {
+          ...baseAutoCorrect,
+          mode: "standard",
         });
-        setFixingLabel("Menerapkan format OOXML...");
       }
 
-      const blob = await autoFixDocx(
-        file,
-        rule,
-        Object.keys(fixOptions).length > 0 ? fixOptions : undefined
-      );
-      setFixedBlob(blob);
+      setFixedBlob(resultBlob);
       setFixedDone(true);
       setResultTab("preview");
-      void runQualityChecks(blob);
+      void runQualityChecks(resultBlob);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
     } finally {
@@ -471,16 +497,13 @@ export default function HomePage() {
     ? aiResultStatus.source === "ai"
       ? {
           tone: "ai" as const,
-          label:
-            aiResultStatus.documentLanguage === "en"
-              ? `Mode AI Aktif · 0 istilah kontekstual (Inggris penuh), ${aiResultStatus.properNounCount} entitas dilindungi`
-              : `Mode AI Aktif · ${aiResultStatus.italicCount} istilah kontekstual, ${aiResultStatus.properNounCount} entitas dilindungi`,
+          label: `Mode AI Aktif (${aiResultStatus.modelUsed || "gemini"}) · ${aiResultStatus.stats.headingStructureCount} heading/struktur, ${aiResultStatus.stats.pageBreakCount} page-break, ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran, ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD`,
         }
       : {
           tone: "fallback" as const,
-          label: `Fallback ke Mode Lokal (${
+          label: `Mode AI tidak tersedia (${
             aiResultStatus.fallbackReason || "Mode AI tidak merespons"
-          })`,
+          }). Hasil diproses dengan Mode Standar.`,
         }
     : null;
 
@@ -562,10 +585,13 @@ export default function HomePage() {
               onSourceTabChange={setRuleSourceTab}
               autoCorrectStructure={autoCorrectTemplate}
               onAutoCorrectChange={handleToggleAutoCorrectTemplate}
-              aiModeEnabled={aiModeEnabled}
-              onAiModeChange={(next) => {
-                setAiModeEnabled(next);
-                setAiResultStatus(null);
+              processingMode={processingMode}
+              onProcessingModeChange={(nextMode) => {
+                clearFixedPreview();
+                setProcessingMode(nextMode);
+                if (file) {
+                  void runAudit(file, rule, nextMode);
+                }
               }}
               templateAnalysis={templateAnalysis}
               templateLoading={templateLoading}
@@ -690,9 +716,9 @@ export default function HomePage() {
                 <p className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                   <span>
-                    {aiModeEnabled
-                      ? "Mode AI Pintar aktif: hanya teks polos paragraf yang dikirim sementara ke AI untuk analisis bahasa; file .docx tetap diproses lokal di browser."
-                      : "100% diproses lokal di browser — dokumen tidak pernah dikirim atau disimpan ke server."}
+                    {processingMode === "ai"
+                      ? "Mode AI Pintar aktif: hanya teks polos paragraf yang dikirim sementara ke AI untuk analisis struktur & bahasa; file .docx tetap diproses lokal di browser."
+                      : "Mode Standar aktif: 100% diproses lokal di browser — dokumen tidak pernah dikirim atau disimpan ke server."}
                   </span>
                 </p>
               </div>

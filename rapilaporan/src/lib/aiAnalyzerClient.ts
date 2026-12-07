@@ -7,17 +7,25 @@ import type {
 } from "./aiAnalyzerTypes";
 import { sanitizeRawAiResponse } from "./aiAnalyzerTypes";
 import type { ClassifiedBlock } from "./docxClassifier";
-import { W_NS, findDirectChildren, hasParagraphMath } from "./ooxml";
+import {
+  W_NS,
+  findDirectChild,
+  findDirectChildren,
+  getParagraphVisibleRuns,
+  getRunText,
+  getWAttr,
+  hasParagraphMath,
+} from "./ooxml";
 
-const MAX_BATCH_PARAGRAPHS = 30;
+const MAX_BATCH_PARAGRAPHS = 28;
 const MAX_BATCH_CHARS = 10_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 
-const FRONT_MATTER_PENGESAHAN_START_RE =
-  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|PUSTAKA)|TABLE\s+OF\s+CONTENTS|REFERENCES|WORKS\s+CITED|BIBLIOGRAPHY)\b/i;
+const FRONT_PRIVATE_ZONE_START_RE =
+  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?)\b/i;
 
-const BODY_CONTENT_START_RE =
-  /^(?:BAB\s+[IVXLCDM0-9]+\b|\d+\.\d+\.?\s+\S|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|ABSTRACT|ABSTRAK|SYSTEM\s+REQUEST)\b/i;
+const BODY_OR_OPEN_SECTION_START_RE =
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|\d+\.\d+\.?\s+\S|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|ABSTRACT|ABSTRAK|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|MOTTO|PERSEMBAHAN|SYSTEM\s+REQUEST|DAFTAR\s+(?:PUSTAKA|LAMPIRAN)|REFERENCES|BIBLIOGRAPHY|LAMPIRAN\b)/i;
 
 const ELIGIBLE_AI_ROLES = new Set([
   "body",
@@ -30,18 +38,54 @@ const ELIGIBLE_AI_ROLES = new Set([
   "caption-cont",
   "abstract-heading",
   "abstract-body",
+  "bibliography",
+  "toc-heading",
 ]);
 
 function makeFallbackAnalysis(reason: string): AiDocumentAnalysis {
   return {
     documentLanguage: "id",
     detectedProperNouns: [],
+    bab1StartIndex: null,
     paragraphDecisions: [],
     roleSuggestions: [],
     source: "fallback-local",
-    warning: `Fallback ke Mode Lokal (${reason})`,
+    warning: `Mode AI tidak tersedia (${reason}). Hasil diproses dengan Mode Standar.`,
     fallbackReason: reason,
   };
+}
+
+function readParagraphVisualCues(p: Element): {
+  isBold: boolean;
+  isCentered: boolean;
+} {
+  const pPr = findDirectChild(p, "pPr");
+  const jc = pPr ? findDirectChild(pPr, "jc") : null;
+  const isCentered = (getWAttr(jc, "val") ?? "").toLowerCase() === "center";
+
+  const runs = getParagraphVisibleRuns(p);
+  let boldChars = 0;
+  let totalChars = 0;
+  for (const r of runs) {
+    const t = getRunText(r).trim();
+    if (!t) continue;
+    totalChars += t.length;
+    const rPr = findDirectChild(r, "rPr");
+    const bEl = rPr ? findDirectChild(rPr, "b") : null;
+    const val = bEl ? (getWAttr(bEl, "val") ?? "").toLowerCase() : undefined;
+    if (bEl && val !== "0" && val !== "false") {
+      boldChars += t.length;
+    }
+  }
+  const pRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  const pB = pRPr ? findDirectChild(pRPr, "b") : null;
+  const pBoldExplicit =
+    Boolean(pB) &&
+    (getWAttr(pB, "val") ?? "").toLowerCase() !== "0" &&
+    (getWAttr(pB, "val") ?? "").toLowerCase() !== "false";
+
+  const isBold = pBoldExplicit || (totalChars > 0 && boldChars >= totalChars * 0.7);
+  return { isBold, isCentered };
 }
 
 /**
@@ -84,7 +128,8 @@ export async function analyzeDocumentWithAi(
     }
 
     const inputs: AiParagraphInput[] = [];
-    let inPengesahanOrTocZone = false;
+    const originalTextByIndex = new Map<number, string>();
+    let inPengesahanOrPernyataanZone = false;
 
     for (const blk of classifiedBlocks) {
       if (blk.el.localName !== "p") continue;
@@ -93,16 +138,21 @@ export async function analyzeDocumentWithAi(
       const txt = blk.text.replace(/\s+/g, " ").trim();
       if (!txt) continue;
 
-      if (blk.role === "h1" || blk.role === "toc-heading" || /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt)) {
-        if (FRONT_MATTER_PENGESAHAN_START_RE.test(txt)) {
-          inPengesahanOrTocZone = true;
+      if (
+        blk.role === "h1" ||
+        blk.role === "toc-heading" ||
+        FRONT_PRIVATE_ZONE_START_RE.test(txt) ||
+        /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt)
+      ) {
+        if (FRONT_PRIVATE_ZONE_START_RE.test(txt) && txt.length <= 80) {
+          inPengesahanOrPernyataanZone = true;
           continue;
         }
-        if (BODY_CONTENT_START_RE.test(txt)) {
-          inPengesahanOrTocZone = false;
+        if (BODY_OR_OPEN_SECTION_START_RE.test(txt)) {
+          inPengesahanOrPernyataanZone = false;
         }
       }
-      if (inPengesahanOrTocZone) continue;
+      if (inPengesahanOrPernyataanZone) continue;
 
       if (hasParagraphMath(blk.el) && txt.length <= 24 && !/[A-Za-z]{4,}/.test(txt)) {
         continue;
@@ -111,24 +161,32 @@ export async function analyzeDocumentWithAi(
       const paragraphIndex = directParaIndexMap.get(blk.el);
       if (paragraphIndex === undefined) continue;
 
+      const clippedText = txt.slice(0, MAX_PARAGRAPH_CHARS);
+      const cues = readParagraphVisualCues(blk.el);
+
       inputs.push({
         index: paragraphIndex,
-        text: txt.slice(0, MAX_PARAGRAPH_CHARS),
+        text: clippedText,
         localRole: blk.role,
+        ...(blk.pStyleVal ? { styleName: blk.pStyleVal } : {}),
+        isBold: cues.isBold,
+        isCentered: cues.isCentered,
       });
+      originalTextByIndex.set(paragraphIndex, clippedText);
     }
 
     if (inputs.length === 0) {
       return {
         documentLanguage: "id",
         detectedProperNouns: [],
+        bab1StartIndex: null,
         paragraphDecisions: [],
         roleSuggestions: [],
         source: "ai",
       };
     }
 
-    // Pecah ke batch aman <= 50 paragraf & <= 14.000 karakter
+    // Pecah ke batch aman <= 28 paragraf & <= 10.000 karakter
     const batches: AiParagraphInput[][] = [];
     let currentBatch: AiParagraphInput[] = [];
     let currentChars = 0;
@@ -151,6 +209,8 @@ export async function analyzeDocumentWithAi(
     const properNounSet = new Map<string, string>();
     const decisionsByIndex = new Map<number, AiParagraphItalicDecision>();
     const suggestionsByIndex = new Map<number, AiRoleSuggestion>();
+    let detectedBab1StartIndex: number | null = null;
+    let firstModelUsed: string | undefined;
 
     for (let i = 0; i < batches.length; i++) {
       onProgress?.({ currentBatch: i + 1, totalBatches: batches.length });
@@ -191,9 +251,15 @@ export async function analyzeDocumentWithAi(
         return makeFallbackAnalysis(reason);
       }
 
-      const json = (await res.json()) as unknown;
-      const clean = sanitizeRawAiResponse(json, allowedIndices);
+      const json = (await res.json()) as Record<string, unknown>;
+      if (typeof json?.modelUsed === "string" && json.modelUsed.trim() && !firstModelUsed) {
+        firstModelUsed = json.modelUsed.trim();
+      }
+      const clean = sanitizeRawAiResponse(json, allowedIndices, originalTextByIndex);
       langVotes.push(clean.documentLanguage);
+      if (detectedBab1StartIndex === null && clean.bab1StartIndex !== null) {
+        detectedBab1StartIndex = clean.bab1StartIndex;
+      }
 
       for (const noun of clean.detectedProperNouns) {
         const key = noun.toLowerCase();
@@ -222,10 +288,11 @@ export async function analyzeDocumentWithAi(
     return {
       documentLanguage,
       detectedProperNouns: Array.from(properNounSet.values()),
-      paragraphDecisions:
-        documentLanguage === "en" ? [] : Array.from(decisionsByIndex.values()),
+      bab1StartIndex: detectedBab1StartIndex,
+      paragraphDecisions: Array.from(decisionsByIndex.values()),
       roleSuggestions:
         documentLanguage === "en" ? [] : Array.from(suggestionsByIndex.values()),
+      ...(firstModelUsed ? { modelUsed: firstModelUsed } : {}),
       source: "ai",
     };
   } catch (err) {

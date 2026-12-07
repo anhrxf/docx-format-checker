@@ -71,9 +71,11 @@ import {
   isManualListText,
   parseNumberingMap,
 } from "./docxClassifier";
-import type {
-  AiDocumentAnalysis,
-  AiParagraphItalicDecision,
+import {
+  isSafeMechanicalNumberingFix,
+  type AiBlueprintRole,
+  type AiDocumentAnalysis,
+  type AiParagraphItalicDecision,
 } from "./aiAnalyzerTypes";
 import {
   findForeignSpans,
@@ -2424,13 +2426,16 @@ async function setupSectionsAndPageNumbering(
   styleCtx: ResolvedStyleContext,
   bulletNumKeys: Set<string>,
   numberingDoc: Document | null,
-  autoCorrect = true
+  autoCorrect = true,
+  mode: ProcessingMode | "legacy" = "legacy",
+  aiAnalysis?: AiDocumentAnalysis,
+  origParaIndicesMap?: WeakMap<Element, number[]>
 ): Promise<{
   blocks: ClassifiedBlock[];
   sectionMaxWidthEmu: number[];
   sectionPrintableTwip: number[];
 }> {
-  if (!autoCorrect) {
+  if (!autoCorrect || mode === "standard") {
     const blocks = getClassifiedBlocks(body, rule, styleCtx, bulletNumKeys, numberingDoc);
     const sectPrs = doc.getElementsByTagNameNS(W_NS, "sectPr");
     const targetPaper = getEffectivePaperDims(rule);
@@ -2441,9 +2446,9 @@ async function setupSectionsAndPageNumbering(
       const sectPr = sectPrs[s];
       let pgSz = findDirectChild(sectPr, "pgSz");
       let pgMar = findDirectChild(sectPr, "pgMar");
-      const cols = findDirectChild(sectPr, "cols");
+      let cols = findDirectChild(sectPr, "cols");
 
-      if (sectPrs.length === 1) {
+      if (mode === "standard" || sectPrs.length === 1) {
         pgSz = getOrCreateOrderedChild(doc, sectPr, "pgSz", SECTPR_SEQUENCE);
         const isLandscape = getWAttr(pgSz, "orient") === "landscape";
         const curW = Number(getWAttr(pgSz, "w") ?? 0);
@@ -2474,6 +2479,12 @@ async function setupSectionsAndPageNumbering(
           setWAttr(pgMar, "bottom", String(wantBottom));
           setWAttr(pgMar, "left", String(wantLeft));
           setWAttr(pgMar, "right", String(wantRight));
+        }
+
+        if (mode === "standard" && sectPrs.length === 1 && autoCorrect) {
+          cols = getOrCreateOrderedChild(doc, sectPr, "cols", SECTPR_SEQUENCE);
+          setWAttr(cols, "num", String(rule.columns));
+          setWAttr(cols, "space", String(cmToTwip(rule.columnGapCm ?? 0.64)));
         }
       }
 
@@ -2512,6 +2523,24 @@ async function setupSectionsAndPageNumbering(
     }
   }
 
+  let aiBab1El: Element | null = null;
+  if (
+    aiAnalysis?.source === "ai" &&
+    typeof aiAnalysis.bab1StartIndex === "number" &&
+    origParaIndicesMap
+  ) {
+    for (let i = lastCoverIdx + 1; i < initialBlocks.length; i++) {
+      const b = initialBlocks[i];
+      if (
+        b.el.localName === "p" &&
+        (origParaIndicesMap.get(b.el) ?? []).includes(aiAnalysis.bab1StartIndex)
+      ) {
+        aiBab1El = b.el;
+        break;
+      }
+    }
+  }
+
   let mainStartEl: Element | null = null;
   if (pnCfg.mode === "kampus" && pnCfg.restartBodyAtOne) {
     let sawFrontMatterHeading = false;
@@ -2532,6 +2561,9 @@ async function setupSectionsAndPageNumbering(
         mainStartEl = b.el;
         break;
       }
+    }
+    if (!mainStartEl && aiBab1El) {
+      mainStartEl = aiBab1El;
     }
     if (!mainStartEl && sawFrontMatterHeading) {
       for (let i = lastCoverIdx + 1; i < initialBlocks.length; i++) {
@@ -2761,7 +2793,9 @@ async function setupSectionsAndPageNumbering(
       (b) => b.role === "h1" || b.role === "h2" || b.role === "body"
     );
     const hasBabH1 = secBlocks.some(
-      (b) => b.role === "h1" && /^BAB\s+[IVXLCDM0-9]+\b/i.test(b.text)
+      (b) =>
+        b.el === aiBab1El ||
+        (b.role === "h1" && /^BAB\s+[IVXLCDM0-9]+\b/i.test(b.text))
     );
     const isCoverSec = s === 0 && hasCoverContent && !hasBodyOrChapter;
     if (isCoverSec) hasCoverSection = true;
@@ -2771,7 +2805,10 @@ async function setupSectionsAndPageNumbering(
       s === 0 &&
       !secBlocks.some((b) => b.role === "h1" || b.role === "h2" || b.role === "body");
     const hasFutureBabSection = blocks.some(
-      (b) => b.sectionIndex > s && b.role === "h1" && /^BAB\s+[IVXLCDM0-9]+\b/i.test(b.text)
+      (b) =>
+        b.sectionIndex > s &&
+        (b.el === aiBab1El ||
+          (b.role === "h1" && /^BAB\s+[IVXLCDM0-9]+\b/i.test(b.text)))
     );
     const isFrontSec =
       pnCfg.mode === "kampus" &&
@@ -2947,6 +2984,16 @@ async function setupSectionsAndPageNumbering(
   return { blocks, sectionMaxWidthEmu, sectionPrintableTwip };
 }
 
+export type ProcessingMode = "standard" | "ai";
+
+export interface AutoFixStats {
+  mode: ProcessingMode;
+  headingStructureCount: number;
+  pageBreakCount: number;
+  numberingFixCount: number;
+  foreignItalicCount: number;
+}
+
 const FOREIGN_BOILERPLATE_ZONE_START_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|PUSTAKA)|TABLE\s+OF\s+CONTENTS|REFERENCES|WORKS\s+CITED|BIBLIOGRAPHY)\b/i;
 
@@ -2964,7 +3011,8 @@ function isForeignTermBlockRoleEligible(blk: ClassifiedBlock): boolean {
 }
 
 function collectForeignEligibleBlocks(
-  blocks: ClassifiedBlock[]
+  blocks: ClassifiedBlock[],
+  aiSpecialRoleMap?: WeakMap<Element, AiBlueprintRole>
 ): ClassifiedBlock[] {
   const eligible: ClassifiedBlock[] = [];
   let inBoilerplateZone = false;
@@ -2973,6 +3021,20 @@ function collectForeignEligibleBlocks(
     if (blk.el.localName !== "p") continue;
     const txt = blk.text.trim();
     if (!txt) continue;
+
+    const specialRole = aiSpecialRoleMap?.get(blk.el);
+    if (
+      specialRole === "front_matter_title" ||
+      specialRole === "front_matter_body" ||
+      specialRole === "cover" ||
+      specialRole === "toc" ||
+      specialRole === "bibliography" ||
+      specialRole === "code" ||
+      specialRole === "skip" ||
+      specialRole === "table_source"
+    ) {
+      continue;
+    }
 
     if (
       blk.role === "cover" ||
@@ -3020,8 +3082,12 @@ function collectForeignEligibleBlocks(
 function shouldCheckForeignTerms(
   rule: FormatRule,
   blocks: ClassifiedBlock[],
-  aiAnalysis?: AiDocumentAnalysis
+  aiAnalysis?: AiDocumentAnalysis,
+  mode?: ProcessingMode
 ): boolean {
+  // Mode Standar tidak pernah menjalankan pemiringan kata asing (EYD khusus Mode AI / legacy preset)
+  if (mode === "standard") return false;
+
   if (aiAnalysis?.source === "ai") {
     if (aiAnalysis.documentLanguage === "en") return false;
     return (
@@ -3046,6 +3112,218 @@ function shouldCheckForeignTerms(
   return isIndonesianText(samples);
 }
 
+const AI_BLUEPRINT_PROTECTED_ROLES = new Set<BlockRole>([
+  "cover",
+  "cover-table",
+  "layout-table",
+  "toc-heading",
+  "toc-entry",
+  "toc",
+  "code",
+  "equation",
+  "media",
+  "hidden-anchor",
+  "protected-empty",
+  "table",
+]);
+
+function mapAiBlueprintToBlockRole(aiRole: AiBlueprintRole): BlockRole | null {
+  switch (aiRole) {
+    case "heading1":
+    case "front_matter_title":
+      return "h1";
+    case "heading2":
+      return "h2";
+    case "heading3":
+      return "h3";
+    case "heading4":
+      return "h4";
+    case "front_matter_body":
+    case "quote":
+    case "body":
+      return "body";
+    case "list_item":
+      return "list";
+    case "caption_table":
+    case "caption_figure":
+    case "table_source":
+      return "caption";
+    case "bibliography":
+      return "bibliography";
+    default:
+      return null;
+  }
+}
+
+function collectAiParagraphDecisionsForElement(
+  el: Element,
+  origParaIndicesMap: WeakMap<Element, number[]>,
+  decisionByIdx: Map<number, AiParagraphItalicDecision>
+): AiParagraphItalicDecision | null {
+  const origIndices = origParaIndicesMap.get(el) ?? [];
+  if (origIndices.length === 1) {
+    return decisionByIdx.get(origIndices[0]) ?? null;
+  }
+  if (origIndices.length === 0) return null;
+
+  const italicTerms: string[] = [];
+  const excludeTerms: string[] = [];
+  for (const idx of origIndices) {
+    const dec = decisionByIdx.get(idx);
+    if (!dec) continue;
+    if (dec.italicTerms.length > 0) italicTerms.push(...dec.italicTerms);
+    if (dec.excludeTerms && dec.excludeTerms.length > 0) {
+      excludeTerms.push(...dec.excludeTerms);
+    }
+  }
+  if (italicTerms.length === 0 && excludeTerms.length === 0) return null;
+  return {
+    index: origIndices[0],
+    italicTerms,
+    ...(excludeTerms.length > 0 ? { excludeTerms } : {}),
+  };
+}
+
+function applyMechanicalTextDiffToRuns(p: Element, proposedText: string): boolean {
+  const tNodes: Element[] = [];
+  for (const r of getParagraphVisibleRuns(p)) {
+    if (isHyperlinkRun(r)) continue;
+    if (
+      findDirectChild(r, "instrText") ||
+      findDirectChild(r, "delInstrText") ||
+      findDirectChild(r, "fldChar")
+    ) {
+      continue;
+    }
+    for (const t of findDirectChildren(r, "t")) {
+      tNodes.push(t);
+    }
+  }
+  if (tNodes.length === 0) return false;
+
+  const rawTexts = tNodes.map((t) => t.textContent ?? "");
+  const fullRaw = rawTexts.join("");
+  const origCore = fullRaw.replace(/\s+/g, " ").trim();
+  const fixCore = proposedText.replace(/\s+/g, " ").trim();
+  if (!isSafeMechanicalNumberingFix(origCore, fixCore)) return false;
+
+  const trimmedRaw = fullRaw.trim();
+  const leadLen = fullRaw.length - fullRaw.trimStart().length;
+  const trailLen = fullRaw.length - fullRaw.trimEnd().length;
+  const coreEnd = fullRaw.length - trailLen;
+
+  const nodeSlots: Array<{ nodeIdx: number; ch: string }> = [];
+  for (let nIdx = 0; nIdx < rawTexts.length; nIdx++) {
+    for (const ch of rawTexts[nIdx]) {
+      nodeSlots.push({ nodeIdx: nIdx, ch });
+    }
+  }
+
+  const coreSlots = nodeSlots.slice(leadLen, coreEnd);
+  if (coreSlots.map((s) => s.ch).join("") !== trimmedRaw) return false;
+
+  const outBuffers: string[] = rawTexts.map((_, idx) =>
+    idx === 0 ? fullRaw.slice(0, leadLen) : ""
+  );
+
+  let i = 0;
+  let j = 0;
+  while (i < trimmedRaw.length || j < fixCore.length) {
+    if (
+      i < trimmedRaw.length &&
+      j < fixCore.length &&
+      trimmedRaw[i] === fixCore[j]
+    ) {
+      outBuffers[coreSlots[i].nodeIdx] += trimmedRaw[i];
+      i++;
+      j++;
+    } else if (
+      j < fixCore.length &&
+      (fixCore[j] === " " || fixCore[j] === ".") &&
+      (i >= trimmedRaw.length || trimmedRaw[i] !== fixCore[j])
+    ) {
+      const targetNodeIdx =
+        i > 0
+          ? coreSlots[i - 1].nodeIdx
+          : coreSlots.length > 0
+            ? coreSlots[0].nodeIdx
+            : 0;
+      outBuffers[targetNodeIdx] += fixCore[j];
+      j++;
+    } else if (
+      i < trimmedRaw.length &&
+      (trimmedRaw[i] === " " || trimmedRaw[i] === ".")
+    ) {
+      i++;
+    } else {
+      return false;
+    }
+  }
+
+  if (trailLen > 0) {
+    outBuffers[outBuffers.length - 1] += fullRaw.slice(coreEnd);
+  }
+
+  let changed = false;
+  for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
+    if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
+      tNodes[nIdx].textContent = outBuffers[nIdx];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function cleanStrayBodyPunctuationInRuns(p: Element): boolean {
+  let changed = false;
+  let prevEndedWithSingleDot = false;
+  const visibleTNodes: Element[] = [];
+
+  for (const r of getParagraphVisibleRuns(p)) {
+    if (isHyperlinkRun(r)) {
+      prevEndedWithSingleDot = false;
+      continue;
+    }
+    if (
+      findDirectChild(r, "instrText") ||
+      findDirectChild(r, "delInstrText") ||
+      findDirectChild(r, "fldChar")
+    ) {
+      prevEndedWithSingleDot = false;
+      continue;
+    }
+    for (const t of findDirectChildren(r, "t")) {
+      visibleTNodes.push(t);
+    }
+  }
+
+  for (const tEl of visibleTNodes) {
+    let val = tEl.textContent ?? "";
+    if (!val) continue;
+
+    if (prevEndedWithSingleDot && /^\s*\.(?!\.)/.test(val)) {
+      const nextVal = val.replace(/^\s*\.(?!\.)/, "");
+      if (nextVal !== val) {
+        val = nextVal;
+        changed = true;
+      }
+    }
+
+    const cleaned = val
+      .replace(/(?<!\.)\.\s+\.(?!\.)/g, ".")
+      .replace(/(?<!\.)\.\.(?!\.)/g, ".")
+      .replace(/ {2,}/g, " ");
+    if (cleaned !== val) {
+      val = cleaned;
+      changed = true;
+    }
+    tEl.textContent = val;
+    prevEndedWithSingleDot = /(?<!\.)\.$/.test(val.trimEnd());
+  }
+
+  return changed;
+}
+
 const AI_MUTABLE_SOURCE_ROLES = new Set<BlockRole>([
   "body",
   "list",
@@ -3058,45 +3336,120 @@ const AI_MUTABLE_SOURCE_ROLES = new Set<BlockRole>([
 const AI_ROLE_PROTECTED_TEXT_RE =
   /^(?:BAB\s+[IVXLCDM0-9]+\b|DAFTAR\s+(?:PUSTAKA|ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS|LEMBAR\s+(?:PENGESAHAN|PERSETUJUAN)|HALAMAN\s+(?:PENGESAHAN|PERSETUJUAN)|KATA\s+PENGANTAR|ABSTRAK\b|ABSTRACT\b)/i;
 
-function applyAiRoleSuggestions(
+function applyAiBlueprintDirectives(
   blocks: ClassifiedBlock[],
   origParaIndicesMap: WeakMap<Element, number[]>,
-  aiAnalysis: AiDocumentAnalysis
-): void {
-  if (aiAnalysis.source !== "ai" || aiAnalysis.documentLanguage === "en") return;
-  if (!aiAnalysis.roleSuggestions || aiAnalysis.roleSuggestions.length === 0) return;
+  aiAnalysis: AiDocumentAnalysis,
+  aiSpecialRoleMap: WeakMap<Element, AiBlueprintRole>,
+  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>
+): number {
+  if (aiAnalysis.source !== "ai") return 0;
 
+  const decisionByIdx = new Map<number, AiParagraphItalicDecision>();
+  for (const d of aiAnalysis.paragraphDecisions) {
+    decisionByIdx.set(d.index, d);
+  }
   const suggestionByIdx = new Map<number, (typeof aiAnalysis.roleSuggestions)[number]>();
-  for (const s of aiAnalysis.roleSuggestions) {
-    if (s.confidence === "high") {
-      suggestionByIdx.set(s.index, s);
+  if (aiAnalysis.documentLanguage !== "en") {
+    for (const s of aiAnalysis.roleSuggestions) {
+      if (s.confidence === "high") suggestionByIdx.set(s.index, s);
     }
   }
-  if (suggestionByIdx.size === 0) return;
+
+  let headingStructureCount = 0;
 
   for (const blk of blocks) {
     if (blk.el.localName !== "p") continue;
-    if (!AI_MUTABLE_SOURCE_ROLES.has(blk.role)) continue;
-    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
-    if (origIndices.length !== 1) continue;
-    const suggestion = suggestionByIdx.get(origIndices[0]);
-    if (!suggestion) continue;
-
-    const trimmed = blk.text.trim();
-    if (!trimmed || AI_ROLE_PROTECTED_TEXT_RE.test(trimmed)) continue;
-    if (TEMPLATE_NOTE_RE.test(trimmed) || TEMPLATE_PLACEHOLDER_RE.test(trimmed)) continue;
+    const dec = collectAiParagraphDecisionsForElement(
+      blk.el,
+      origParaIndicesMap,
+      decisionByIdx
+    );
+    if (dec) aiDecisionByEl.set(blk.el, dec);
 
     if (
-      (suggestion.suggestedRole === "h1" ||
-        suggestion.suggestedRole === "h2" ||
-        suggestion.suggestedRole === "h3") &&
-      (trimmed.length > 160 || (trimmed.length > 80 && /\.$/.test(trimmed)))
+      AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) ||
+      hasParagraphDrawing(blk.el) ||
+      hasParagraphMath(blk.el)
     ) {
       continue;
     }
 
-    blk.role = suggestion.suggestedRole;
+    const trimmed = blk.text.trim();
+    if (!trimmed || TEMPLATE_NOTE_RE.test(trimmed) || TEMPLATE_PLACEHOLDER_RE.test(trimmed)) {
+      continue;
+    }
+
+    if (dec?.role) {
+      if (dec.role === "skip") {
+        aiSpecialRoleMap.set(blk.el, "skip");
+        continue;
+      }
+      if (dec.role === "cover" || dec.role === "toc" || dec.role === "code") {
+        if (trimmed.length <= 140) {
+          aiSpecialRoleMap.set(blk.el, dec.role);
+        }
+        continue;
+      }
+
+      const mapped = mapAiBlueprintToBlockRole(dec.role);
+      const prevRole = blk.role;
+      const isHeadingTarget =
+        dec.role === "heading1" ||
+        dec.role === "heading2" ||
+        dec.role === "heading3" ||
+        dec.role === "heading4" ||
+        dec.role === "front_matter_title";
+
+      const isSafeHeadingLen =
+        !isHeadingTarget ||
+        (trimmed.length <= 160 && !(trimmed.length > 80 && /\.$/.test(trimmed)));
+
+      if (mapped && isSafeHeadingLen) {
+        if (
+          dec.role === "front_matter_title" ||
+          dec.role === "front_matter_body" ||
+          dec.role === "caption_table" ||
+          dec.role === "caption_figure" ||
+          dec.role === "table_source" ||
+          dec.role === "quote"
+        ) {
+          aiSpecialRoleMap.set(blk.el, dec.role);
+        }
+
+        if (mapped !== prevRole || aiSpecialRoleMap.has(blk.el)) {
+          blk.role = mapped;
+          blk.text = trimmed;
+          headingStructureCount++;
+        } else if (dec.alignment && dec.alignment !== "keep") {
+          headingStructureCount++;
+        }
+      }
+      continue;
+    }
+
+    // Dukungan kompatibilitas mundur untuk roleSuggestions
+    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+    if (origIndices.length === 1) {
+      const suggestion = suggestionByIdx.get(origIndices[0]);
+      if (
+        suggestion &&
+        AI_MUTABLE_SOURCE_ROLES.has(blk.role) &&
+        !AI_ROLE_PROTECTED_TEXT_RE.test(trimmed) &&
+        !((suggestion.suggestedRole === "h1" ||
+          suggestion.suggestedRole === "h2" ||
+          suggestion.suggestedRole === "h3") &&
+          (trimmed.length > 160 || (trimmed.length > 80 && /\.$/.test(trimmed))))
+      ) {
+        if (blk.role !== suggestion.suggestedRole) {
+          blk.role = suggestion.suggestedRole;
+          headingStructureCount++;
+        }
+      }
+    }
   }
+
+  return headingStructureCount;
 }
 
 function buildHybridForeignFinder(
@@ -3168,7 +3521,7 @@ export async function classifyDocxBlocksForAnalysis(
 export async function auditDocx(
   file: File,
   rule: FormatRule,
-  options?: { aiAnalysis?: AiDocumentAnalysis }
+  options?: { aiAnalysis?: AiDocumentAnalysis; mode?: ProcessingMode }
 ): Promise<AuditReport> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
@@ -3876,7 +4229,7 @@ export async function auditDocx(
 
   // Hasil Cek 10 (kondisional): Deteksi kata/kalimat asing yang belum tercetak miring pada laporan Indonesia
   let totalAuditChecks = totalChecks;
-  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis)) {
+  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis, options?.mode)) {
     totalAuditChecks++;
     let unitalicizedForeignCount = 0;
     const foreignExamples: string[] = [];
@@ -4342,11 +4695,20 @@ function healPdfLayoutArtifacts(
 export async function autoFixDocx(
   file: File,
   rule: FormatRule,
-  options?: { autoCorrectStructure?: boolean; aiAnalysis?: AiDocumentAnalysis }
+  options?: {
+    autoCorrectStructure?: boolean;
+    aiAnalysis?: AiDocumentAnalysis;
+    mode?: ProcessingMode;
+    onStats?: (stats: AutoFixStats) => void;
+  }
 ): Promise<Blob> {
   const isStrictTemplateMode = rule.autoCorrectStructure === false;
   const autoCorrect =
     !isStrictTemplateMode && options?.autoCorrectStructure !== false;
+  const effectiveMode: ProcessingMode | "legacy" =
+    options?.mode ?? (options?.aiAnalysis?.source === "ai" ? "ai" : "legacy");
+  const isStandardMode = effectiveMode === "standard";
+  const isAiMode = effectiveMode === "ai";
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docFile = zip.file("word/document.xml");
   if (!docFile) {
@@ -4385,8 +4747,8 @@ export async function autoFixDocx(
     origParaIndicesMap.set(pEl, [idx]);
   });
 
-  // 1. Pulihkan struktur yang terbelah akibat konversi PDF / proses lama (hanya mode Auto-Correct ON)
-  if (autoCorrect) {
+  // 1. Pulihkan struktur yang terbelah akibat konversi PDF / proses lama (hanya mode Auto-Correct ON & non-Standar)
+  if (autoCorrect && !isStandardMode) {
     healPdfLayoutArtifacts(
       doc,
       body,
@@ -4410,11 +4772,27 @@ export async function autoFixDocx(
       styleCtx,
       bulletNumKeys,
       numberingDoc,
-      autoCorrect
+      autoCorrect,
+      effectiveMode,
+      options?.aiAnalysis,
+      origParaIndicesMap
     );
 
-  if (autoCorrect && options?.aiAnalysis) {
-    applyAiRoleSuggestions(blocks, origParaIndicesMap, options.aiAnalysis);
+  const aiSpecialRoleMap = new WeakMap<Element, AiBlueprintRole>();
+  const aiDecisionByEl = new WeakMap<Element, AiParagraphItalicDecision>();
+  let aiHeadingStructureCount = 0;
+  let aiPageBreakCount = 0;
+  let aiNumberingFixCount = 0;
+  let aiForeignItalicCount = 0;
+
+  if (autoCorrect && isAiMode && options?.aiAnalysis?.source === "ai") {
+    aiHeadingStructureCount = applyAiBlueprintDirectives(
+      blocks,
+      origParaIndicesMap,
+      options.aiAnalysis,
+      aiSpecialRoleMap,
+      aiDecisionByEl
+    );
   }
 
   const fallbackWidthEmu = getTableTargetWidthTwip(rule) * 635;
@@ -4589,6 +4967,21 @@ export async function autoFixDocx(
     }
 
     if (el.localName !== "p") continue;
+    if (aiSpecialRoleMap.get(el) === "skip") {
+      prevWasBabOnly = false;
+      fixPrevWasHeading = false;
+      continue;
+    }
+
+    const aiDec = isAiMode ? aiDecisionByEl.get(el) : undefined;
+    const specialRole = isAiMode ? aiSpecialRoleMap.get(el) : undefined;
+    const aiRequestedAlign =
+      aiDec?.alignment && aiDec.alignment !== "keep"
+        ? aiDec.alignment === "justify"
+          ? "both"
+          : aiDec.alignment
+        : undefined;
+
     if (blk.role === "hidden-anchor" || blk.role === "protected-empty") {
       if (blk.role === "protected-empty" && hasParagraphMath(el)) {
         fixPrevWasHeading = false;
@@ -4598,7 +4991,7 @@ export async function autoFixDocx(
     }
 
     if (blk.role === "empty" || blk.role === "pdf-page-artifact") {
-      if (autoCorrect && !hasParagraphMath(el)) {
+      if (autoCorrect && !isStandardMode && !hasParagraphMath(el)) {
         emptyToRemove.push(el);
         removedSet.add(el);
       }
@@ -4624,6 +5017,17 @@ export async function autoFixDocx(
         setAlignment(doc, pPr, isApaCap ? "left" : "center");
         setIndent(doc, pPr, { left: 0, firstLine: 0 });
         setSpacing(doc, pPr, isApaCap ? lineTwip : 240, isApaCap ? 0 : 80, isApaCap ? 0 : 80);
+        if (isAiMode) {
+          const nextSpecial = blocks[bIdx + 1]
+            ? aiSpecialRoleMap.get(blocks[bIdx + 1].el)
+            : undefined;
+          if (
+            nextSpecial === "caption_figure" ||
+            blocks[bIdx + 1]?.role === "caption"
+          ) {
+            getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+          }
+        }
       }
       prevWasBabOnly = false;
       fixPrevWasHeading = false;
@@ -4637,7 +5041,7 @@ export async function autoFixDocx(
         removeDirectChildren(pPr, "outlineLvl");
         removeDirectChildren(pPr, "pageBreakBefore");
         removeDirectChildren(pPr, "keepNext");
-        setAlignment(doc, pPr, "left");
+        setAlignment(doc, pPr, aiRequestedAlign ?? "left");
         setIndent(doc, pPr, { left: currentSectionLeftIndent, firstLine: 0 });
         setSpacing(doc, pPr, 240, 0, 40);
         applyRunFormatting(doc, el, {
@@ -4671,8 +5075,23 @@ export async function autoFixDocx(
       resolveStyleProp(styleCtx, blk.pStyleVal, "bold") ?? false
     );
 
-    if (autoCorrect || blk.role === "body") {
+    if (autoCorrect && !isStandardMode) {
+      if (isAiMode && aiDec?.numberingFix) {
+        if (applyMechanicalTextDiffToRuns(el, aiDec.numberingFix)) {
+          aiNumberingFixCount++;
+        }
+      }
       cleanSpacesInParagraph(el);
+      if (
+        isAiMode &&
+        (blk.role === "body" ||
+          blk.role === "list" ||
+          blk.role === "abstract-body")
+      ) {
+        if (cleanStrayBodyPunctuationInRuns(el)) {
+          aiNumberingFixCount++;
+        }
+      }
     }
     const txt = getParagraphText(el);
 
@@ -4823,7 +5242,7 @@ export async function autoFixDocx(
         removeDirectChildren(pPr, "outlineLvl");
         removeDirectChildren(pPr, "pageBreakBefore");
         removeDirectChildren(pPr, "keepNext");
-        setAlignment(doc, pPr, "left");
+        setAlignment(doc, pPr, aiRequestedAlign ?? "left");
         setIndent(doc, pPr, {
           left: tocLeftTwip,
           firstLine: 0,
@@ -4904,7 +5323,7 @@ export async function autoFixDocx(
       }
       if (isAbstractNoIndent) {
         const isKeywordsLine = /^Keywords\s*:/i.test(txt);
-        setAlignment(doc, pPr, "left");
+        setAlignment(doc, pPr, aiRequestedAlign ?? "left");
         setSpacing(doc, pPr, lineTwip, 0, 0);
         if (isKeywordsLine) {
           removeDirectChildren(pPr, "tabs");
@@ -4953,20 +5372,36 @@ export async function autoFixDocx(
         continue;
       }
 
-      const h1StyleHasNumPr = Boolean(
-        resolveStyleProp(styleCtx, "Heading1", "hasNumPr") ||
-          resolveStyleProp(styleCtx, blk.pStyleVal, "hasNumPr")
-      );
-      const h1HasNumPr = getActiveNumPrInfo(pPr) !== null || h1StyleHasNumPr;
+      const isFrontMatterTitle = specialRole === "front_matter_title";
+      const h1StyleHasNumPr =
+        !isFrontMatterTitle &&
+        Boolean(
+          resolveStyleProp(styleCtx, "Heading1", "hasNumPr") ||
+            resolveStyleProp(styleCtx, blk.pStyleVal, "hasNumPr")
+        );
+      const h1HasNumPr =
+        !isFrontMatterTitle &&
+        (getActiveNumPrInfo(pPr) !== null || h1StyleHasNumPr);
 
       const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
       setWAttr(ps, "val", "Heading1");
-      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      if (!isStandardMode) {
+        getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      }
+      if (isAiMode) {
+        getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
+      }
 
       const isBibHeading = BIB_HEADING_RE.test(txt);
-      const wantsPageBreak = isBibHeading
-        ? Boolean(rule.bibliography?.pageBreakBefore)
-        : Boolean(rule.headings.h1PageBreak);
+      const wantsPageBreak = isStandardMode
+        ? false
+        : isAiMode && aiDec?.pageBreakBefore !== undefined
+          ? aiDec.pageBreakBefore
+          : isFrontMatterTitle
+            ? true
+            : isBibHeading
+              ? Boolean(rule.bibliography?.pageBreakBefore)
+              : Boolean(rule.headings.h1PageBreak);
 
       const usePageBreak =
         wantsPageBreak &&
@@ -5000,7 +5435,8 @@ export async function autoFixDocx(
         }
         const pbb = getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
         removeWAttr(pbb, "val");
-      } else {
+        if (isAiMode) aiPageBreakCount++;
+      } else if (!isStandardMode) {
         removeDirectChildren(pPr, "pageBreakBefore");
       }
 
@@ -5024,12 +5460,16 @@ export async function autoFixDocx(
       } else if (!findDirectChild(pPr, "spacing") && !h1StyleHasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
-      setAlignment(doc, pPr, h1Align);
+      setAlignment(
+        doc,
+        pPr,
+        aiRequestedAlign ?? (isFrontMatterTitle ? "center" : h1Align)
+      );
 
       const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", "0");
 
-      if (rule.headings.h1Uppercase) {
+      if (!isStandardMode && rule.headings.h1Uppercase) {
         uppercaseParagraphText(el);
       }
 
@@ -5077,8 +5517,25 @@ export async function autoFixDocx(
 
       const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
       setWAttr(ps, "val", `Heading${hNum}`);
-      getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
-      removeDirectChildren(pPr, "pageBreakBefore");
+      if (!isStandardMode) {
+        getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      }
+      if (isAiMode) {
+        getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
+        if (
+          aiDec?.pageBreakBefore === true &&
+          !blk.precededBySectionBreak &&
+          blk.index > 0
+        ) {
+          const pbb = getOrCreateOrderedChild(doc, pPr, "pageBreakBefore", PPR_SEQUENCE);
+          removeWAttr(pbb, "val");
+          aiPageBreakCount++;
+        } else {
+          removeDirectChildren(pPr, "pageBreakBefore");
+        }
+      } else if (!isStandardMode) {
+        removeDirectChildren(pPr, "pageBreakBefore");
+      }
 
       const isApaHierarchy = rule.id === "apa-standar" || isApaCap;
       const leftIndent =
@@ -5114,7 +5571,7 @@ export async function autoFixDocx(
       } else if (!findDirectChild(pPr, "spacing") && !styleHasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
-      setAlignment(doc, pPr, "left");
+      setAlignment(doc, pPr, aiRequestedAlign ?? "left");
       const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
       currentSectionLeftIndent =
         hNum === 2
@@ -5176,16 +5633,54 @@ export async function autoFixDocx(
       continue;
     }
 
-    // I. Caption Tabel / Gambar & APA Caption Title / Note
+    // I. Caption Tabel / Gambar, Sumber Tabel & APA Caption Title / Note
     if (blk.role === "caption" || blk.role === "caption-cont") {
       fixPrevWasHeading = false;
       if (!autoCorrect) continue;
-      if (isApaCap || /^(Tabel|Table)\b/i.test(txt)) {
+      if (specialRole === "table_source") {
+        removeDirectChildren(pPr, "keepNext");
+        setSpacing(
+          doc,
+          pPr,
+          Math.min(lineTwip, 276),
+          40,
+          Math.max(40, spaceAfterTwip)
+        );
+        setIndent(doc, pPr, { left: 0, firstLine: 0 });
+        setAlignment(doc, pPr, aiRequestedAlign ?? "left");
+        applyRunFormatting(doc, el, {
+          font,
+          sizeHalfPt: captionHalfPt,
+          color: "000000",
+          bold: false,
+          italic: false,
+          caps: false,
+        });
+        if (/^Sumber\s*:/i.test(txt)) {
+          applyPrefixItalicFormatting(doc, el, /^Sumber\s*:/i);
+        }
+        continue;
+      }
+
+      if (
+        !isStandardMode &&
+        (specialRole === "caption_table" || isApaCap || /^(Tabel|Table)\b/i.test(txt))
+      ) {
         getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      } else if (
+        !isStandardMode &&
+        specialRole === "caption_figure" &&
+        blocks[bIdx + 1] &&
+        aiSpecialRoleMap.get(blocks[bIdx + 1].el) === "table_source"
+      ) {
+        getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+      }
+      if (isAiMode) {
+        getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
       }
       setSpacing(doc, pPr, isApaCap ? lineTwip : 276, isApaCap ? 0 : 80, isApaCap ? 0 : 80);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
-      setAlignment(doc, pPr, isApaCap ? "left" : "center");
+      setAlignment(doc, pPr, aiRequestedAlign ?? (isApaCap ? "left" : "center"));
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: captionHalfPt,
@@ -5203,7 +5698,7 @@ export async function autoFixDocx(
       getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
       setSpacing(doc, pPr, lineTwip, 0, 0);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
-      setAlignment(doc, pPr, "left");
+      setAlignment(doc, pPr, aiRequestedAlign ?? "left");
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: captionHalfPt,
@@ -5220,7 +5715,7 @@ export async function autoFixDocx(
       if (!autoCorrect) continue;
       setSpacing(doc, pPr, lineTwip, 0, 0);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
-      setAlignment(doc, pPr, "left");
+      setAlignment(doc, pPr, aiRequestedAlign ?? "left");
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: captionHalfPt,
@@ -5310,9 +5805,40 @@ export async function autoFixDocx(
       continue;
     }
 
-    // L. Paragraf Isi Standar
+    // L. Paragraf Isi Standar / Quote / Front-Matter Body
     const isFirstAfterHeading = fixPrevWasHeading;
     fixPrevWasHeading = false;
+
+    if (specialRole === "quote") {
+      setSpacing(doc, pPr, Math.min(lineTwip, 276), 80, 80);
+      setIndent(doc, pPr, { left: currentSectionLeftIndent + 720, firstLine: 0 });
+      setAlignment(doc, pPr, aiRequestedAlign ?? bodyAlign);
+      applyRunFormatting(doc, el, {
+        font,
+        sizeHalfPt: bodyHalfPt,
+        color: "000000",
+        caps: false,
+      });
+      continue;
+    }
+
+    if (specialRole === "front_matter_body") {
+      const targetAlign = aiRequestedAlign ?? bodyAlign;
+      setSpacing(doc, pPr, lineTwip, 0, spaceAfterTwip);
+      setIndent(doc, pPr, {
+        left: 0,
+        firstLine: targetAlign === "center" ? 0 : firstLineTwip,
+      });
+      setAlignment(doc, pPr, targetAlign);
+      applyRunFormatting(doc, el, {
+        font,
+        sizeHalfPt: bodyHalfPt,
+        color: "000000",
+        caps: false,
+      });
+      continue;
+    }
+
     const bodySpec = getBodyParagraphLayoutSpec(
       txt,
       blk.hasSoftBreak,
@@ -5324,7 +5850,7 @@ export async function autoFixDocx(
       left: currentSectionLeftIndent,
       firstLine: bodySpec.useFirstLineIndent ? firstLineTwip : 0,
     });
-    setAlignment(doc, pPr, bodySpec.align);
+    setAlignment(doc, pPr, aiRequestedAlign ?? bodySpec.align);
     applyRunFormatting(doc, el, {
       font,
       sizeHalfPt: bodyHalfPt,
@@ -5333,12 +5859,15 @@ export async function autoFixDocx(
     });
   }
 
-  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis)) {
-    for (const blk of collectForeignEligibleBlocks(blocks)) {
+  if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis, options?.mode)) {
+    for (const blk of collectForeignEligibleBlocks(
+      blocks,
+      isAiMode ? aiSpecialRoleMap : undefined
+    )) {
       if (removedSet.has(blk.el)) continue;
       const origIndices = origParaIndicesMap.get(blk.el) ?? [];
       const finder = buildHybridForeignFinder(options?.aiAnalysis, origIndices);
-      applyItalicSpansToParagraph(
+      aiForeignItalicCount += applyItalicSpansToParagraph(
         doc,
         blk.el,
         blk.pStyleVal,
@@ -5393,8 +5922,8 @@ export async function autoFixDocx(
     });
   }
 
-  // Rapikan font & ukuran pada header & footer (hanya mode Auto-Correct ON; Mode Murni menjaga header/footer asli)
-  if (autoCorrect) {
+  // Rapikan font & ukuran pada header & footer (hanya mode Auto-Correct ON non-Standar; Mode Standar/Murni menjaga header/footer asli)
+  if (autoCorrect && !isStandardMode) {
     for (const name of Object.keys(zip.files)) {
       if (/^word\/(header|footer)\d*\.xml$/i.test(name)) {
         const part = zip.file(name);
@@ -5428,6 +5957,14 @@ export async function autoFixDocx(
       delete zip.files[name];
     }
   }
+
+  options?.onStats?.({
+    mode: isStandardMode ? "standard" : "ai",
+    headingStructureCount: aiHeadingStructureCount,
+    pageBreakCount: aiPageBreakCount,
+    numberingFixCount: aiNumberingFixCount,
+    foreignItalicCount: aiForeignItalicCount,
+  });
 
   return await zip.generateAsync({
     type: "blob",

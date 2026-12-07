@@ -90,6 +90,16 @@ export function AuditResultCard({
           </div>
         </div>
 
+        {aiStatusPill?.tone === "fallback" && (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>{aiStatusPill.label}</span>
+          </div>
+        )}
+
         {/* Ringkasan Deteksi */}
         <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5 text-xs sm:grid-cols-2 lg:grid-cols-3">
           <div>

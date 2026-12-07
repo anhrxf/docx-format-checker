@@ -15,33 +15,36 @@ const RATE_LIMIT_MAX_REQUESTS = 20;
 
 const ipRequestLog = new Map<string, number[]>();
 
-const SYSTEM_INSTRUCTION = `You are a senior Indonesian academic editor specializing in PUEBI / EYD V and international manuscript conventions across all disciplines (Medicine, Law, Accounting, Engineering, Psychology, Computer Science, Humanities).
+const SYSTEM_INSTRUCTION = `You are a senior Indonesian academic & international manuscript structural editor (PUEBI / EYD V + APA/IEEE/Kampus layout architect).
 
-Analyze ONLY the plain-text paragraphs provided in JSON and return strict JSON following the schema.
+Analyze ONLY the plain-text paragraphs and formatting cues ("styleName", "isBold", "isCentered", "localRole") provided in JSON, and return strict JSON following the schema.
 
-1. First classify "documentLanguage":
-   - "en": Predominantly English manuscript (e.g., APA/IEEE English paper). Return EMPTY "paragraphDecisions" and EMPTY "roleSuggestions".
+1. Classify "documentLanguage":
+   - "en": Predominantly English manuscript (return empty "italicTerms" for all paragraphs, but still analyze structural "role", "pageBreakBefore", "alignment", "numberingFix", and "bab1StartIndex").
    - "id" or "mixed": Indonesian academic document (or Indonesian body with foreign terms).
 
-2. For "id" / "mixed", populate "detectedProperNouns" with ALL company names, stores, universities, organizations, software/product/brand names, personal names, and ALL-CAPS acronyms discovered anywhere in the batch (e.g., "CV Garuda Sriwijaya Cutting", "Aurora Beauty Store", "PT Nusantara Smart Logistics", "Laravel", "WhatsApp", "RBAC", "KPI"). These must NEVER be italicized.
+2. Detect "bab1StartIndex":
+   - Return the exact integer "index" of the paragraph where BAB I / Chapter I / main Arabic-numbered body begins (or null if this batch has no BAB I start).
 
-3. For each paragraph requiring italicization guidance, output an item in "paragraphDecisions" matching the exact "index":
-   - "italicTerms": Genuine unassimilated foreign terms/phrases (English, Latin, Arabic transliterations, medical/legal/accounting/engineering/IT phrases) in that paragraph that MUST be italicized under PUEBI / EYD V.
-     * Return COMPLETE multi-word foreign phrases (e.g. "Gantt chart", "root cause analysis", "accrual basis", "in vitro", "actus reus", "black-box testing", "modal dialog") rather than partial words.
-     * For Indonesian-affixed foreign hybrids ("men-generate", "ter-update", "di-deploy", "clustering-nya"), return ONLY the foreign root ("generate", "update", "deploy", "clustering").
-     * NEVER include standard Indonesian or assimilated KBBI words: "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain".
-     * NEVER include filenames (*.csv, *.docx), URLs, emails, camelCase/snake_case code identifiers, proper nouns, ALL-CAPS acronyms, or author/org names in citations (ONLY "et al." may be italicized inside citations).
-   - "excludeTerms": Words in that paragraph that look foreign or are homonyms but MUST STAY UPRIGHT in this exact sentence context (e.g., "modal" in "investasi modal", "Cutting" in "CV Garuda Sriwijaya Cutting").
+3. Populate "detectedProperNouns" with ALL company names, stores, universities, organizations, software/product/brand names, personal names, and ALL-CAPS acronyms discovered in the batch. These MUST NEVER be italicized.
 
-4. "roleSuggestions": ONLY emit "high" confidence suggestions when a non-cover/non-TOC/non-bibliography paragraph's "localRole" is clearly wrong (e.g., a short unnumbered heading misclassified as "body", or a narrative sentence misclassified as "h2"). Leave ambiguous/uncertain cases out.`;
+4. Emit items in "paragraphDecisions" matching exact "index" for every paragraph needing structural or EYD guidance:
+   - "role": Choose from "cover", "front_matter_title", "front_matter_body", "toc", "heading1", "heading2", "heading3", "heading4", "body", "list_item", "caption_table", "caption_figure", "table_source", "bibliography", "quote", "code", "skip".
+   - "pageBreakBefore": true ONLY for major top-level section starts (front_matter_title like KATA PENGANTAR / ABSTRAK / DAFTAR ISI, BAB I..BAB V / heading1 chapters, DAFTAR PUSTAKA, LAMPIRAN); false otherwise. Never break cover paragraphs.
+   - "alignment": "left", "center", "right", "justify", or "keep".
+   - "numberingFix": ONLY provide when a heading or numbered label has broken mechanical spacing/punctuation (e.g. "BAB IITINJAUAN PUSTAKA" -> "BAB II TINJAUAN PUSTAKA", "1.1Latar Belakang" -> "1.1 Latar Belakang", "1.2.  Tujuan" -> "1.2 Tujuan"). NEVER rewrite, translate, or alter the user's words! Omit or keep empty if spacing is already clean.
+   - "italicTerms": Genuine unassimilated foreign terms/phrases (English, Latin, Arabic transliterations, medical/legal/accounting/engineering/IT phrases) that MUST be italicized under EYD/PUEBI.
+     * NEVER italicize standard Indonesian or KBBI words ("tanggal", "motto", "pendamping", "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain", "modal").
+     * NEVER include proper nouns, ALL-CAPS acronyms, URLs, filenames, snake_case/camelCase, or author names in citations (ONLY "et al." may be italicized inside citations).
+   - "excludeTerms": Words in that paragraph that look foreign or are homonyms but MUST stay upright in context (e.g. "modal" in "investasi modal").`;
 
 const RESPONSE_SCHEMA = {
   type: "OBJECT",
   required: [
     "documentLanguage",
     "detectedProperNouns",
+    "bab1StartIndex",
     "paragraphDecisions",
-    "roleSuggestions",
   ],
   properties: {
     documentLanguage: {
@@ -52,6 +55,10 @@ const RESPONSE_SCHEMA = {
       type: "ARRAY",
       items: { type: "STRING" },
     },
+    bab1StartIndex: {
+      type: "INTEGER",
+      nullable: true,
+    },
     paragraphDecisions: {
       type: "ARRAY",
       items: {
@@ -59,26 +66,36 @@ const RESPONSE_SCHEMA = {
         required: ["index", "italicTerms"],
         properties: {
           index: { type: "INTEGER" },
+          role: {
+            type: "STRING",
+            enum: [
+              "cover",
+              "front_matter_title",
+              "front_matter_body",
+              "toc",
+              "heading1",
+              "heading2",
+              "heading3",
+              "heading4",
+              "body",
+              "list_item",
+              "caption_table",
+              "caption_figure",
+              "table_source",
+              "bibliography",
+              "quote",
+              "code",
+              "skip",
+            ],
+          },
+          pageBreakBefore: { type: "BOOLEAN" },
+          alignment: {
+            type: "STRING",
+            enum: ["left", "center", "right", "justify", "keep"],
+          },
+          numberingFix: { type: "STRING" },
           italicTerms: { type: "ARRAY", items: { type: "STRING" } },
           excludeTerms: { type: "ARRAY", items: { type: "STRING" } },
-        },
-      },
-    },
-    roleSuggestions: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        required: ["index", "suggestedRole", "confidence"],
-        properties: {
-          index: { type: "INTEGER" },
-          suggestedRole: {
-            type: "STRING",
-            enum: ["h1", "h2", "h3", "body", "caption"],
-          },
-          confidence: {
-            type: "STRING",
-            enum: ["high", "medium"],
-          },
         },
       },
     },
@@ -206,6 +223,7 @@ export async function POST(req: Request) {
 
   const paragraphs: AiParagraphInput[] = [];
   const allowedIndices = new Set<number>();
+  const originalTextByIndex = new Map<number, string>();
   for (const item of rawParagraphs) {
     if (!item || typeof item !== "object") {
       return NextResponse.json(
@@ -231,141 +249,216 @@ export async function POST(req: Request) {
       typeof rec.localRole === "string" && rec.localRole.trim()
         ? rec.localRole.trim().slice(0, 32)
         : "body";
-    paragraphs.push({ index: rec.index, text, localRole });
+    const styleName =
+      typeof rec.styleName === "string" && rec.styleName.trim()
+        ? rec.styleName.trim().slice(0, 48)
+        : undefined;
+    const isBold = typeof rec.isBold === "boolean" ? rec.isBold : undefined;
+    const isCentered =
+      typeof rec.isCentered === "boolean" ? rec.isCentered : undefined;
+    paragraphs.push({
+      index: rec.index,
+      text,
+      localRole,
+      ...(styleName ? { styleName } : {}),
+      ...(isBold !== undefined ? { isBold } : {}),
+      ...(isCentered !== undefined ? { isCentered } : {}),
+    });
     allowedIndices.add(rec.index);
+    originalTextByIndex.set(rec.index, text);
   }
 
   if (paragraphs.length === 0) {
     return NextResponse.json({
       documentLanguage: "id",
       detectedProperNouns: [],
+      bab1StartIndex: null,
       paragraphDecisions: [],
       roleSuggestions: [],
       source: "ai",
     });
   }
 
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
+  const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+  const modelChain = Array.from(
+    new Set(
+      [
+        primaryModel,
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
+      ]
+        .map((m) => m.trim())
+        .filter(Boolean)
+    )
+  );
 
-  const isGemini3Family = /^gemini-3(?:\.\d+)?-/i.test(model);
-  const supportsThinkingLevel =
-    isGemini3Family &&
-    !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
+  const RETRYABLE_UPSTREAM_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
+  const deadlineAt = Date.now() + 55_000;
+  let lastError = "AI_UPSTREAM_ERROR";
+  let lastStatus = 502;
+  let lastReason = "Gagal menghubungi server AI";
 
-  const generationConfig: Record<string, unknown> = {
-    responseMimeType: "application/json",
-    responseSchema: RESPONSE_SCHEMA,
-  };
-  if (supportsThinkingLevel) {
-    generationConfig.thinkingConfig = {
-      thinkingLevel: "LOW",
+  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    const model = modelChain[mIdx];
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < 3_000) {
+      lastError = "AI_TIMEOUT";
+      lastStatus = 504;
+      lastReason = "Timeout 45 detik";
+      break;
+    }
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`;
+
+    const isGemini3Family = /^gemini-3(?:\.\d+)?-/i.test(model);
+    const supportsThinkingLevel =
+      /^gemini-3\.(?:6|7|8)(?:-|$)/i.test(model) &&
+      !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
+
+    const generationConfig: Record<string, unknown> = {
+      responseMimeType: "application/json",
+      responseSchema: RESPONSE_SCHEMA,
     };
-  }
-  if (!isGemini3Family) {
-    generationConfig.temperature = 0.1;
-  }
+    if (supportsThinkingLevel) {
+      generationConfig.thinkingConfig = {
+        thinkingLevel: "LOW",
+      };
+    }
+    if (!isGemini3Family) {
+      generationConfig.temperature = 0.1;
+    }
 
-  try {
-    const geminiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      signal: AbortSignal.timeout(45_000),
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_INSTRUCTION }],
+    const attemptTimeoutMs = Math.min(20_000, Math.max(4_000, remainingMs));
+
+    try {
+      const geminiRes = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
         },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: JSON.stringify({ paragraphs }) }],
+        signal: AbortSignal.timeout(attemptTimeoutMs),
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: SYSTEM_INSTRUCTION }],
           },
-        ],
-        generationConfig,
-      }),
-    });
+          contents: [
+            {
+              role: "user",
+              parts: [{ text: JSON.stringify({ paragraphs }) }],
+            },
+          ],
+          generationConfig,
+        }),
+      });
 
-    if (!geminiRes.ok) {
-      let upstreamStatusCode = "";
-      try {
-        const errJson = (await geminiRes.json()) as {
-          error?: { status?: string };
-        };
-        if (typeof errJson?.error?.status === "string") {
-          upstreamStatusCode = errJson.error.status.trim().slice(0, 40);
+      if (!geminiRes.ok) {
+        let upstreamStatusCode = "";
+        try {
+          const errJson = (await geminiRes.json()) as {
+            error?: { status?: string };
+          };
+          if (typeof errJson?.error?.status === "string") {
+            upstreamStatusCode = errJson.error.status.trim().slice(0, 40);
+          }
+        } catch {
+          // Abaikan error body non-JSON
         }
-      } catch {
-        // Abaikan error body non-JSON
+        const status = geminiRes.status;
+        lastError = "AI_UPSTREAM_ERROR";
+        lastStatus = status === 429 ? 429 : 502;
+        lastReason =
+          status === 404
+            ? `Model 404 / tidak ditemukan (${model})`
+            : status === 429
+              ? "Rate limit 429"
+              : status === 401 || status === 403
+                ? `API key ditolak (${status})`
+                : status === 400
+                  ? `Request ditolak API (400${upstreamStatusCode ? `: ${upstreamStatusCode}` : ""})`
+                  : status >= 500
+                    ? `Server Gemini bermasalah (${status})`
+                    : `Error upstream Gemini (${status})`;
+
+        const hasNextModel = mIdx + 1 < modelChain.length;
+        if (
+          hasNextModel &&
+          RETRYABLE_UPSTREAM_STATUSES.has(status) &&
+          deadlineAt - Date.now() > 4_400
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        break;
       }
-      const status = geminiRes.status;
-      const reason =
-        status === 404
-          ? `Model 404 / tidak ditemukan (${model})`
-          : status === 429
-            ? "Rate limit 429"
-            : status === 401 || status === 403
-              ? `API key ditolak (${status})`
-              : status === 400
-                ? `Request ditolak API (400${upstreamStatusCode ? `: ${upstreamStatusCode}` : ""})`
-                : status >= 500
-                  ? `Server Gemini bermasalah (${status})`
-                  : `Error upstream Gemini (${status})`;
 
-      return NextResponse.json(
-        { error: "AI_UPSTREAM_ERROR", status, reason },
-        { status: status === 429 ? 429 : 502 }
+      const geminiJson = (await geminiRes.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
+      };
+
+      const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
+      const answerPart = parts.find(
+        (part) => !part.thought && typeof part.text === "string"
       );
-    }
+      const rawText = answerPart?.text ?? "";
+      const stripped = rawText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
 
-    const geminiJson = (await geminiRes.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-      }>;
-    };
+      if (!stripped) {
+        lastError = "AI_EMPTY_RESPONSE";
+        lastStatus = 502;
+        lastReason = "Respons AI kosong";
+        if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        break;
+      }
 
-    const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
-    const answerPart = parts.find(
-      (part) => !part.thought && typeof part.text === "string"
-    );
-    const rawText = answerPart?.text ?? "";
-    const stripped = rawText
-      .trim()
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/```$/i, "")
-      .trim();
-
-    if (!stripped) {
-      return NextResponse.json(
-        { error: "AI_EMPTY_RESPONSE", reason: "Respons AI kosong" },
-        { status: 502 }
+      const parsedOutput = JSON.parse(stripped);
+      const sanitized = sanitizeRawAiResponse(
+        parsedOutput,
+        allowedIndices,
+        originalTextByIndex
       );
+
+      return NextResponse.json({
+        ...sanitized,
+        modelUsed: model,
+        source: "ai" as const,
+      });
+    } catch (err) {
+      const isTimeout =
+        err instanceof Error &&
+        (err.name === "TimeoutError" || err.name === "AbortError");
+      const isJsonErr = err instanceof SyntaxError;
+      lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
+      lastStatus = isTimeout ? 504 : 502;
+      lastReason = isTimeout
+        ? "Timeout 45 detik"
+        : isJsonErr
+          ? "Format JSON respons AI tidak valid"
+          : "Koneksi ke Gemini API gagal";
+
+      const hasNextModel = mIdx + 1 < modelChain.length;
+      if (hasNextModel && deadlineAt - Date.now() > 4_400) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        continue;
+      }
+      break;
     }
-
-    const parsedOutput = JSON.parse(stripped);
-    const sanitized = sanitizeRawAiResponse(parsedOutput, allowedIndices);
-
-    return NextResponse.json({
-      ...sanitized,
-      source: "ai" as const,
-    });
-  } catch (err) {
-    const isTimeout =
-      err instanceof Error &&
-      (err.name === "TimeoutError" || err.name === "AbortError");
-    const isJsonErr = err instanceof SyntaxError;
-    const reason = isTimeout
-      ? "Timeout 45 detik"
-      : isJsonErr
-        ? "Format JSON respons AI tidak valid"
-        : "Koneksi ke Gemini API gagal";
-    return NextResponse.json(
-      { error: isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR", reason },
-      { status: isTimeout ? 504 : 502 }
-    );
   }
+
+  return NextResponse.json(
+    { error: lastError, status: lastStatus, reason: lastReason },
+    { status: lastStatus }
+  );
 }

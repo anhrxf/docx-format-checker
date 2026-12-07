@@ -24,8 +24,8 @@ interface RuleSelectorProps {
   onSourceTabChange?: (tab: "preset" | "template") => void;
   autoCorrectStructure?: boolean;
   onAutoCorrectChange?: (next: boolean) => void;
-  aiModeEnabled?: boolean;
-  onAiModeChange?: (next: boolean) => void;
+  processingMode?: "standard" | "ai";
+  onProcessingModeChange?: (nextMode: "standard" | "ai") => void;
   templateAnalysis?: TemplateAnalysisResult | null;
   templateLoading?: boolean;
   templateError?: string | null;
@@ -90,8 +90,8 @@ export function RuleSelector({
   onSourceTabChange,
   autoCorrectStructure = false,
   onAutoCorrectChange,
-  aiModeEnabled = false,
-  onAiModeChange,
+  processingMode = "standard",
+  onProcessingModeChange,
   templateAnalysis = null,
   templateLoading = false,
   templateError = null,
@@ -668,78 +668,84 @@ export function RuleSelector({
         </>
       )}
 
-      {/* Opsi Deteksi Kata & Kalimat Asing (EYD/PUEBI) */}
-      <div className="mt-3 flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
-        <div className="min-w-0 flex-1">
-          <label
-            htmlFor="toggle-italic-foreign"
-            className="block cursor-pointer text-xs font-semibold text-slate-800"
+      {/* Pemilih 2 Mode Pemrosesan: Mode Standar (Non-AI) vs Mode AI Pintar (Siap Jadi) */}
+      <div className="mt-3.5 space-y-2">
+        <p className="text-xs font-semibold text-slate-800">Mode Pemrosesan</p>
+        <div
+          role="radiogroup"
+          aria-label="Pilih mode pemrosesan"
+          className="grid gap-2 sm:grid-cols-2"
+        >
+          <button
+            id="mode-standard"
+            type="button"
+            role="radio"
+            aria-checked={processingMode === "standard"}
+            onClick={() => onProcessingModeChange?.("standard")}
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+              processingMode === "standard"
+                ? "border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600"
+                : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
+            }`}
           >
-            Miringkan Kata &amp; Kalimat Asing (EYD)
-          </label>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
-            Deteksi otomatis istilah, frasa, dan kalimat bahasa asing pada laporan Indonesia menjadi huruf miring.
-          </p>
-        </div>
-        <button
-          id="toggle-italic-foreign"
-          type="button"
-          role="switch"
-          aria-checked={Boolean(rule.italicizeForeignTerms)}
-          onClick={() =>
-            onChange({
-              ...rule,
-              italicizeForeignTerms: !rule.italicizeForeignTerms,
-            })
-          }
-          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 ${
-            rule.italicizeForeignTerms ? "bg-indigo-600" : "bg-slate-300"
-          }`}
-        >
-          <span
-            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
-              rule.italicizeForeignTerms ? "translate-x-4" : "translate-x-0.5"
-            }`}
-          />
-        </button>
-      </div>
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                Mode Standar (Non-AI)
+              </span>
+              <span
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 rounded-full border ${
+                  processingMode === "standard"
+                    ? "border-4 border-indigo-600 bg-white"
+                    : "border-slate-400 bg-white"
+                }`}
+              />
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+              Rapikan format dasar &amp; tata letak sesuai preset (margin, kertas, font, ukuran, spasi, indentasi, heading &amp; tabel standar) secara cepat dan lokal.
+            </p>
+          </button>
 
-      {/* Opsi Mode AI Pintar (Opt-In Context Analyzer, default OFF) */}
-      <div className="mt-2.5 flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <label
-              htmlFor="toggle-ai-mode"
-              className="cursor-pointer text-xs font-semibold text-slate-800"
-            >
-              Mode AI Pintar
-            </label>
-            <span className="inline-flex items-center rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-              Lintas Jurusan
-            </span>
-          </div>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
-            {aiModeEnabled
-              ? "Teks paragraf dikirim sementara ke AI (hanya teks polos, tanpa file/gambar) untuk akurasi istilah Kedokteran, Hukum, Akuntansi, dan Bahasa Inggris penuh."
-              : "100% offline di browser menggunakan kamus akademik lokal."}
-          </p>
-        </div>
-        <button
-          id="toggle-ai-mode"
-          type="button"
-          role="switch"
-          aria-checked={aiModeEnabled}
-          onClick={() => onAiModeChange?.(!aiModeEnabled)}
-          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 ${
-            aiModeEnabled ? "bg-indigo-600" : "bg-slate-300"
-          }`}
-        >
-          <span
-            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
-              aiModeEnabled ? "translate-x-4" : "translate-x-0.5"
+          <button
+            id="mode-ai"
+            type="button"
+            role="radio"
+            aria-checked={processingMode === "ai"}
+            onClick={() => onProcessingModeChange?.("ai")}
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+              processingMode === "ai"
+                ? "border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600"
+                : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
             }`}
-          />
-        </button>
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-bold text-slate-900">
+                  Mode AI Pintar (Siap Jadi)
+                </span>
+                <span className="inline-flex items-center rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                  Next-Level
+                </span>
+              </div>
+              <span
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 rounded-full border ${
+                  processingMode === "ai"
+                    ? "border-4 border-indigo-600 bg-white"
+                    : "border-slate-400 bg-white"
+                }`}
+              />
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+              Next-level otomatis — semua fitur Mode Standar + audit struktur &amp; heading cerdas, page break &amp; zona nomor halaman, perbaikan spasi judul/penomoran, anti-judul yatim (<code>keepNext</code>), serta cetak miring kata asing (EYD) kontekstual.
+            </p>
+            {processingMode === "ai" && (
+              <p className="mt-1.5 text-[10px] font-medium text-indigo-800">
+                Hanya teks polos paragraf dikirim sementara ke AI (tanpa gambar/file).
+              </p>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Panel Custom (semua input/select memakai text-base = 16px agar anti auto-zoom di HP) */}
