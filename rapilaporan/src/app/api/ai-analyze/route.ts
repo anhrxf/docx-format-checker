@@ -359,20 +359,39 @@ function formatConciseAttemptError(
   model: string,
   status: number,
   errorStatus: string,
-  errorMessage: string
+  errorMessage: string,
+  errorReason = "",
+  keyLabel = ""
 ): string {
-  if (status === 429) return `${model}: 429 (kuota)`;
-  if (status === 503) return `${model}: 503 (padat)`;
-  if (status === 404) return `${model}: 404 (tidak ada)`;
-  if (status === 401 || status === 403) return `${model}: ${status} (API key)`;
+  const prefix = `${model}${keyLabel}`;
+  if (status === 429) return `${prefix}: 429 (kuota)`;
+  if (status === 503) return `${prefix}: 503 (padat)`;
+  if (status === 404) return `${prefix}: 404 (tidak ada)`;
+  if (status === 401 || status === 403) {
+    const cleanMsg = compactUpstreamErrorMessage(errorMessage, 95);
+    const pieces: string[] = [];
+    for (const part of [errorStatus, errorReason, cleanMsg]) {
+      const p = part.trim();
+      if (!p) continue;
+      if (pieces.some((existing) => existing.toLowerCase() === p.toLowerCase())) {
+        continue;
+      }
+      pieces.push(p);
+    }
+    const detail = pieces.join(": ") || "API key ditolak";
+    return `${prefix}: ${status} (${detail})`;
+  }
   if (status === 400) {
     const clean =
       compactUpstreamErrorMessage(errorMessage, 100) ||
       errorStatus ||
+      errorReason ||
       "request invalid";
-    return `${model}: 400 (${clean})`;
+    return `${prefix}: 400 (${clean})`;
   }
-  return `${model}: HTTP ${status}`;
+  const genericClean =
+    compactUpstreamErrorMessage(errorMessage, 80) || errorStatus || errorReason;
+  return genericClean ? `${prefix}: HTTP ${status} (${genericClean})` : `${prefix}: HTTP ${status}`;
 }
 
 function parseDurationMs(value: unknown): number | undefined {
@@ -440,6 +459,7 @@ async function parseGeminiErrorBody(
 ): Promise<{
   errorStatus: string;
   errorMessage: string;
+  errorReason: string;
   retryDelayMs?: number;
 }> {
   try {
@@ -448,39 +468,72 @@ async function parseGeminiErrorBody(
       return {
         errorStatus: "",
         errorMessage: "",
+        errorReason: "",
         retryDelayMs: parseRetryDelayMs(res),
       };
     }
     try {
-      const parsed = JSON.parse(rawText) as {
-        error?: {
-          status?: string;
-          message?: string;
-          details?: Array<{ retryDelay?: unknown }>;
-        };
-      };
+      const parsed = JSON.parse(rawText) as unknown;
+      const rootObj = (
+        Array.isArray(parsed) ? parsed[0] : parsed
+      ) as Record<string, unknown> | null;
+      const nestedError =
+        rootObj?.error && typeof rootObj.error === "object"
+          ? (rootObj.error as Record<string, unknown>)
+          : rootObj;
+      const details = Array.isArray(nestedError?.details)
+        ? (nestedError.details as Array<{
+            retryDelay?: unknown;
+            reason?: unknown;
+            message?: unknown;
+          }>)
+        : [];
+      const firstDetailReason = details.find(
+        (d) => typeof d?.reason === "string" && d.reason.trim()
+      )?.reason;
+      const firstDetailMsg = details.find(
+        (d) => typeof d?.message === "string" && d.message.trim()
+      )?.message;
+
       const errorStatus =
-        typeof parsed?.error?.status === "string"
-          ? redactApiKeys(compactUpstreamErrorMessage(parsed.error.status, 60), apiKeys)
+        typeof nestedError?.status === "string"
+          ? redactApiKeys(compactUpstreamErrorMessage(nestedError.status, 60), apiKeys)
           : "";
-      const errorMessage =
-        typeof parsed?.error?.message === "string"
-          ? redactApiKeys(compactUpstreamErrorMessage(parsed.error.message, 180), apiKeys)
-          : "";
+      const errorReason =
+        typeof nestedError?.reason === "string"
+          ? redactApiKeys(compactUpstreamErrorMessage(nestedError.reason, 80), apiKeys)
+          : typeof firstDetailReason === "string"
+            ? redactApiKeys(compactUpstreamErrorMessage(firstDetailReason, 80), apiKeys)
+            : "";
+      const rawMsg =
+        typeof nestedError?.message === "string"
+          ? nestedError.message
+          : typeof firstDetailMsg === "string"
+            ? firstDetailMsg
+            : "";
+      const errorMessage = rawMsg
+        ? redactApiKeys(compactUpstreamErrorMessage(rawMsg, 180), apiKeys)
+        : "";
       return {
         errorStatus,
         errorMessage,
-        retryDelayMs: parseRetryDelayMs(res, parsed?.error, rawText),
+        errorReason,
+        retryDelayMs: parseRetryDelayMs(
+          res,
+          { message: rawMsg || rawText, details },
+          rawText
+        ),
       };
     } catch {
       return {
         errorStatus: "",
         errorMessage: redactApiKeys(compactUpstreamErrorMessage(rawText, 180), apiKeys),
+        errorReason: "",
         retryDelayMs: parseRetryDelayMs(res, undefined, rawText),
       };
     }
   } catch {
-    return { errorStatus: "", errorMessage: "" };
+    return { errorStatus: "", errorMessage: "", errorReason: "" };
   }
 }
 
@@ -898,10 +951,20 @@ export async function POST(req: Request) {
 
   const deadlineAt = Date.now() + TOTAL_SERVER_BUDGET_MS;
   const attemptErrors: string[] = [];
+  const diagnosticTrace: string[] = [];
   let lastStatus = 502;
   let lastError = "AI_UPSTREAM_ERROR";
   let lastReason = "Koneksi ke Gemini API gagal";
   let stopChain = false;
+
+  const recordDiagnostic = (entry: string) => {
+    const safe = redactApiKeys(entry, apiKeys);
+    if (!safe) return;
+    if (!diagnosticTrace.includes(safe)) {
+      diagnosticTrace.push(safe);
+    }
+    console.warn("[ai-analyze]", safe);
+  };
 
   const rawPrefKeyIdx = bodyObj.preferredKeyIndex;
   const initialKeyIdx =
@@ -914,19 +977,6 @@ export async function POST(req: Request) {
   const exhaustedKeyIndexes = new Set<number>();
   const invalidKeyIndexes = new Set<number>();
   let currentKeyIdx = initialKeyIdx;
-
-  const ensureLiteNextInQueue = (afterIdx: number) => {
-    const liteModel = DEFAULT_PRIMARY_MODEL;
-    if (exhaustedModels.has(liteModel)) return;
-    if (activeModels[afterIdx + 1]?.toLowerCase() === liteModel) return;
-    const laterIdx = activeModels.findIndex(
-      (m, idx) => idx > afterIdx && m.toLowerCase() === liteModel
-    );
-    if (laterIdx !== -1) {
-      activeModels.splice(laterIdx, 1);
-    }
-    activeModels.splice(afterIdx + 1, 0, liteModel);
-  };
 
   for (let mIdx = 0; mIdx < activeModels.length && !stopChain; mIdx++) {
     const model = activeModels[mIdx];
@@ -941,6 +991,8 @@ export async function POST(req: Request) {
       if (validKeyIdx === -1) break;
       currentKeyIdx = validKeyIdx;
     }
+
+    const modelFailedKeyIndexes = new Set<number>();
 
     const isLiteModel = /-lite(?:-|$)/i.test(model);
     const perModelTimeoutMs = isLiteModel
@@ -1020,8 +1072,9 @@ export async function POST(req: Request) {
 
         if (!geminiRes.ok) {
           const status = geminiRes.status;
-          const { errorStatus, errorMessage, retryDelayMs } =
+          const { errorStatus, errorMessage, errorReason, retryDelayMs } =
             await parseGeminiErrorBody(geminiRes, apiKeys);
+          const keyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
 
           if (
             status === 404 &&
@@ -1030,6 +1083,16 @@ export async function POST(req: Request) {
             !retriedVertexBeta404 &&
             deadlineAt - Date.now() > 4_000
           ) {
+            recordDiagnostic(
+              formatConciseAttemptError(
+                model,
+                status,
+                errorStatus,
+                errorMessage,
+                errorReason,
+                `${keyLabel}(v1)`
+              )
+            );
             retriedVertexBeta404 = true;
             vertexApiVersion = "v1beta1";
             continue;
@@ -1047,10 +1110,23 @@ export async function POST(req: Request) {
             continue;
           }
 
-          if (status === 429) {
-            exhaustedKeyIndexes.add(currentKeyIdx);
+          if (status === 401 || status === 403 || status === 429) {
+            const perKeyDiag = formatConciseAttemptError(
+              model,
+              status,
+              errorStatus,
+              errorMessage,
+              errorReason,
+              keyLabel
+            );
+            recordDiagnostic(perKeyDiag);
+
+            modelFailedKeyIndexes.add(currentKeyIdx);
+            if (status === 401) invalidKeyIndexes.add(currentKeyIdx);
+            if (status === 429) exhaustedKeyIndexes.add(currentKeyIdx);
+
             const nextKeyIdx = findNextAvailableKeyIndex(
-              new Set([...exhaustedKeyIndexes, ...invalidKeyIndexes]),
+              new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
               apiKeys.length,
               currentKeyIdx
             );
@@ -1058,25 +1134,16 @@ export async function POST(req: Request) {
               currentKeyIdx = nextKeyIdx;
               vertexApiVersion = "v1";
               retriedVertexBeta404 = false;
-              if (isLiteModel) {
-                // Langsung rotasi ke API key berikutnya pada gemini-3.5-flash-lite tanpa jeda
-                continue;
-              }
-              // Saat model non-lite terkena 429, rotasi API key lalu uji ulang pada gemini-3.5-flash-lite terlebih dahulu
-              ensureLiteNextInQueue(mIdx);
-              attemptErrors.push(`${model}: 429 (kuota)`);
-              lastError = "AI_UPSTREAM_ERROR";
-              lastStatus = 429;
-              lastReason = attemptErrors.join(" | ");
-              break;
+              continue;
             }
 
-            if (apiKeys.length === 1 && isLiteModel && !retriedLite429) {
+            if (status === 429 && apiKeys.length === 1 && isLiteModel && !retriedLite429) {
               const waitMs = Math.min(
                 5_000,
                 Math.max(500, retryDelayMs ?? 4_000)
               );
               if (deadlineAt - Date.now() > waitMs + 4_000) {
+                modelFailedKeyIndexes.delete(currentKeyIdx);
                 exhaustedKeyIndexes.delete(currentKeyIdx);
                 retriedLite429 = true;
                 await new Promise((resolve) => setTimeout(resolve, waitMs));
@@ -1084,11 +1151,19 @@ export async function POST(req: Request) {
               }
             }
 
-            exhaustedModels.add(modelLower);
-            attemptErrors.push(`${model}: 429 (kuota)`);
+            if (status === 429) {
+              exhaustedModels.add(modelLower);
+            }
+            attemptErrors.push(
+              formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason)
+            );
             lastError = "AI_UPSTREAM_ERROR";
-            lastStatus = 429;
+            lastStatus = status;
             lastReason = attemptErrors.join(" | ");
+
+            if (status === 401 && invalidKeyIndexes.size >= apiKeys.length) {
+              stopChain = true;
+            }
             break;
           }
 
@@ -1099,50 +1174,29 @@ export async function POST(req: Request) {
             !retriedLite503 &&
             deadlineAt - Date.now() > 5_200
           ) {
+            recordDiagnostic(
+              formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel)
+            );
             retriedLite503 = true;
             await new Promise((resolve) => setTimeout(resolve, 1_500));
             continue;
           }
 
-          if (status === 401 || status === 403) {
-            invalidKeyIndexes.add(currentKeyIdx);
-            exhaustedKeyIndexes.add(currentKeyIdx);
-            const nextKeyIdx = findNextAvailableKeyIndex(
-              new Set([...exhaustedKeyIndexes, ...invalidKeyIndexes]),
-              apiKeys.length,
-              currentKeyIdx
-            );
-            if (nextKeyIdx !== -1) {
-              currentKeyIdx = nextKeyIdx;
-              vertexApiVersion = "v1";
-              retriedVertexBeta404 = false;
-              if (isLiteModel) {
-                continue;
-              }
-              ensureLiteNextInQueue(mIdx);
-              attemptErrors.push(
-                formatConciseAttemptError(model, status, errorStatus, errorMessage)
-              );
-              lastError = "AI_UPSTREAM_ERROR";
-              lastStatus = status;
-              lastReason = attemptErrors.join(" | ");
-              break;
-            }
-          }
-
+          const modelDiag = formatConciseAttemptError(
+            model,
+            status,
+            errorStatus,
+            errorMessage,
+            errorReason,
+            keyLabel
+          );
+          recordDiagnostic(modelDiag);
           attemptErrors.push(
-            formatConciseAttemptError(model, status, errorStatus, errorMessage)
+            formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason)
           );
           lastError = "AI_UPSTREAM_ERROR";
           lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
-
-          if (
-            (status === 401 || status === 403) &&
-            invalidKeyIndexes.size >= apiKeys.length
-          ) {
-            stopChain = true;
-          }
           break;
         }
 
@@ -1230,13 +1284,13 @@ export async function POST(req: Request) {
           err instanceof Error &&
           (err.name === "TimeoutError" || err.name === "AbortError");
         const isJsonErr = err instanceof SyntaxError;
-        attemptErrors.push(
-          isTimeout
-            ? `${model}: Timeout`
-            : isJsonErr
-              ? `${model}: 502 (JSON invalid)`
-              : `${model}: 502 (koneksi gagal)`
-        );
+        const catchEntry = isTimeout
+          ? `${model}: Timeout`
+          : isJsonErr
+            ? `${model}: 502 (JSON invalid)`
+            : `${model}: 502 (koneksi gagal)`;
+        recordDiagnostic(catchEntry);
+        attemptErrors.push(catchEntry);
         lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
         lastStatus = isTimeout ? 504 : 502;
         lastReason = attemptErrors.join(" | ");
@@ -1253,7 +1307,9 @@ export async function POST(req: Request) {
     }
   }
 
-  const safeAttemptErrors = attemptErrors.map((e) => redactApiKeys(e, apiKeys));
+  const finalDiagSource =
+    diagnosticTrace.length > attemptErrors.length ? diagnosticTrace : attemptErrors;
+  const safeAttemptErrors = finalDiagSource.map((e) => redactApiKeys(e, apiKeys));
   const safeReason = redactApiKeys(
     safeAttemptErrors.length > 0 ? safeAttemptErrors.join(" | ") : lastReason,
     apiKeys

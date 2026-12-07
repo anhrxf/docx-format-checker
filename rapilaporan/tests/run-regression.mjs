@@ -5749,10 +5749,10 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(nonLiteRotateCalls.length, 2);
       assert.ok(nonLiteRotateCalls[0].url.includes("gemini-3.7-flash"));
       assert.equal(nonLiteRotateCalls[0].keyUsed, "AIzaTestSecretKeyOne11111");
-      assert.ok(nonLiteRotateCalls[1].url.includes("gemini-3.5-flash-lite"), "Non-lite 429 must rotate key and retry on gemini-3.5-flash-lite");
+      assert.ok(nonLiteRotateCalls[1].url.includes("gemini-3.7-flash"), "429 must rotate all configured keys on the current model before falling back");
       assert.equal(nonLiteRotateCalls[1].keyUsed, "AIzaTestSecretKeyTwo22222");
       const jsonNonLiteRotate = await resNonLiteRotate.json();
-      assert.equal(jsonNonLiteRotate.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonNonLiteRotate.modelUsed, "gemini-3.7-flash");
       assert.equal(jsonNonLiteRotate.activeKeyIndex, 1);
 
       // All keys failing 429 must never leak key material even if upstream error echoes key
@@ -5999,6 +5999,178 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(jsonMultiAq.activeKeyIndex, 1);
       assert.equal(jsonMultiAq.fallbackOccurred, false);
       assert.equal(JSON.stringify(jsonMultiAq).includes("AQ."), false, "AQ. keys must NEVER be leaked in response JSON");
+
+      // HTTP 403 rotation: Key #1 returning 403 must immediately rotate to Key #2 returning 200 on current model,
+      // and only fall back to secondary models once ALL configured keys have been attempted.
+      process.env.GEMINI_API_KEYS = `"AQ.ForbiddenKey11111", "AQ.AllowedKey22222"`;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_MODEL;
+
+      const calls403 = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        calls403.push(u);
+        if (u.includes("AQ.ForbiddenKey11111")) {
+          return new Response(
+            JSON.stringify({ error: { status: "PERMISSION_DENIED", message: "API key does not have permission" } }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const res403Rotate = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.9" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Uji rotasi 403 key pertama ke key kedua.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(res403Rotate.status, 200);
+      assert.equal(calls403.length, 2, `Expected immediate 403 key failover in 2 calls; got ${JSON.stringify(calls403)}`);
+      assert.ok(calls403[0].includes("gemini-3.5-flash-lite") && calls403[0].includes("AQ.ForbiddenKey11111"));
+      assert.ok(calls403[1].includes("gemini-3.5-flash-lite") && calls403[1].includes("AQ.AllowedKey22222"));
+      const json403Rotate = await res403Rotate.json();
+      assert.equal(json403Rotate.activeKeyIndex, 1);
+      assert.equal(json403Rotate.fallbackOccurred, false);
+
+      // Non-lite 3.7-flash: Key #1=403 & Key #2=403 -> tries ALL keys on 3.7-flash BEFORE falling back to 3.5-flash-lite
+      process.env.GEMINI_MODEL = "gemini-3.7-flash";
+      const allKeys403NonLiteCalls = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        allKeys403NonLiteCalls.push(u);
+        if (u.includes("gemini-3.7-flash")) {
+          return new Response(
+            JSON.stringify({ error: { status: "PERMISSION_DENIED", message: "No 3.7 access" } }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: null, frontMatterRange: null, tocRange: null, bab1StartIndex: 0, bibliographyHeadingIndex: null, appendixHeadingIndex: null, chapterIndices: [0], detectedProperNouns: [] }) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const resAllKeys403Fallback = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.10" },
+          body: JSON.stringify({
+            mode: "pass1-map",
+            paragraphs: [{ index: 0, text: "BAB I PENDAHULUAN", localRole: "h1" }],
+          }),
+        })
+      );
+      assert.equal(resAllKeys403Fallback.status, 200);
+      assert.equal(
+        allKeys403NonLiteCalls.filter((u) => u.includes("gemini-3.7-flash")).length,
+        2,
+        `All 2 keys must be tried on 3.7-flash before falling back to 3.5-flash-lite; got ${JSON.stringify(allKeys403NonLiteCalls)}`
+      );
+      assert.ok(allKeys403NonLiteCalls[2].includes("gemini-3.5-flash-lite"));
+
+      // All keys returning 403 across all models (Vertex array body + legacy object body echoing key):
+      // returns sanitized per-model/key diagnostic in both server console.warn and UI fallback JSON, NEVER leaking raw keys or stack traces
+      process.env.GEMINI_API_KEYS = "AQ.DeadKeyOne11111, AIzaDeadKeyTwo22222";
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_MODEL;
+
+      const capturedWarnLogs = [];
+      const prevWarn = console.warn;
+      console.warn = (...args) => capturedWarnLogs.push(args.map((a) => String(a)).join(" "));
+      try {
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          if (u.includes("AQ.DeadKeyOne11111")) {
+            return new Response(
+              JSON.stringify([
+                {
+                  error: {
+                    code: 403,
+                    status: "PERMISSION_DENIED",
+                    message: "Vertex Express project lacks billing for AQ.DeadKeyOne11111",
+                    details: [{ reason: "BILLING_DISABLED" }],
+                  },
+                },
+              ]),
+              { status: 403 }
+            );
+          }
+          const badKey = init?.headers?.["x-goog-api-key"] ?? "unknown";
+          return new Response(
+            JSON.stringify({
+              error: {
+                status: "PERMISSION_DENIED",
+                message: `Generative Language API disabled for key ${badKey}`,
+                details: [{ reason: "SERVICE_DISABLED" }],
+              },
+            }),
+            { status: 403 }
+          );
+        };
+
+        const resAll403Diag = await aiAnalyzePost(
+          new Request("http://localhost/api/ai-analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.11" },
+            body: JSON.stringify({
+              mode: "pass2-audit",
+              paragraphs: [{ index: 0, text: "Uji diagnostik 403 semua key.", localRole: "body" }],
+            }),
+          })
+        );
+        assert.equal(resAll403Diag.status, 403);
+        const body403Diag = await resAll403Diag.json();
+        const serialized403Diag = JSON.stringify(body403Diag);
+        assert.equal(
+          serialized403Diag.includes("AQ.DeadKeyOne11111") || serialized403Diag.includes("AIzaDeadKeyTwo22222"),
+          false,
+          `403 response must NEVER expose raw API keys; got ${serialized403Diag}`
+        );
+        assert.ok(
+          body403Diag.reason.includes("key#1") &&
+            body403Diag.reason.includes("key#2") &&
+            body403Diag.reason.includes("BILLING_DISABLED") &&
+            body403Diag.reason.includes("SERVICE_DISABLED"),
+          `Expected sanitized per-key 403 reason details in fallback summary; got ${body403Diag.reason}`
+        );
+        assert.ok(
+          capturedWarnLogs.some((l) => l.includes("BILLING_DISABLED") && !l.includes("AQ.DeadKeyOne11111")),
+          `Server console.warn must log sanitized 403 reason without exposing API key; logs=${JSON.stringify(capturedWarnLogs)}`
+        );
+        assert.ok(
+          capturedWarnLogs.some((l) => l.includes("SERVICE_DISABLED") && !l.includes("AIzaDeadKeyTwo22222")),
+          `Server console.warn must log sanitized key#2 403 reason without exposing API key; logs=${JSON.stringify(capturedWarnLogs)}`
+        );
+      } finally {
+        console.warn = prevWarn;
+      }
     } finally {
       globalThis.fetch = prevFetchKeys;
       if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
