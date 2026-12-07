@@ -10,6 +10,7 @@ import {
   RPR_SEQUENCE,
   ResolvedStyleContext,
   SECTPR_SEQUENCE,
+  SETTINGS_SEQUENCE,
   STYLE_SEQUENCE,
   TBLPR_SEQUENCE,
   TCPR_SEQUENCE,
@@ -6227,6 +6228,8 @@ export async function autoFixDocx(
     }
   }
 
+  await ensureSettingsUpdateFields(zip, parser, serializer);
+
   // Hapus entri folder kosong di arsip ZIP (rekomendasi skill docx agar aman untuk co-editing Word/cloud)
   for (const name of Object.keys(zip.files)) {
     if (zip.files[name].dir || name.endsWith("/")) {
@@ -6249,6 +6252,96 @@ export async function autoFixDocx(
     compression: "DEFLATE",
     compressionOptions: { level: 6 },
   });
+}
+
+const SETTINGS_REL_TYPE =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+const SETTINGS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
+
+async function ensureSettingsUpdateFields(
+  zip: JSZip,
+  parser: DOMParser,
+  serializer: XMLSerializer
+): Promise<void> {
+  const existing = zip.file("word/settings.xml");
+  let settingsDoc: Document;
+  if (existing) {
+    const parsed = parser.parseFromString(await existing.async("text"), "application/xml");
+    settingsDoc =
+      parsed.getElementsByTagName("parsererror").length === 0
+        ? parsed
+        : parser.parseFromString(`<w:settings xmlns:w="${W_NS}"/>`, "application/xml");
+  } else {
+    settingsDoc = parser.parseFromString(
+      `<w:settings xmlns:w="${W_NS}"/>`,
+      "application/xml"
+    );
+  }
+
+  const root = settingsDoc.documentElement;
+  if (root) {
+    const uf = getOrCreateOrderedChild(
+      settingsDoc,
+      root,
+      "updateFields",
+      SETTINGS_SEQUENCE
+    );
+    setWAttr(uf, "val", "true");
+    sortChildrenBySequence(root, SETTINGS_SEQUENCE);
+    zip.file("word/settings.xml", serializer.serializeToString(settingsDoc), {
+      createFolders: false,
+    });
+  }
+
+  // Pastikan relationship & Content-Type untuk word/settings.xml terdaftar
+  const relsFile = zip.file("word/_rels/document.xml.rels");
+  if (relsFile) {
+    const relsDoc = parser.parseFromString(await relsFile.async("text"), "application/xml");
+    if (relsDoc.getElementsByTagName("parsererror").length === 0) {
+      const rels = Array.from(relsDoc.getElementsByTagName("Relationship"));
+      const hasSettingsRel = rels.some(
+        (rel) =>
+          rel.getAttribute("Type") === SETTINGS_REL_TYPE ||
+          /settings\.xml$/i.test(rel.getAttribute("Target") ?? "")
+      );
+      if (!hasSettingsRel) {
+        let maxRid = 0;
+        for (const rel of rels) {
+          const m = /^rId(\d+)$/i.exec(rel.getAttribute("Id") ?? "");
+          if (m) maxRid = Math.max(maxRid, Number(m[1]));
+        }
+        const newRel = relsDoc.createElementNS(RELS_NS, "Relationship");
+        newRel.setAttribute("Id", `rId${maxRid + 1}`);
+        newRel.setAttribute("Type", SETTINGS_REL_TYPE);
+        newRel.setAttribute("Target", "settings.xml");
+        relsDoc.documentElement.appendChild(newRel);
+        zip.file("word/_rels/document.xml.rels", serializer.serializeToString(relsDoc), {
+          createFolders: false,
+        });
+      }
+    }
+  }
+
+  const ctFile = zip.file("[Content_Types].xml");
+  if (ctFile) {
+    const ctDoc = parser.parseFromString(await ctFile.async("text"), "application/xml");
+    if (ctDoc.getElementsByTagName("parsererror").length === 0) {
+      const overrides = Array.from(ctDoc.getElementsByTagName("Override"));
+      const hasSettingsOv = overrides.some(
+        (ov) => ov.getAttribute("PartName") === "/word/settings.xml"
+      );
+      if (!hasSettingsOv) {
+        const ov = ctDoc.createElementNS(CT_NS, "Override");
+        ov.setAttribute("PartName", "/word/settings.xml");
+        ov.setAttribute("ContentType", SETTINGS_CONTENT_TYPE);
+        ctDoc.documentElement.appendChild(ov);
+        zip.file("[Content_Types].xml", serializer.serializeToString(ctDoc), {
+          createFolders: false,
+        });
+      }
+    }
+  }
 }
 
 export const fixDocx = autoFixDocx;

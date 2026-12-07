@@ -39,3 +39,20 @@ body {
 .docx-preview-canvas .docx-wrapper > section.docx:last-child {
   margin-bottom: 0 !important;
 }
+
+/* Offscreen PDF capture container: true unclipped width without card border/shadow */
+.docx-pdf-capture .docx-wrapper {
+  width: max-content !important;
+  min-width: 100%;
+  padding: 0 !important;
+  background: #ffffff !important;
+  overflow: visible !important;
+}
+
+.docx-pdf-capture .docx-wrapper > section.docx {
+  flex-shrink: 0;
+  border: none !important;
+  box-shadow: none !important;
+  margin: 0 !important;
+  background: #ffffff !important;
+}

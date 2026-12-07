@@ -1,4 +1,15 @@
 import type { FormatRule } from "@/types/format";
+import {
+  computePageNumberPlacements,
+  extractDocxPaginationPlan,
+  formatDocxPageNumber,
+  mapDocxFontToJsPdf,
+  mapRenderedSectionsToOoxmlIndex,
+  type ComputedPageNumberPlacement,
+  type DocxPaginationPlan,
+  type DocxTocTabSpec,
+  type RenderedPageDescriptor,
+} from "./docxPagination";
 
 const DOCX_RENDER_OPTIONS = {
   breakPages: true,
@@ -82,10 +93,12 @@ async function waitForImages(container: ParentNode): Promise<void> {
 
 function createPdfRenderContainer(): HTMLDivElement {
   const container = document.createElement("div");
+  container.className = "docx-pdf-capture";
   Object.assign(container.style, {
     position: "fixed",
     left: "-99999px",
     top: "0",
+    width: "max-content",
     background: "#ffffff",
     zIndex: "-1",
   });
@@ -209,36 +222,6 @@ function resolveParagraphNumbering(
     getWordAttr(getDirectWordChild(numPr, "ilvl"), "val") ?? inherited?.ilvl ?? 0
   );
   return Number.isInteger(ilvl) && ilvl >= 0 ? { numId, ilvl } : null;
-}
-
-function formatNumberingValue(value: number, format: string): string {
-  if (format === "upperRoman" || format === "lowerRoman") {
-    const numerals: Array<[number, string]> = [
-      [1000, "M"], [900, "CM"], [500, "D"], [400, "CD"], [100, "C"],
-      [90, "XC"], [50, "L"], [40, "XL"], [10, "X"], [9, "IX"],
-      [5, "V"], [4, "IV"], [1, "I"],
-    ];
-    let remaining = value;
-    let roman = "";
-    for (const [amount, numeral] of numerals) {
-      while (remaining >= amount) {
-        roman += numeral;
-        remaining -= amount;
-      }
-    }
-    return format === "lowerRoman" ? roman.toLowerCase() : roman;
-  }
-  if (format === "upperLetter" || format === "lowerLetter") {
-    let remaining = value;
-    let letters = "";
-    while (remaining > 0) {
-      remaining--;
-      letters = String.fromCharCode(65 + (remaining % 26)) + letters;
-      remaining = Math.floor(remaining / 26);
-    }
-    return format === "lowerLetter" ? letters.toLowerCase() : letters;
-  }
-  return format === "decimalZero" && value < 10 ? `0${value}` : String(value);
 }
 
 async function applyResolvedNumbering(
@@ -387,7 +370,7 @@ async function applyResolvedNumbering(
             referencedDefinition.start
         );
       }
-      return formatNumberingValue(
+      return formatDocxPageNumber(
         counters.get(referencedLevel) ?? referencedDefinition.start,
         referencedDefinition.format
       );
@@ -425,6 +408,191 @@ async function applyResolvedNumbering(
   container.appendChild(overrideStyle);
 }
 
+function normalizeTocMatchText(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function getDirectTabSpanContainer(tabSpan: HTMLElement, stopAtParagraph: Element): HTMLElement | null {
+  let curr: HTMLElement | null = tabSpan.parentElement;
+  while (curr && curr !== stopAtParagraph && curr.tagName !== "A") {
+    curr = curr.parentElement;
+  }
+  return curr;
+}
+
+function applyResolvedTocTabStops(wrapper: HTMLElement, plan: DocxPaginationPlan): void {
+  if (plan.tocTabs.length === 0) return;
+
+  const doc = wrapper.ownerDocument;
+  const paragraphs = Array.from(wrapper.querySelectorAll<HTMLElement>("article p"));
+  let tabCursor = 0;
+
+  for (const p of paragraphs) {
+    if (p.closest("table, header, footer")) continue;
+    if (p.querySelector("[data-docx-tab-leader]")) continue;
+
+    const pNorm = normalizeTocMatchText(p.textContent ?? "");
+    if (!pNorm) continue;
+
+    let matchedSpec: DocxTocTabSpec | null = null;
+    const lookaheadEnd = Math.min(plan.tocTabs.length, tabCursor + 12);
+    for (let i = tabCursor; i < lookaheadEnd; i++) {
+      const cand = plan.tocTabs[i];
+      if (
+        cand.textNorm === pNorm ||
+        (cand.textNorm.length >= 8 &&
+          pNorm.length >= 8 &&
+          cand.textNorm.startsWith(pNorm.slice(0, 28)))
+      ) {
+        matchedSpec = cand;
+        tabCursor = i + 1;
+        break;
+      }
+    }
+    if (!matchedSpec) continue;
+
+    const tabSpans = Array.from(p.querySelectorAll<HTMLElement>("span")).filter(
+      (s) => s.childElementCount === 0 && s.textContent === "\u2003"
+    );
+    if (tabSpans.length === 0) continue;
+
+    const lastTab = tabSpans[tabSpans.length - 1];
+    const lineContainer = getDirectTabSpanContainer(lastTab, p);
+    if (!lineContainer) continue;
+
+    // Jika tab dibungkus <span> pembantu lain, tetap hanya konversi bila lastTab adalah anak langsung lineContainer
+    if (lastTab.parentElement !== lineContainer) continue;
+
+    const children = Array.from(lineContainer.childNodes);
+    const tabIdx = children.indexOf(lastTab);
+    if (tabIdx <= 0 || tabIdx >= children.length - 1) continue;
+
+    const beforeNodes = children.slice(0, tabIdx);
+    const afterNodes = children.slice(tabIdx + 1);
+    const afterText = normalizeTocMatchText(
+      afterNodes.map((n) => n.textContent ?? "").join("")
+    );
+    if (!afterText || afterText.length > 24) continue;
+
+    const leftWrap = doc.createElement("span");
+    leftWrap.style.minWidth = "0";
+    leftWrap.style.flexShrink = "1";
+    for (const node of beforeNodes) leftWrap.appendChild(node);
+
+    const rightWrap = doc.createElement("span");
+    rightWrap.style.flexShrink = "0";
+    rightWrap.style.whiteSpace = "nowrap";
+    for (const node of afterNodes) rightWrap.appendChild(node);
+
+    lastTab.setAttribute("data-docx-tab-leader", matchedSpec.leader);
+    lastTab.textContent = "\t";
+    lastTab.style.flex = "1 1 12px";
+    lastTab.style.minWidth = "12px";
+    lastTab.style.margin = "0 4px 3px 4px";
+    lastTab.style.fontSize = "0";
+    lastTab.style.lineHeight = "0";
+    if (matchedSpec.leader === "dot") {
+      lastTab.style.borderBottom = "1.5px dotted currentColor";
+    } else if (matchedSpec.leader === "hyphen") {
+      lastTab.style.borderBottom = "1.5px dashed currentColor";
+    } else if (matchedSpec.leader === "underscore") {
+      lastTab.style.borderBottom = "1px solid currentColor";
+    }
+
+    lineContainer.textContent = "";
+    lineContainer.append(leftWrap, lastTab, rightWrap);
+    lineContainer.style.display = "flex";
+    lineContainer.style.alignItems = "baseline";
+    lineContainer.style.width = lineContainer.tagName === "A" ? "100%" : "auto";
+    lineContainer.style.textIndent = "0";
+  }
+}
+
+function patchPageNumberTokenInContainer(
+  containerEl: HTMLElement,
+  replacementLabel: string
+): boolean {
+  const doc = containerEl.ownerDocument;
+  const walker = doc.createTreeWalker(containerEl, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  let node = walker.nextNode();
+  while (node) {
+    textNodes.push(node as Text);
+    node = walker.nextNode();
+  }
+
+  for (let i = textNodes.length - 1; i >= 0; i--) {
+    const tNode = textNodes[i];
+    const raw = tNode.nodeValue ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    if (/^(?:PAGE(?:\s*(?:\d+|[ivxlcdm]+))?|\d+|[ivxlcdm]+)$/i.test(trimmed)) {
+      tNode.nodeValue = replacementLabel;
+      return true;
+    }
+
+    const trailingMatch = /^(.*?\s+)(\d+|[ivxlcdm]+)(\s*)$/i.exec(raw);
+    if (trailingMatch) {
+      tNode.nodeValue = `${trailingMatch[1]}${replacementLabel}${trailingMatch[3]}`;
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPageNumberOnlyContainer(el: HTMLElement): boolean {
+  const clean = (el.textContent ?? "").replace(/\s+/g, "").trim();
+  return (
+    clean.length === 0 ||
+    /^(?:PAGE(?:\d+|[ivxlcdm]+)?|[-–—]?(?:\d+|[ivxlcdm]+)[-–—]?|halaman(?:\d+|[ivxlcdm]+))$/i.test(
+      clean
+    )
+  );
+}
+
+function applyResolvedPageNumbersToDom(
+  wrapper: HTMLElement,
+  plan: DocxPaginationPlan
+): ComputedPageNumberPlacement[] {
+  const sections = Array.from(wrapper.querySelectorAll<HTMLElement>(":scope > section"));
+  if (sections.length === 0) return [];
+
+  const ooxmlIndices = mapRenderedSectionsToOoxmlIndex(sections, plan);
+  const placements = computePageNumberPlacements(
+    plan,
+    ooxmlIndices.map((sectionIndex) => ({ sectionIndex }))
+  );
+
+  for (let i = 0; i < sections.length; i++) {
+    const sec = sections[i];
+    const place = placements[i];
+    if (!place) continue;
+
+    if (place.placement === "none" || !place.label) {
+      for (const footer of Array.from(sec.querySelectorAll<HTMLElement>("footer"))) {
+        patchPageNumberTokenInContainer(footer, "");
+        if (isPageNumberOnlyContainer(footer)) {
+          footer.style.visibility = "hidden";
+        }
+      }
+      continue;
+    }
+
+    if (place.placement === "footer") {
+      for (const footer of Array.from(sec.querySelectorAll<HTMLElement>("footer"))) {
+        patchPageNumberTokenInContainer(footer, place.label);
+      }
+    } else if (place.placement === "header") {
+      for (const header of Array.from(sec.querySelectorAll<HTMLElement>("header"))) {
+        patchPageNumberTokenInContainer(header, place.label);
+      }
+    }
+  }
+
+  return placements;
+}
+
 export async function fixDocxPreviewCounters(
   container: HTMLElement,
   docxBlob: Blob
@@ -433,18 +601,56 @@ export async function fixDocxPreviewCounters(
   if (!wrapper) return;
   fixPreviewCounterResets(container, wrapper);
   await applyResolvedNumbering(container, wrapper, docxBlob);
+  const plan = await extractDocxPaginationPlan(docxBlob);
+  applyResolvedTocTabStops(wrapper, plan);
+  applyResolvedPageNumbersToDom(wrapper, plan);
 }
 
-function hideStaticFooterPageNumbers(wrapper: HTMLElement): boolean {
+function hideStaticPageNumbersForPdfCapture(
+  wrapper: HTMLElement,
+  rawSections: HTMLElement[],
+  placements: ComputedPageNumberPlacement[]
+): boolean {
   let hiddenAny = false;
-  for (const footer of Array.from(wrapper.querySelectorAll<HTMLElement>("footer"))) {
-    const text = (footer.textContent ?? "").replace(/\s+/g, "").trim();
-    if (
-      text.length > 0 &&
-      /^(?:PAGE(?:\d+|[ivxlcdm]+)?|\d+|[ivxlcdm]+)$/i.test(text)
-    ) {
-      footer.style.visibility = "hidden";
-      hiddenAny = true;
+  for (let i = 0; i < rawSections.length; i++) {
+    const sec = rawSections[i];
+    const place = placements[i];
+    const footers = Array.from(sec.querySelectorAll<HTMLElement>("footer"));
+    for (const footer of footers) {
+      const shouldHideFooter =
+        place?.placement === "footer" ||
+        place?.placement === "none" ||
+        isPageNumberOnlyContainer(footer);
+      if (shouldHideFooter) {
+        patchPageNumberTokenInContainer(footer, "");
+        footer.style.visibility = "hidden";
+        footer.style.opacity = "0";
+        hiddenAny = true;
+      }
+    }
+    if (place?.placement === "header" || place?.placement === "none") {
+      for (const header of Array.from(sec.querySelectorAll<HTMLElement>("header"))) {
+        if (isPageNumberOnlyContainer(header)) {
+          patchPageNumberTokenInContainer(header, "");
+          header.style.visibility = "hidden";
+          header.style.opacity = "0";
+          hiddenAny = true;
+        } else if (place?.placement === "header") {
+          if (patchPageNumberTokenInContainer(header, "")) {
+            hiddenAny = true;
+          }
+        }
+      }
+    }
+  }
+  if (!hiddenAny) {
+    for (const footer of Array.from(wrapper.querySelectorAll<HTMLElement>("footer"))) {
+      if (isPageNumberOnlyContainer(footer)) {
+        patchPageNumberTokenInContainer(footer, "");
+        footer.style.visibility = "hidden";
+        footer.style.opacity = "0";
+        hiddenAny = true;
+      }
     }
   }
   return hiddenAny;
@@ -482,21 +688,31 @@ function findLastInkY(canvas: HTMLCanvasElement): number {
   return 0;
 }
 
-function toLowerRoman(value: number): string {
-  const numerals: Array<[number, string]> = [
-    [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"],
-    [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"],
-    [5, "v"], [4, "iv"], [1, "i"],
-  ];
-  let remaining = value;
-  let result = "";
-  for (const [amount, numeral] of numerals) {
-    while (remaining >= amount) {
-      result += numeral;
-      remaining -= amount;
+function findOoxmlSectionForSlice(
+  blockBounds: BlockBound[],
+  yStart: number,
+  yEnd: number,
+  plan: DocxPaginationPlan,
+  fallbackSectionIdx: number
+): number {
+  const firstInSlice = blockBounds.find(
+    (b) => b.hasContent && b.bottom > yStart + 2 && b.top < yEnd - 2 && b.text.length >= 4
+  );
+  if (!firstInSlice) return fallbackSectionIdx;
+  const cand = normalizeTocMatchText(firstInSlice.text);
+  for (const anchor of plan.paragraphAnchors) {
+    if (anchor.sectionIndex < fallbackSectionIdx) continue;
+    if (
+      anchor.textNorm === cand ||
+      (cand.length >= 8 &&
+        anchor.textNorm.length >= 8 &&
+        (anchor.textNorm.startsWith(cand.slice(0, 28)) ||
+          cand.startsWith(anchor.textNorm.slice(0, 28))))
+    ) {
+      return anchor.sectionIndex;
     }
   }
-  return result;
+  return fallbackSectionIdx;
 }
 
 function isElementTocOrLink(element: Element): boolean {
@@ -628,29 +844,46 @@ export async function exportDocxToPdfDownload(
     await renderAsync(docxBlob, renderTarget, styleTarget, DOCX_RENDER_OPTIONS);
     await fixDocxPreviewCounters(container, docxBlob);
     const wrapper = renderTarget.querySelector<HTMLElement>(".docx-wrapper");
-    const hadStaticFooters = wrapper ? hideStaticFooterPageNumbers(wrapper) : false;
-    await waitForImages(container);
-
-    const sections = Array.from(
+    const paginationPlan = await extractDocxPaginationPlan(docxBlob);
+    const rawSections = Array.from(
       wrapper?.querySelectorAll(":scope > section") ??
         renderTarget.querySelectorAll("section")
-    ).filter((section) => {
-      const hasText = (section.textContent ?? "").trim().length > 0;
-      const hasVisualContent =
-        section.querySelector("img, table, svg, canvas, math") !== null;
-      return hasText || hasVisualContent;
-    }) as HTMLElement[];
+    ) as HTMLElement[];
+    const rawSectionOoxmlIndices = mapRenderedSectionsToOoxmlIndex(rawSections, paginationPlan);
+    const rawPlacements = computePageNumberPlacements(
+      paginationPlan,
+      rawSectionOoxmlIndices.map((sectionIndex) => ({ sectionIndex })),
+      rule
+    );
+    const hadStaticFooters = wrapper
+      ? hideStaticPageNumbersForPdfCapture(wrapper, rawSections, rawPlacements)
+      : false;
+    await waitForImages(container);
 
-    if (sections.length === 0) {
+    const sectionItems = rawSections
+      .map((section, rawIdx) => ({
+        section,
+        ooxmlSectionIdx: rawSectionOoxmlIndices[rawIdx] ?? 0,
+        basePlacement: rawPlacements[rawIdx],
+      }))
+      .filter(({ section }) => {
+        const hasText = (section.textContent ?? "").trim().length > 0;
+        const hasVisualContent =
+          section.querySelector("img, table, svg, canvas, math") !== null;
+        return hasText || hasVisualContent;
+      });
+
+    if (sectionItems.length === 0) {
       throw new Error("Renderer tidak menemukan halaman pada dokumen .docx.");
     }
 
-    const addPageNumbers = Boolean(rule.pageNumbering) || hadStaticFooters;
+    const addPageNumbers =
+      paginationPlan.hasAnyPageNumbering || Boolean(rule.pageNumbering) || hadStaticFooters;
     const paper = getPaperSizeMm(rule);
     const paperWmm = paper.width;
     const paperHmm = paper.height;
-    const nonZeroSectionWidths = sections
-      .map((section) => section.offsetWidth)
+    const nonZeroSectionWidths = sectionItems
+      .map(({ section }) => section.offsetWidth)
       .filter((width) => width > 0);
     const portraitRefWidthPx = nonZeroSectionWidths.length
       ? Math.min(...nonZeroSectionWidths)
@@ -665,11 +898,12 @@ export async function exportDocxToPdfDownload(
       destYmm: number;
       destXmm: number;
       orientation: "landscape" | "portrait";
-      startsMainBody: boolean;
+      sectionIndex: number;
+      isContinuationOfPreviousPage: boolean;
     }> = [];
 
-    for (let sectionIdx = 0; sectionIdx < sections.length; sectionIdx++) {
-      const section = sections[sectionIdx];
+    for (let sectionIdx = 0; sectionIdx < sectionItems.length; sectionIdx++) {
+      const { section, ooxmlSectionIdx, basePlacement } = sectionItems[sectionIdx];
       const isLandscape = section.offsetWidth > portraitRefWidthPx * 1.15;
       const pageW = isLandscape
         ? Math.max(paperWmm, paperHmm)
@@ -833,21 +1067,12 @@ export async function exportDocxToPdfDownload(
         .map((item) => item.top)
         .sort((a, b) => a - b);
 
-      const startsMainBodyInRange = (startY: number, endY: number) =>
-        blockBounds.some(
-          (block) =>
-            !block.isTocOrLink &&
-            block.top >= startY - 4 &&
-            block.top < endY &&
-            (/^BAB\s+(?:1|I)$/i.test(block.fixedNum) ||
-              block.text === "PENDAHULUAN" ||
-              block.text === "CHAPTER 1" ||
-              /^BAB\s+(?:1|I)(?:\s+PENDAHULUAN)?$/.test(block.text))
-        );
-
       // Single-page fit check with guaranteed bottom clearance for footer page numbers
-      const willStampFooterOnSection = addPageNumbers && sectionIdx > 0;
-      const safeBottomReserveMm = willStampFooterOnSection ? 22 : 10;
+      const willStampFooterOnSection =
+        addPageNumbers && basePlacement?.placement === "footer";
+      const safeBottomReserveMm = willStampFooterOnSection
+        ? Math.max(22, Math.ceil((basePlacement?.footerDistanceMm ?? 12.7) + 9))
+        : 10;
       const usableSinglePageHmm = pageH - safeBottomReserveMm;
       const usableSinglePagePx = Math.floor(usableSinglePageHmm * pxPerMm);
 
@@ -883,7 +1108,8 @@ export async function exportDocxToPdfDownload(
               destYmm: 0,
               destXmm: 0,
               orientation,
-              startsMainBody: startsMainBodyInRange(0, lastInkY),
+              sectionIndex: ooxmlSectionIdx,
+              isContinuationOfPreviousPage: false,
             });
           }
         } else {
@@ -919,7 +1145,8 @@ export async function exportDocxToPdfDownload(
               destYmm: 0,
               destXmm: (pageW - renderWmm) / 2,
               orientation,
-              startsMainBody: startsMainBodyInRange(0, lastInkY),
+              sectionIndex: ooxmlSectionIdx,
+              isContinuationOfPreviousPage: false,
             });
           }
         }
@@ -1075,6 +1302,13 @@ export async function exportDocxToPdfDownload(
         );
 
         if (!isCanvasBlank(sliceCanvas)) {
+          const sliceSectionIdx = findOoxmlSectionForSlice(
+            blockBounds,
+            y,
+            y + sliceH,
+            paginationPlan,
+            ooxmlSectionIdx
+          );
           pdfPages.push({
             dataUrl: sliceCanvas.toDataURL("image/jpeg", 0.95),
             pageW,
@@ -1084,17 +1318,25 @@ export async function exportDocxToPdfDownload(
             destYmm: y === 0 ? 0 : topMarginMm,
             destXmm: 0,
             orientation,
-            startsMainBody: startsMainBodyInRange(y, y + sliceH),
+            sectionIndex: sliceSectionIdx,
+            isContinuationOfPreviousPage: y > 0 && sliceSectionIdx === ooxmlSectionIdx,
           });
         }
         y += sliceH;
       }
     }
 
+    const pageDescriptors: RenderedPageDescriptor[] = pdfPages.map((p) => ({
+      sectionIndex: p.sectionIndex,
+      isContinuationOfPreviousPage: p.isContinuationOfPreviousPage,
+    }));
+    const pagePlacements = computePageNumberPlacements(
+      paginationPlan,
+      pageDescriptors,
+      rule
+    );
+
     let pdf: InstanceType<typeof jsPDF> | null = null;
-    let mainBodyStarted = false;
-    let romanPageNumber = 0;
-    let arabicPageNumber = 0;
 
     for (let i = 0; i < pdfPages.length; i++) {
       const page = pdfPages[i];
@@ -1118,21 +1360,24 @@ export async function exportDocxToPdfDownload(
         "FAST"
       );
 
-      if (page.startsMainBody) mainBodyStarted = true;
-      if (addPageNumbers && i > 0) {
-        let pageNumber: string;
-        if (mainBodyStarted) {
-          arabicPageNumber++;
-          pageNumber = String(arabicPageNumber);
-        } else {
-          romanPageNumber++;
-          pageNumber = toLowerRoman(romanPageNumber);
-        }
-        pdf?.setFont("times", "normal");
-        pdf?.setFontSize(11);
+      const placement = pagePlacements[i];
+      if (addPageNumbers && placement && placement.label && placement.placement !== "none") {
+        const pdfFont = mapDocxFontToJsPdf(placement.fontFamily);
+        pdf?.setFont(pdfFont, "normal");
+        pdf?.setFontSize(placement.fontSizePt);
         pdf?.setTextColor(0, 0, 0);
-        pdf?.text(pageNumber, page.pageW / 2, page.pageH - 12, {
-          align: "center",
+        const x =
+          placement.align === "center"
+            ? page.pageW / 2
+            : placement.align === "left"
+              ? placement.leftMarginMm
+              : page.pageW - placement.rightMarginMm;
+        const y =
+          placement.placement === "header"
+            ? Math.max(8, Math.min(placement.headerDistanceMm, 20))
+            : page.pageH - Math.max(10, Math.min(placement.footerDistanceMm, 20));
+        pdf?.text(placement.label, x, y, {
+          align: placement.align,
         });
       }
       onProgress?.(i + 1, pdfPages.length);

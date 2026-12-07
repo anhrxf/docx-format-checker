@@ -60,6 +60,12 @@ const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-
 const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
+const {
+  extractDocxPaginationPlan,
+  computePageNumberPlacements,
+  formatDocxPageNumber,
+  mapDocxFontToJsPdf,
+} = require(path.join(PROJECT_ROOT, "src/lib/docxPagination.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
@@ -2407,7 +2413,10 @@ async function main() {
   console.log("14. Verifying Hybrid Mode AI Pintar (API guardrails, homonym/KBBI/proper-noun/citation safety & Strict Mode isolation)...");
   await verifyHybridAiMode();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode).");
+  console.log("15. Verifying 5-page pagination synchronization (DOCX settings/pgNumType <-> Preview/PDF & TOC tabs)...");
+  await verifyPaginationSynchronization();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync).");
 }
 
 async function verifyHybridAiMode() {
@@ -3253,6 +3262,114 @@ async function verifyHybridAiMode() {
     if (prevModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = prevModel;
   }
+}
+
+async function verifyPaginationSynchronization() {
+  const rule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+  const reportZip = new JSZip();
+  reportZip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+  );
+  reportZip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+  );
+  reportZip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+  );
+  reportZip.file(
+    "word/styles.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>`
+  );
+  reportZip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+      `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>RANCANG BANGUN SISTEM INFORMASI</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Tahun 2025</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>` +
+      `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>1</w:t></w:r></w:p>` +
+      `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:r><w:t>BAB 2 TINJAUAN PUSTAKA</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>2</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Isi bab satu menjelaskan latar belakang masalah.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>BAB 2 TINJAUAN PUSTAKA</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Isi bab dua menjelaskan teori pendukung.</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:t>Sommerville, I. (2016). Software Engineering (10th ed.). Pearson.</w:t></w:r></w:p>` +
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+      `</w:body></w:document>`
+  );
+
+  const srcBuf = await reportZip.generateAsync({ type: "nodebuffer" });
+  const srcFile = new File([srcBuf], "five-page-sync.docx", {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+
+  const fixedBlob = await autoFixDocx(srcFile, rule);
+  const outZip = await JSZip.loadAsync(await fixedBlob.arrayBuffer());
+
+  // 1. Verify word/settings.xml has <w:updateFields w:val="true"/> + rels + content types
+  const settingsEntry = outZip.file("word/settings.xml");
+  assert.ok(settingsEntry, "word/settings.xml must exist in fixed DOCX");
+  const settingsDoc = parser.parseFromString(await settingsEntry.async("text"), "application/xml");
+  const updateFieldsNodes = settingsDoc.getElementsByTagNameNS(W_NS, "updateFields");
+  assert.equal(updateFieldsNodes.length, 1, "word/settings.xml must declare w:updateFields");
+  assert.equal(attrW(updateFieldsNodes[0], "val"), "true", "w:updateFields must have w:val='true'");
+  const relsXmlText = await outZip.file("word/_rels/document.xml.rels").async("text");
+  assert.ok(relsXmlText.includes("relationships/settings"), "document.xml.rels must register settings relationship");
+  const ctXmlText = await outZip.file("[Content_Types].xml").async("text");
+  assert.ok(ctXmlText.includes("/word/settings.xml"), "[Content_Types].xml must include /word/settings.xml override");
+
+  // 2. Verify exact <w:sectPr> / <w:pgNumType> rules & extracted pagination plan -> ["", "ii", "1", "2", "3"]
+  const plan = await extractDocxPaginationPlan(fixedBlob);
+  assert.equal(plan.sections.length, 3, `Expected 3 OOXML sections (Cover, Front Matter, Body), got ${plan.sections.length}`);
+  assert.equal(plan.sections[0].titlePg, true, "Section 0 (Cover) must set titlePg");
+  assert.equal(plan.sections[0].defaultFooter, null, "Section 0 (Cover) must not attach page number footer");
+  assert.equal(plan.sections[1].pgNumFmt, "lowerRoman", "Section 1 (Daftar Isi) must use lowerRoman");
+  assert.equal(plan.sections[1].pgNumStart, 2, "Section 1 (Daftar Isi) must start at 2 ('ii')");
+  assert.equal(plan.sections[2].pgNumFmt, "decimal", "Section 2 (BAB 1..Pustaka) must reset to decimal");
+  assert.equal(plan.sections[2].pgNumStart, 1, "Section 2 (BAB 1..Pustaka) must start at 1");
+
+  // Simulate 5 rendered pages across Cover (sec 0), Daftar Isi (sec 1), BAB 1 (sec 2), BAB 2 (sec 2), Daftar Pustaka (sec 2)
+  const placements = computePageNumberPlacements(
+    plan,
+    [
+      { sectionIndex: 0 },
+      { sectionIndex: 1 },
+      { sectionIndex: 2 },
+      { sectionIndex: 2, isContinuationOfPreviousPage: true },
+      { sectionIndex: 2, isContinuationOfPreviousPage: true },
+    ],
+    rule
+  );
+
+  assert.deepEqual(
+    placements.map((p) => p.label),
+    ["", "ii", "1", "2", "3"],
+    "5-page report must yield identical page labels ['', 'ii', '1', '2', '3'] across DOCX and PDF/Preview"
+  );
+  assert.equal(placements[0].placement, "none");
+  for (const idx of [1, 2, 3, 4]) {
+    assert.equal(placements[idx].placement, "footer");
+    assert.equal(placements[idx].align, "center");
+    assert.equal(placements[idx].fontSizePt, 12, "Footer PDF font size must match 12pt preset (w:sz='24')");
+    assert.equal(mapDocxFontToJsPdf(placements[idx].fontFamily), "times", "Footer PDF font must resolve to Times");
+    assert.ok(
+      Math.abs(placements[idx].footerDistanceMm - 12.7) < 0.2,
+      `Footer distance must match 720 twips (~12.7mm), got ${placements[idx].footerDistanceMm}`
+    );
+  }
+
+  // Verify TOC right-aligned dot-leader tabs are extracted intact
+  assert.equal(plan.tocTabs.length, 2, "Expected 2 TOC tab specs in Daftar Isi");
+  for (const tabSpec of plan.tocTabs) {
+    assert.equal(tabSpec.align, "right");
+    assert.equal(tabSpec.leader, "dot");
+    assert.ok(tabSpec.posPt > 350, `Expected printable right tab stop > 350pt, got ${tabSpec.posPt}`);
+  }
+  assert.equal(formatDocxPageNumber(2, "lowerRoman"), "ii");
 }
 
 main().catch((err) => {

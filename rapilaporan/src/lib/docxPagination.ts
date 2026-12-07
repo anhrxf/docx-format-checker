@@ -1,0 +1,777 @@
+import JSZip from "jszip";
+import type { FormatRule } from "@/types/format";
+import {
+  W_NS,
+  findDirectChild,
+  findDirectChildren,
+  getParagraphText,
+  getWAttr,
+} from "./ooxml";
+
+const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const TWIP_TO_MM = 25.4 / 1440;
+const DEFAULT_FOOTER_DISTANCE_MM = 720 * TWIP_TO_MM; // 12.7 mm (0.5 in)
+
+export interface DocxHeaderFooterStyleMeta {
+  hasPageField: boolean;
+  hasNonPageText: boolean;
+  align: "left" | "center" | "right";
+  fontFamily: string | null;
+  fontSizePt: number | null;
+}
+
+export interface DocxSectionPaginationRule {
+  sectionIndex: number;
+  sectionBreakType: string;
+  titlePg: boolean;
+  pgNumFmt: string | null;
+  pgNumStart: number | null;
+  footerDistanceMm: number;
+  headerDistanceMm: number;
+  leftMarginMm: number;
+  rightMarginMm: number;
+  defaultFooter: DocxHeaderFooterStyleMeta | null;
+  firstFooter: DocxHeaderFooterStyleMeta | null;
+  defaultHeader: DocxHeaderFooterStyleMeta | null;
+  firstHeader: DocxHeaderFooterStyleMeta | null;
+}
+
+export interface DocxParagraphSectionAnchor {
+  textNorm: string;
+  sectionIndex: number;
+}
+
+export interface DocxTocTabSpec {
+  textNorm: string;
+  posPt: number;
+  align: "left" | "center" | "right";
+  leader: "dot" | "hyphen" | "underscore" | "none";
+}
+
+export interface DocxPaginationPlan {
+  sections: DocxSectionPaginationRule[];
+  paragraphAnchors: DocxParagraphSectionAnchor[];
+  tocTabs: DocxTocTabSpec[];
+  hasAnyPageNumbering: boolean;
+}
+
+export interface RenderedPageDescriptor {
+  sectionIndex: number;
+  isContinuationOfPreviousPage?: boolean;
+}
+
+export interface ComputedPageNumberPlacement {
+  label: string;
+  sectionIndex: number;
+  placement: "footer" | "header" | "none";
+  align: "left" | "center" | "right";
+  fontFamily: string;
+  fontSizePt: number;
+  footerDistanceMm: number;
+  headerDistanceMm: number;
+  leftMarginMm: number;
+  rightMarginMm: number;
+}
+
+/**
+ * Formats a 1-based page number according to OOXML `w:pgNumType/@w:fmt`.
+ */
+export function formatDocxPageNumber(value: number, format: string): string {
+  const safeVal = Math.max(1, Math.trunc(value));
+  if (format === "upperRoman" || format === "lowerRoman") {
+    const numerals: Array<[number, string]> = [
+      [1000, "M"],
+      [900, "CM"],
+      [500, "D"],
+      [400, "CD"],
+      [100, "C"],
+      [90, "XC"],
+      [50, "L"],
+      [40, "XL"],
+      [10, "X"],
+      [9, "IX"],
+      [5, "V"],
+      [4, "IV"],
+      [1, "I"],
+    ];
+    let remaining = safeVal;
+    let roman = "";
+    for (const [amount, numeral] of numerals) {
+      while (remaining >= amount) {
+        roman += numeral;
+        remaining -= amount;
+      }
+    }
+    return format === "lowerRoman" ? roman.toLowerCase() : roman;
+  }
+  if (format === "upperLetter" || format === "lowerLetter") {
+    let remaining = safeVal;
+    let letters = "";
+    while (remaining > 0) {
+      remaining--;
+      letters = String.fromCharCode(65 + (remaining % 26)) + letters;
+      remaining = Math.floor(remaining / 26);
+    }
+    return format === "lowerLetter" ? letters.toLowerCase() : letters;
+  }
+  return format === "decimalZero" && safeVal < 10 ? `0${safeVal}` : String(safeVal);
+}
+
+/**
+ * Maps Word font families to jsPDF's built-in standard font identifiers.
+ */
+export function mapDocxFontToJsPdf(fontFamily: string | null | undefined): "times" | "helvetica" | "courier" {
+  const lower = (fontFamily ?? "").toLowerCase();
+  if (lower.includes("courier") || lower.includes("consolas") || lower.includes("mono")) {
+    return "courier";
+  }
+  if (
+    lower.includes("arial") ||
+    lower.includes("calibri") ||
+    lower.includes("helvetica") ||
+    lower.includes("segoe") ||
+    lower.includes("sans") ||
+    lower.includes("verdana") ||
+    lower.includes("tahoma")
+  ) {
+    return "helvetica";
+  }
+  return "times";
+}
+
+function normalizeTextForMatch(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function mapJcToAlign(
+  jcVal: string | null,
+  fallback: "left" | "center" | "right"
+): "left" | "center" | "right" {
+  switch ((jcVal ?? "").toLowerCase()) {
+    case "center":
+      return "center";
+    case "right":
+    case "end":
+      return "right";
+    case "left":
+    case "start":
+    case "both":
+      return "left";
+    default:
+      return fallback;
+  }
+}
+
+function normalizePartTarget(target: string): string {
+  const cleaned = target.replace(/^\/+/, "");
+  return cleaned.startsWith("word/") ? cleaned : `word/${cleaned}`;
+}
+
+function inspectHeaderFooterPartXml(
+  xmlDoc: Document,
+  kind: "header" | "footer",
+  defaultFontFamily: string | null,
+  defaultFontSizePt: number | null
+): DocxHeaderFooterStyleMeta {
+  let hasPageField = false;
+  const instrs = xmlDoc.getElementsByTagNameNS(W_NS, "instrText");
+  for (let i = 0; i < instrs.length; i++) {
+    if (/\bPAGE\b/i.test(instrs[i].textContent ?? "")) {
+      hasPageField = true;
+      break;
+    }
+  }
+  if (!hasPageField) {
+    const flds = xmlDoc.getElementsByTagNameNS(W_NS, "fldSimple");
+    for (let i = 0; i < flds.length; i++) {
+      if (/\bPAGE\b/i.test(getWAttr(flds[i], "instr") ?? "")) {
+        hasPageField = true;
+        break;
+      }
+    }
+  }
+
+  let hasNonPageText = false;
+  let align: "left" | "center" | "right" = kind === "header" ? "right" : "center";
+  let fontFamily = defaultFontFamily;
+  let fontSizePt = defaultFontSizePt;
+
+  const paras = xmlDoc.getElementsByTagNameNS(W_NS, "p");
+  for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+    const p = paras[pIdx];
+    const pPr = findDirectChild(p, "pPr");
+    const jc = pPr ? findDirectChild(pPr, "jc") : null;
+    if (jc) {
+      align = mapJcToAlign(getWAttr(jc, "val"), align);
+    }
+
+    let inField = false;
+    let passedSeparate = false;
+    const childNodes = Array.from(p.childNodes);
+    for (const child of childNodes) {
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      if (el.localName === "r") {
+        const fc = findDirectChild(el, "fldChar");
+        if (fc) {
+          const fcType = getWAttr(fc, "fldCharType");
+          if (fcType === "begin") {
+            inField = true;
+            passedSeparate = false;
+          } else if (fcType === "separate") {
+            passedSeparate = true;
+          } else if (fcType === "end") {
+            inField = false;
+            passedSeparate = false;
+          }
+          continue;
+        }
+        if (findDirectChild(el, "instrText")) continue;
+
+        const rPr = findDirectChild(el, "rPr");
+        if (rPr) {
+          const rFonts = findDirectChild(rPr, "rFonts");
+          const ascii = rFonts ? getWAttr(rFonts, "ascii") ?? getWAttr(rFonts, "hAnsi") : null;
+          if (ascii) fontFamily = ascii;
+          const sz = findDirectChild(rPr, "sz");
+          const szVal = sz ? Number(getWAttr(sz, "val") ?? 0) : 0;
+          if (szVal > 0) fontSizePt = szVal / 2;
+        }
+
+        const tNodes = findDirectChildren(el, "t");
+        const runText = tNodes.map((t) => t.textContent ?? "").join("").trim();
+        if (runText && !(inField && passedSeparate) && !/^(?:\d+|[ivxlcdm]+)$/i.test(runText)) {
+          hasNonPageText = true;
+        }
+      } else if (el.localName === "fldSimple") {
+        const runs = findDirectChildren(el, "r");
+        for (const r of runs) {
+          const rPr = findDirectChild(r, "rPr");
+          const rFonts = rPr ? findDirectChild(rPr, "rFonts") : null;
+          const ascii = rFonts ? getWAttr(rFonts, "ascii") ?? getWAttr(rFonts, "hAnsi") : null;
+          if (ascii) fontFamily = ascii;
+          const sz = rPr ? findDirectChild(rPr, "sz") : null;
+          const szVal = sz ? Number(getWAttr(sz, "val") ?? 0) : 0;
+          if (szVal > 0) fontSizePt = szVal / 2;
+        }
+      }
+    }
+  }
+
+  return {
+    hasPageField,
+    hasNonPageText,
+    align,
+    fontFamily,
+    fontSizePt,
+  };
+}
+
+function parseStyleDefaults(stylesXml: Document | null): {
+  fontFamily: string | null;
+  fontSizePt: number | null;
+  styleTabsById: Map<string, Element>;
+} {
+  let fontFamily: string | null = null;
+  let fontSizePt: number | null = null;
+  const styleTabsById = new Map<string, Element>();
+  if (!stylesXml) return { fontFamily, fontSizePt, styleTabsById };
+
+  const docDefaults = stylesXml.getElementsByTagNameNS(W_NS, "docDefaults")[0];
+  if (docDefaults) {
+    const rFonts = docDefaults.getElementsByTagNameNS(W_NS, "rFonts")[0];
+    fontFamily = rFonts ? getWAttr(rFonts, "ascii") ?? getWAttr(rFonts, "hAnsi") : null;
+    const sz = docDefaults.getElementsByTagNameNS(W_NS, "sz")[0];
+    const szVal = sz ? Number(getWAttr(sz, "val") ?? 0) : 0;
+    if (szVal > 0) fontSizePt = szVal / 2;
+  }
+
+  const styles = stylesXml.getElementsByTagNameNS(W_NS, "style");
+  for (let i = 0; i < styles.length; i++) {
+    const st = styles[i];
+    const styleId = getWAttr(st, "styleId") ?? "";
+    if (styleId === "Normal") {
+      const rPr = findDirectChild(st, "rPr");
+      const rFonts = rPr ? findDirectChild(rPr, "rFonts") : null;
+      const ascii = rFonts ? getWAttr(rFonts, "ascii") ?? getWAttr(rFonts, "hAnsi") : null;
+      if (ascii) fontFamily = ascii;
+      const sz = rPr ? findDirectChild(rPr, "sz") : null;
+      const szVal = sz ? Number(getWAttr(sz, "val") ?? 0) : 0;
+      if (szVal > 0) fontSizePt = szVal / 2;
+    }
+    const pPr = findDirectChild(st, "pPr");
+    const tabs = pPr ? findDirectChild(pPr, "tabs") : null;
+    if (styleId && tabs) {
+      styleTabsById.set(styleId, tabs);
+    }
+  }
+
+  return { fontFamily, fontSizePt, styleTabsById };
+}
+
+function extractRightTabFromTabsEl(
+  tabsEl: Element,
+  textNorm: string
+): DocxTocTabSpec | null {
+  const tabNodes = findDirectChildren(tabsEl, "tab");
+  for (let i = tabNodes.length - 1; i >= 0; i--) {
+    const tVal = (getWAttr(tabNodes[i], "val") ?? "").toLowerCase();
+    if (tVal === "right" || tVal === "center") {
+      const posTwip = Number(getWAttr(tabNodes[i], "pos") ?? 0);
+      if (posTwip <= 0) continue;
+      const rawLeader = (getWAttr(tabNodes[i], "leader") ?? "none").toLowerCase();
+      const leader: DocxTocTabSpec["leader"] =
+        rawLeader === "dot" || rawLeader === "middledot"
+          ? "dot"
+          : rawLeader === "hyphen"
+            ? "hyphen"
+            : rawLeader === "underscore"
+              ? "underscore"
+              : "none";
+      return {
+        textNorm,
+        posPt: posTwip / 20,
+        align: tVal === "center" ? "center" : "right",
+        leader,
+      };
+    }
+  }
+  return null;
+}
+
+function paragraphHasTabXml(p: Element): boolean {
+  if (p.getElementsByTagNameNS(W_NS, "tab").length > 0) {
+    // Pastikan <w:tab> berada di dalam <w:r> (bukan definisi <w:tabs>/<w:tab>)
+    const runs = p.getElementsByTagNameNS(W_NS, "r");
+    for (let i = 0; i < runs.length; i++) {
+      if (findDirectChild(runs[i], "tab")) return true;
+    }
+  }
+  const tNodes = p.getElementsByTagNameNS(W_NS, "t");
+  for (let i = 0; i < tNodes.length; i++) {
+    if ((tNodes[i].textContent ?? "").includes("\t")) return true;
+  }
+  return false;
+}
+
+function collectTableText(tbl: Element): string {
+  const parts: string[] = [];
+  const tNodes = tbl.getElementsByTagNameNS(W_NS, "t");
+  for (let i = 0; i < tNodes.length; i++) {
+    const val = tNodes[i].textContent ?? "";
+    if (val) parts.push(val);
+    if (parts.length >= 24) break;
+  }
+  return normalizeTextForMatch(parts.join(" "));
+}
+
+/**
+ * Extracts exact section pagination rules (`<w:sectPr>` / `<w:pgNumType>` / `titlePg`),
+ * paragraph-to-section anchors, and right-aligned TOC tab specs directly from a `.docx` archive.
+ */
+export async function extractDocxPaginationPlan(
+  docxInput: Blob | ArrayBuffer | Uint8Array
+): Promise<DocxPaginationPlan> {
+  const buffer =
+    docxInput instanceof Uint8Array || docxInput instanceof ArrayBuffer
+      ? docxInput
+      : await docxInput.arrayBuffer();
+  const zip = await JSZip.loadAsync(buffer);
+  const docPart = zip.file("word/document.xml");
+  if (!docPart) {
+    return {
+      sections: [],
+      paragraphAnchors: [],
+      tocTabs: [],
+      hasAnyPageNumbering: false,
+    };
+  }
+
+  const parser = new DOMParser();
+  const docXml = parser.parseFromString(await docPart.async("text"), "application/xml");
+  const stylesPart = zip.file("word/styles.xml");
+  const stylesXml = stylesPart
+    ? parser.parseFromString(await stylesPart.async("text"), "application/xml")
+    : null;
+  const styleDefaults = parseStyleDefaults(stylesXml);
+
+  const relMap = new Map<string, string>();
+  const relsPart = zip.file("word/_rels/document.xml.rels");
+  if (relsPart) {
+    const relsXml = parser.parseFromString(await relsPart.async("text"), "application/xml");
+    const rels = relsXml.getElementsByTagName("Relationship");
+    for (let i = 0; i < rels.length; i++) {
+      const id = rels[i].getAttribute("Id") ?? "";
+      const target = rels[i].getAttribute("Target") ?? "";
+      const type = rels[i].getAttribute("Type") ?? "";
+      if (id && target && /\/(?:header|footer)$/i.test(type)) {
+        relMap.set(id, normalizePartTarget(target));
+      }
+    }
+  }
+
+  const hfCache = new Map<string, DocxHeaderFooterStyleMeta>();
+  const loadHfMeta = async (
+    targetPath: string | undefined,
+    kind: "header" | "footer"
+  ): Promise<DocxHeaderFooterStyleMeta | null> => {
+    if (!targetPath) return null;
+    const cacheKey = `${kind}:${targetPath}`;
+    if (hfCache.has(cacheKey)) return hfCache.get(cacheKey)!;
+    const file = zip.file(targetPath);
+    if (!file) return null;
+    const xml = parser.parseFromString(await file.async("text"), "application/xml");
+    const meta = inspectHeaderFooterPartXml(
+      xml,
+      kind,
+      styleDefaults.fontFamily,
+      styleDefaults.fontSizePt
+    );
+    hfCache.set(cacheKey, meta);
+    return meta;
+  };
+
+  const parseSectPrRule = async (
+    sectPr: Element,
+    sectionIndex: number
+  ): Promise<DocxSectionPaginationRule> => {
+    const typeEl = findDirectChild(sectPr, "type");
+    const sectionBreakType = (getWAttr(typeEl, "val") ?? "nextPage").toLowerCase();
+    const titlePg = findDirectChild(sectPr, "titlePg") !== null;
+    const pnt = findDirectChild(sectPr, "pgNumType");
+    const pgNumFmt = pnt ? getWAttr(pnt, "fmt") : null;
+    const startRaw = pnt ? getWAttr(pnt, "start") : null;
+    const startParsed = startRaw !== null ? Number(startRaw) : NaN;
+    const pgNumStart =
+      Number.isFinite(startParsed) && startParsed >= 0 ? Math.trunc(startParsed) : null;
+
+    const pgMar = findDirectChild(sectPr, "pgMar");
+    const footerTwips = Number(getWAttr(pgMar, "footer") ?? 720);
+    const headerTwips = Number(getWAttr(pgMar, "header") ?? 720);
+    const leftTwips = Number(getWAttr(pgMar, "left") ?? 1701);
+    const rightTwips = Number(getWAttr(pgMar, "right") ?? 1701);
+
+    let defaultFooter: DocxHeaderFooterStyleMeta | null = null;
+    let firstFooter: DocxHeaderFooterStyleMeta | null = null;
+    let defaultHeader: DocxHeaderFooterStyleMeta | null = null;
+    let firstHeader: DocxHeaderFooterStyleMeta | null = null;
+
+    for (const ref of findDirectChildren(sectPr, "footerReference")) {
+      const refType = (getWAttr(ref, "type") ?? "default").toLowerCase();
+      const rid = ref.getAttributeNS(R_NS, "id") ?? ref.getAttribute("r:id") ?? "";
+      const meta = await loadHfMeta(relMap.get(rid), "footer");
+      if (refType === "first") firstFooter = meta;
+      else if (refType === "default") defaultFooter = meta;
+    }
+
+    for (const ref of findDirectChildren(sectPr, "headerReference")) {
+      const refType = (getWAttr(ref, "type") ?? "default").toLowerCase();
+      const rid = ref.getAttributeNS(R_NS, "id") ?? ref.getAttribute("r:id") ?? "";
+      const meta = await loadHfMeta(relMap.get(rid), "header");
+      if (refType === "first") firstHeader = meta;
+      else if (refType === "default") defaultHeader = meta;
+    }
+
+    return {
+      sectionIndex,
+      sectionBreakType,
+      titlePg,
+      pgNumFmt,
+      pgNumStart,
+      footerDistanceMm:
+        Number.isFinite(footerTwips) && footerTwips > 0
+          ? footerTwips * TWIP_TO_MM
+          : DEFAULT_FOOTER_DISTANCE_MM,
+      headerDistanceMm:
+        Number.isFinite(headerTwips) && headerTwips > 0
+          ? headerTwips * TWIP_TO_MM
+          : DEFAULT_FOOTER_DISTANCE_MM,
+      leftMarginMm:
+        Number.isFinite(leftTwips) && leftTwips > 0 ? leftTwips * TWIP_TO_MM : 30,
+      rightMarginMm:
+        Number.isFinite(rightTwips) && rightTwips > 0 ? rightTwips * TWIP_TO_MM : 30,
+      defaultFooter,
+      firstFooter,
+      defaultHeader,
+      firstHeader,
+    };
+  };
+
+  const body = docXml.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) {
+    return {
+      sections: [],
+      paragraphAnchors: [],
+      tocTabs: [],
+      hasAnyPageNumbering: false,
+    };
+  }
+
+  const sections: DocxSectionPaginationRule[] = [];
+  const paragraphAnchors: DocxParagraphSectionAnchor[] = [];
+  const tocTabs: DocxTocTabSpec[] = [];
+  let currSect = 0;
+
+  const bodyNodes = Array.from(body.childNodes);
+  for (const node of bodyNodes) {
+    if (node.nodeType !== 1) continue;
+    const el = node as Element;
+
+    if (el.localName === "p") {
+      const textNorm = normalizeTextForMatch(getParagraphText(el));
+      if (textNorm) {
+        paragraphAnchors.push({ textNorm, sectionIndex: currSect });
+        if (paragraphHasTabXml(el)) {
+          const pPr = findDirectChild(el, "pPr");
+          const directTabs = pPr ? findDirectChild(pPr, "tabs") : null;
+          const pStyleVal = pPr ? getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "" : "";
+          const styleTabs = pStyleVal ? styleDefaults.styleTabsById.get(pStyleVal) ?? null : null;
+          const tabSpec =
+            (directTabs && extractRightTabFromTabsEl(directTabs, textNorm)) ||
+            (styleTabs && extractRightTabFromTabsEl(styleTabs, textNorm));
+          if (tabSpec) tocTabs.push(tabSpec);
+        }
+      }
+      const pPr = findDirectChild(el, "pPr");
+      const sectPr = pPr ? findDirectChild(pPr, "sectPr") : null;
+      if (sectPr) {
+        sections.push(await parseSectPrRule(sectPr, currSect));
+        currSect++;
+      }
+    } else if (el.localName === "tbl") {
+      const tblText = collectTableText(el);
+      if (tblText) {
+        paragraphAnchors.push({ textNorm: tblText, sectionIndex: currSect });
+      }
+    }
+  }
+
+  const finalSectPr = findDirectChild(body, "sectPr");
+  if (finalSectPr) {
+    sections.push(await parseSectPrRule(finalSectPr, currSect));
+  }
+
+  const hasAnyPageNumbering = sections.some(
+    (s) =>
+      Boolean(s.defaultFooter?.hasPageField) ||
+      Boolean(s.firstFooter?.hasPageField) ||
+      Boolean(s.defaultHeader?.hasPageField) ||
+      Boolean(s.firstHeader?.hasPageField)
+  );
+
+  return {
+    sections,
+    paragraphAnchors,
+    tocTabs,
+    hasAnyPageNumbering,
+  };
+}
+
+/**
+ * Computes exact rendered page labels (`""`, `"ii"`, `"1"`, `"2"`, ...) and typography/margin placements
+ * from parsed OOXML `<w:sectPr>` / `<w:pgNumType>` metadata.
+ */
+export function computePageNumberPlacements(
+  plan: DocxPaginationPlan,
+  pages: RenderedPageDescriptor[],
+  fallbackRule?: FormatRule
+): ComputedPageNumberPlacement[] {
+  const defaultFont = fallbackRule?.fontFamily ?? "Times New Roman";
+  const defaultFontPt = fallbackRule?.fontSizePt ?? 12;
+  const fallbackLeftMm = (fallbackRule?.marginsCm.left ?? 3) * 10;
+  const fallbackRightMm = (fallbackRule?.marginsCm.right ?? 3) * 10;
+
+  let activeFmt = "decimal";
+  let pageCounter = 0;
+  let lastSeenSection = -1;
+  const seenSections = new Set<number>();
+
+  return pages.map((page, idx) => {
+    const secIdx =
+      plan.sections.length > 0
+        ? Math.min(Math.max(0, page.sectionIndex), plan.sections.length - 1)
+        : 0;
+    const secRule = plan.sections[secIdx] ?? null;
+
+    const isFirstInSection = !page.isContinuationOfPreviousPage && !seenSections.has(secIdx);
+    if (isFirstInSection) {
+      // Warisi aturan format/start dari section sebelumnya jika digabung oleh continuous break di halaman yang sama
+      if (secRule?.sectionBreakType === "continuous" && secIdx > lastSeenSection + 1) {
+        for (let mid = lastSeenSection + 1; mid < secIdx; mid++) {
+          const midRule = plan.sections[mid];
+          if (midRule?.pgNumFmt) activeFmt = midRule.pgNumFmt;
+          if (midRule && midRule.pgNumStart !== null && secRule.pgNumStart === null) {
+            pageCounter = midRule.pgNumStart - 1;
+          }
+          seenSections.add(mid);
+        }
+      }
+      seenSections.add(secIdx);
+      lastSeenSection = Math.max(lastSeenSection, secIdx);
+      if (secRule?.pgNumFmt) {
+        activeFmt = secRule.pgNumFmt;
+      }
+      if (secRule && secRule.pgNumStart !== null) {
+        pageCounter = secRule.pgNumStart;
+      } else {
+        pageCounter++;
+      }
+    } else {
+      pageCounter++;
+    }
+
+    if (!secRule) {
+      if (!fallbackRule?.pageNumbering) {
+        return {
+          label: "",
+          sectionIndex: secIdx,
+          placement: "none",
+          align: "center",
+          fontFamily: defaultFont,
+          fontSizePt: defaultFontPt,
+          footerDistanceMm: DEFAULT_FOOTER_DISTANCE_MM,
+          headerDistanceMm: DEFAULT_FOOTER_DISTANCE_MM,
+          leftMarginMm: fallbackLeftMm,
+          rightMarginMm: fallbackRightMm,
+        };
+      }
+      const isSuppressFirst = fallbackRule.pageNumbering.suppressCover && idx === 0;
+      const fallbackFmt = fallbackRule.pageNumbering.mode === "kampus" ? "lowerRoman" : "decimal";
+      const placement =
+        fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+      return {
+        label: isSuppressFirst ? "" : formatDocxPageNumber(pageCounter, fallbackFmt),
+        sectionIndex: secIdx,
+        placement: isSuppressFirst ? "none" : placement,
+        align: placement === "header" ? "right" : "center",
+        fontFamily: defaultFont,
+        fontSizePt: defaultFontPt,
+        footerDistanceMm: DEFAULT_FOOTER_DISTANCE_MM,
+        headerDistanceMm: DEFAULT_FOOTER_DISTANCE_MM,
+        leftMarginMm: fallbackLeftMm,
+        rightMarginMm: fallbackRightMm,
+      };
+    }
+
+    let placement: "footer" | "header" | "none" = "none";
+    let styleMeta: DocxHeaderFooterStyleMeta | null = null;
+
+    if (plan.hasAnyPageNumbering) {
+      if (secRule.titlePg && isFirstInSection) {
+        if (secRule.firstFooter?.hasPageField) {
+          placement = "footer";
+          styleMeta = secRule.firstFooter;
+        } else if (secRule.firstHeader?.hasPageField) {
+          placement = "header";
+          styleMeta = secRule.firstHeader;
+        }
+      } else if (secRule.defaultFooter?.hasPageField) {
+        placement = "footer";
+        styleMeta = secRule.defaultFooter;
+      } else if (secRule.defaultHeader?.hasPageField) {
+        placement = "header";
+        styleMeta = secRule.defaultHeader;
+      }
+    } else if (fallbackRule?.pageNumbering) {
+      const suppressThis =
+        Boolean(fallbackRule.pageNumbering.suppressCover) && secIdx === 0 && isFirstInSection;
+      if (!suppressThis) {
+        placement =
+          fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+      }
+    }
+
+    const label =
+      placement === "none" ? "" : formatDocxPageNumber(pageCounter, activeFmt);
+
+    return {
+      label,
+      sectionIndex: secIdx,
+      placement,
+      align:
+        styleMeta?.align ?? (placement === "header" ? "right" : "center"),
+      fontFamily: styleMeta?.fontFamily ?? defaultFont,
+      fontSizePt: styleMeta?.fontSizePt ?? defaultFontPt,
+      footerDistanceMm: secRule.footerDistanceMm,
+      headerDistanceMm: secRule.headerDistanceMm,
+      leftMarginMm: secRule.leftMarginMm,
+      rightMarginMm: secRule.rightMarginMm,
+    };
+  });
+}
+
+function getSectionContentTextCandidates(sectionEl: Element): string[] {
+  const out: string[] = [];
+  const articles = Array.from(sectionEl.querySelectorAll(":scope > article"));
+  const roots = articles.length > 0 ? articles : [sectionEl];
+  for (const root of roots) {
+    const blocks = Array.from(root.querySelectorAll("p, table"));
+    for (const blk of blocks) {
+      if (blk.tagName === "P" && blk.closest("table") !== null) continue;
+      const txt = normalizeTextForMatch(blk.textContent ?? "");
+      if (txt) {
+        out.push(txt);
+        if (out.length >= 6) return out;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Maps rendered `docx-preview` `<section>` elements back to OOXML `<w:sectPr>` indices
+ * by aligning block text anchors sequentially (handles multi-page sections and page breaks).
+ */
+export function mapRenderedSectionsToOoxmlIndex(
+  renderedSections: Element[],
+  plan: DocxPaginationPlan
+): number[] {
+  if (renderedSections.length === 0) return [];
+  if (plan.sections.length <= 1) {
+    return renderedSections.map(() => 0);
+  }
+
+  const anchors = plan.paragraphAnchors;
+  let anchorCursor = 0;
+  let lastSectionIdx = 0;
+
+  return renderedSections.map((secEl, secPos) => {
+    const candidates = getSectionContentTextCandidates(secEl);
+    let firstMatchSec: number | null = null;
+    let lastMatchSec: number | null = null;
+
+    for (const cand of candidates) {
+      const lookaheadEnd = Math.min(anchors.length, anchorCursor + 25);
+      for (let i = anchorCursor; i < lookaheadEnd; i++) {
+        const anchor = anchors[i];
+        const exact = anchor.textNorm === cand;
+        const prefix =
+          !exact &&
+          cand.length >= 8 &&
+          anchor.textNorm.length >= 8 &&
+          (anchor.textNorm.startsWith(cand.slice(0, 28)) ||
+            cand.startsWith(anchor.textNorm.slice(0, 28)));
+        if (exact || prefix) {
+          if (firstMatchSec === null) firstMatchSec = anchor.sectionIndex;
+          lastMatchSec = anchor.sectionIndex;
+          anchorCursor = i + 1;
+          break;
+        }
+      }
+    }
+
+    if (lastMatchSec !== null) {
+      lastSectionIdx = lastMatchSec;
+      return lastMatchSec;
+    }
+
+    // Fallback heuristik jika halaman hanya berisi gambar (mis. Cover bergambar / lampiran gambar)
+    const hasFooterOrHeader =
+      Boolean((secEl.querySelector("footer")?.textContent ?? "").trim()) ||
+      Boolean((secEl.querySelector("header")?.textContent ?? "").trim());
+    if (secPos === 0 && !hasFooterOrHeader && plan.sections[0]?.titlePg) {
+      return 0;
+    }
+    return lastSectionIdx;
+  });
+}
