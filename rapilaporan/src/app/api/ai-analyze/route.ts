@@ -271,6 +271,44 @@ const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
 const PASS2_PRIMARY_TIMEOUT_MS = 22_000;
 const LITE_TIMEOUT_MS = 18_000;
 
+function resolveGeminiApiKeys(): string[] {
+  const rawCombined = [
+    ...(process.env.GEMINI_API_KEYS?.split(",") ?? []),
+    process.env.GEMINI_API_KEY ?? "",
+  ];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const candidate of rawCombined) {
+    const trimmed = candidate.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    keys.push(trimmed);
+  }
+  return keys;
+}
+
+function redactApiKeys(text: string, apiKeys: string[]): string {
+  let out = text.replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED]");
+  for (const key of apiKeys) {
+    if (key && out.includes(key)) {
+      out = out.split(key).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+function findNextAvailableKeyIndex(
+  exhausted: Set<number>,
+  keyCount: number,
+  startAfterIdx: number
+): number {
+  for (let offset = 1; offset <= keyCount; offset++) {
+    const idx = (startAfterIdx + offset) % keyCount;
+    if (!exhausted.has(idx)) return idx;
+  }
+  return -1;
+}
+
 function resolveEnvGeminiModel(): string {
   const raw = process.env.GEMINI_MODEL?.trim() ?? "";
   return VALID_GEMINI_MODEL_RE.test(raw) ? raw : "";
@@ -322,30 +360,108 @@ function formatConciseAttemptError(
   return `${model}: HTTP ${status}`;
 }
 
-async function parseGeminiErrorBody(res: Response): Promise<{
+function parseDurationMs(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s)?$/i);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const unit = (match[2] || "s").toLowerCase();
+  return unit === "ms" ? Math.round(num) : Math.round(num * 1000);
+}
+
+function parseRetryDelayMs(
+  res: Response,
+  parsedError?: {
+    message?: unknown;
+    details?: Array<{ retryDelay?: unknown }>;
+  },
+  rawText?: string
+): number | undefined {
+  const clampDelay = (ms: number | undefined): number | undefined => {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+      return undefined;
+    }
+    return Math.min(5_000, Math.max(500, Math.round(ms)));
+  };
+
+  if (Array.isArray(parsedError?.details)) {
+    for (const detail of parsedError.details) {
+      const fromDetail = clampDelay(parseDurationMs(detail?.retryDelay));
+      if (fromDetail !== undefined) return fromDetail;
+    }
+  }
+
+  const retryAfterHeader = res.headers?.get?.("retry-after")?.trim();
+  if (retryAfterHeader) {
+    const headerSeconds = Number(retryAfterHeader);
+    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+      return clampDelay(headerSeconds * 1000);
+    }
+    const headerDateMs = Date.parse(retryAfterHeader);
+    if (Number.isFinite(headerDateMs)) {
+      const deltaMs = headerDateMs - Date.now();
+      if (deltaMs > 0) return clampDelay(deltaMs);
+    }
+  }
+
+  const msgSource =
+    typeof parsedError?.message === "string"
+      ? parsedError.message
+      : rawText || "";
+  const msgMatch = msgSource.match(
+    /retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i
+  );
+  if (msgMatch) {
+    return clampDelay(parseDurationMs(`${msgMatch[1]}${msgMatch[2]}`));
+  }
+
+  return undefined;
+}
+
+async function parseGeminiErrorBody(
+  res: Response,
+  apiKeys: string[] = []
+): Promise<{
   errorStatus: string;
   errorMessage: string;
+  retryDelayMs?: number;
 }> {
   try {
     const rawText = await res.text();
-    if (!rawText) return { errorStatus: "", errorMessage: "" };
+    if (!rawText) {
+      return {
+        errorStatus: "",
+        errorMessage: "",
+        retryDelayMs: parseRetryDelayMs(res),
+      };
+    }
     try {
       const parsed = JSON.parse(rawText) as {
-        error?: { status?: string; message?: string };
+        error?: {
+          status?: string;
+          message?: string;
+          details?: Array<{ retryDelay?: unknown }>;
+        };
       };
       const errorStatus =
         typeof parsed?.error?.status === "string"
-          ? compactUpstreamErrorMessage(parsed.error.status, 60)
+          ? redactApiKeys(compactUpstreamErrorMessage(parsed.error.status, 60), apiKeys)
           : "";
       const errorMessage =
         typeof parsed?.error?.message === "string"
-          ? compactUpstreamErrorMessage(parsed.error.message, 180)
+          ? redactApiKeys(compactUpstreamErrorMessage(parsed.error.message, 180), apiKeys)
           : "";
-      return { errorStatus, errorMessage };
+      return {
+        errorStatus,
+        errorMessage,
+        retryDelayMs: parseRetryDelayMs(res, parsed?.error, rawText),
+      };
     } catch {
       return {
         errorStatus: "",
-        errorMessage: compactUpstreamErrorMessage(rawText, 180),
+        errorMessage: redactApiKeys(compactUpstreamErrorMessage(rawText, 180), apiKeys),
+        retryDelayMs: parseRetryDelayMs(res, undefined, rawText),
       };
     }
   } catch {
@@ -613,8 +729,8 @@ export async function POST(req: Request) {
     }
   }
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const apiKeys = resolveGeminiApiKeys();
+  if (apiKeys.length === 0) {
     return NextResponse.json(
       { error: "AI_NOT_CONFIGURED", reason: "API key belum diset di server" },
       { status: 503 }
@@ -770,6 +886,30 @@ export async function POST(req: Request) {
   let lastReason = "Koneksi ke Gemini API gagal";
   let stopChain = false;
 
+  const rawPrefKeyIdx = bodyObj.preferredKeyIndex;
+  const initialKeyIdx =
+    typeof rawPrefKeyIdx === "number" &&
+    Number.isInteger(rawPrefKeyIdx) &&
+    rawPrefKeyIdx >= 0 &&
+    rawPrefKeyIdx < apiKeys.length
+      ? rawPrefKeyIdx
+      : 0;
+  const exhaustedKeyIndexes = new Set<number>();
+  let currentKeyIdx = initialKeyIdx;
+
+  const ensureLiteNextInQueue = (afterIdx: number) => {
+    const liteModel = DEFAULT_PRIMARY_MODEL;
+    if (exhaustedModels.has(liteModel)) return;
+    if (activeModels[afterIdx + 1]?.toLowerCase() === liteModel) return;
+    const laterIdx = activeModels.findIndex(
+      (m, idx) => idx > afterIdx && m.toLowerCase() === liteModel
+    );
+    if (laterIdx !== -1) {
+      activeModels.splice(laterIdx, 1);
+    }
+    activeModels.splice(afterIdx + 1, 0, liteModel);
+  };
+
   for (let mIdx = 0; mIdx < activeModels.length && !stopChain; mIdx++) {
     const model = activeModels[mIdx];
     const modelLower = model.toLowerCase();
@@ -792,8 +932,10 @@ export async function POST(req: Request) {
     let omitThinkingConfig = !supportsLowThinking;
     let retriedThinking400 = false;
     let retriedLite503 = false;
+    let retriedLite429 = false;
+    const maxAttempts = Math.min(20, Math.max(3, apiKeys.length + 3));
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs < 3_500) {
         attemptErrors.push(`${model}: Timeout`);
@@ -804,6 +946,7 @@ export async function POST(req: Request) {
         break;
       }
 
+      const activeApiKey = apiKeys[currentKeyIdx];
       const generationConfig: Record<string, unknown> = {
         temperature: 0,
         maxOutputTokens: 8192,
@@ -824,7 +967,7 @@ export async function POST(req: Request) {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
+            "x-goog-api-key": activeApiKey,
           },
           signal: AbortSignal.timeout(attemptTimeoutMs),
           body: JSON.stringify({
@@ -843,7 +986,8 @@ export async function POST(req: Request) {
 
         if (!geminiRes.ok) {
           const status = geminiRes.status;
-          const { errorStatus, errorMessage } = await parseGeminiErrorBody(geminiRes);
+          const { errorStatus, errorMessage, retryDelayMs } =
+            await parseGeminiErrorBody(geminiRes, apiKeys);
 
           if (
             status === 400 &&
@@ -858,6 +1002,40 @@ export async function POST(req: Request) {
           }
 
           if (status === 429) {
+            exhaustedKeyIndexes.add(currentKeyIdx);
+            const nextKeyIdx = findNextAvailableKeyIndex(
+              exhaustedKeyIndexes,
+              apiKeys.length,
+              currentKeyIdx
+            );
+            if (nextKeyIdx !== -1) {
+              currentKeyIdx = nextKeyIdx;
+              if (isLiteModel) {
+                // Langsung rotasi ke API key berikutnya pada gemini-3.5-flash-lite tanpa jeda
+                continue;
+              }
+              // Saat model non-lite terkena 429, rotasi API key lalu uji ulang pada gemini-3.5-flash-lite terlebih dahulu
+              ensureLiteNextInQueue(mIdx);
+              attemptErrors.push(`${model}: 429 (kuota)`);
+              lastError = "AI_UPSTREAM_ERROR";
+              lastStatus = 429;
+              lastReason = attemptErrors.join(" | ");
+              break;
+            }
+
+            if (apiKeys.length === 1 && isLiteModel && !retriedLite429) {
+              const waitMs = Math.min(
+                5_000,
+                Math.max(500, retryDelayMs ?? 4_000)
+              );
+              if (deadlineAt - Date.now() > waitMs + 4_000) {
+                exhaustedKeyIndexes.delete(currentKeyIdx);
+                retriedLite429 = true;
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+                continue;
+              }
+            }
+
             exhaustedModels.add(modelLower);
             attemptErrors.push(`${model}: 429 (kuota)`);
             lastError = "AI_UPSTREAM_ERROR";
@@ -876,6 +1054,19 @@ export async function POST(req: Request) {
             retriedLite503 = true;
             await new Promise((resolve) => setTimeout(resolve, 1_500));
             continue;
+          }
+
+          if (status === 401 || status === 403) {
+            exhaustedKeyIndexes.add(currentKeyIdx);
+            const nextKeyIdx = findNextAvailableKeyIndex(
+              exhaustedKeyIndexes,
+              apiKeys.length,
+              currentKeyIdx
+            );
+            if (nextKeyIdx !== -1) {
+              currentKeyIdx = nextKeyIdx;
+              continue;
+            }
           }
 
           attemptErrors.push(
@@ -924,7 +1115,9 @@ export async function POST(req: Request) {
         const parsedOutput = JSON.parse(stripped);
         const fallbackOccurred = attemptErrors.length > 0 || model !== requestedModel;
         const fallbackReason =
-          attemptErrors.length > 0 ? attemptErrors.join(" | ") : undefined;
+          attemptErrors.length > 0
+            ? redactApiKeys(attemptErrors.join(" | "), apiKeys)
+            : undefined;
 
         if (mode === "pass1-map") {
           const sanitizedMap = sanitizeRawAiDocumentMap(
@@ -939,6 +1132,7 @@ export async function POST(req: Request) {
             requestedModel,
             modelUsed: model,
             winningModel: model,
+            activeKeyIndex: currentKeyIdx,
             exhaustedModels: Array.from(exhaustedModels),
             batchesCompleted: 1,
             batchesTotal: 1,
@@ -959,6 +1153,7 @@ export async function POST(req: Request) {
           requestedModel,
           modelUsed: model,
           winningModel: model,
+          activeKeyIndex: currentKeyIdx,
           exhaustedModels: Array.from(exhaustedModels),
           batchesCompleted: 1,
           batchesTotal: 1,
@@ -994,14 +1189,20 @@ export async function POST(req: Request) {
     }
   }
 
+  const safeAttemptErrors = attemptErrors.map((e) => redactApiKeys(e, apiKeys));
+  const safeReason = redactApiKeys(
+    safeAttemptErrors.length > 0 ? safeAttemptErrors.join(" | ") : lastReason,
+    apiKeys
+  );
+
   return NextResponse.json(
     {
       error: lastError,
       status: lastStatus,
-      reason: attemptErrors.length > 0 ? attemptErrors.join(" | ") : lastReason,
+      reason: safeReason,
       requestedModel,
       exhaustedModels: Array.from(exhaustedModels),
-      attemptErrors,
+      attemptErrors: safeAttemptErrors,
       batchesCompleted: 0,
       batchesTotal: 1,
     },

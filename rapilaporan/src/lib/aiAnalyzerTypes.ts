@@ -171,32 +171,82 @@ export function buildAiStatusPillSummary(
   const typoPatchCount = status.stats.typoFixedCount;
   const italicCount =
     status.stats.appliedItalicCount ?? status.stats.foreignItalicCount;
-  const isPartialBatches =
+  const metricsSummary = `${structureCount} heading/struktur · ${pageBreakCount} page-break${
+    status.stats.numberingFixCount > 0
+      ? ` · ${status.stats.numberingFixCount} perbaikan penomoran`
+      : ""
+  } · ${typoPatchCount} typo diperbaiki · ${italicCount} istilah asing EYD · ${
+    status.editorialWarnings?.length ?? 0
+  } temuan editorial`;
+
+  const hasBatchCounts =
     typeof status.batchesCompleted === "number" &&
-    typeof status.batchesTotal === "number" &&
-    status.batchesCompleted < status.batchesTotal;
+    typeof status.batchesTotal === "number";
+  const isZeroBatchesCompleted =
+    hasBatchCounts &&
+    (status.batchesTotal as number) > 0 &&
+    status.batchesCompleted === 0;
+  const isPartialBatches =
+    hasBatchCounts &&
+    (status.batchesCompleted as number) > 0 &&
+    (status.batchesCompleted as number) < (status.batchesTotal as number);
+
+  if (isZeroBatchesCompleted) {
+    const reason = (status.fallbackReason || "").trim();
+    const zeroBatchNotice =
+      /429|kuota|quota/i.test(reason) || !/(?:503|padat|overload|timeout)/i.test(reason)
+        ? "Kuota AI habis (429) · diproses dengan aturan lokal & EYD"
+        : /503|padat|overload/i.test(reason)
+          ? "Server AI sedang padat (503) · diproses dengan aturan lokal & EYD"
+          : "Koneksi AI timeout · diproses dengan aturan lokal & EYD";
+    return {
+      tone: "fallback",
+      label: `${zeroBatchNotice} · ${metricsSummary}`,
+    };
+  }
+
   const activeModelName = status.winningModel || status.modelUsed || "gemini";
-  const modelDisplay =
-    status.fallbackReason ||
-    (status.fallbackOccurred &&
+  const switchedModel = Boolean(
+    status.fallbackOccurred &&
       status.requestedModel &&
-      status.requestedModel !== activeModelName)
-      ? `${activeModelName} · fallback dari ${
-          status.requestedModel || "model utama"
-        }: ${status.fallbackReason || "dialihkan ke model cadangan"}`
-      : activeModelName;
+      status.requestedModel.trim().toLowerCase() !==
+        activeModelName.trim().toLowerCase()
+  );
+  const compactSameModelNote = (() => {
+    const reason = (status.fallbackReason || "").trim();
+    if (isPartialBatches && /429|kuota|quota/i.test(reason)) {
+      return "sebagian batch kena limit 429";
+    }
+    if (isPartialBatches && /503|padat|overload|unavailable/i.test(reason)) {
+      return "sebagian batch server padat";
+    }
+    if (isPartialBatches && /timeout/i.test(reason)) {
+      return "sebagian batch timeout";
+    }
+    if (isPartialBatches) {
+      return "sebagian batch tidak selesai";
+    }
+    if (/503|padat|overload|unavailable/i.test(reason)) {
+      return "sebagian batch server padat";
+    }
+    if (/timeout/i.test(reason)) {
+      return "sebagian batch timeout";
+    }
+    return /429|kuota|quota/i.test(reason) ? "" : reason;
+  })();
+  const modelDisplay = switchedModel
+    ? `${activeModelName} · fallback dari ${status.requestedModel}: ${
+        status.fallbackReason || "dialihkan ke model cadangan"
+      }`
+    : compactSameModelNote && (isPartialBatches || status.fallbackReason)
+    ? `${activeModelName} · ${compactSameModelNote}`
+    : activeModelName;
   const partialBatchNote = isPartialBatches
     ? ` · ${status.batchesCompleted}/${status.batchesTotal} batch berhasil`
     : "";
   return {
     tone: isPartialBatches ? "fallback" : "ai",
-    label: `Mode AI Aktif (${modelDisplay}) · ${structureCount} heading/struktur · ${pageBreakCount} page-break${
-      status.stats.numberingFixCount > 0
-        ? ` · ${status.stats.numberingFixCount} perbaikan penomoran`
-        : ""
-    } · ${typoPatchCount} typo diperbaiki · ${italicCount} istilah asing EYD · ${
-      status.editorialWarnings?.length ?? 0
-    } temuan editorial${partialBatchNote}`,
+    label: `Mode AI Aktif (${modelDisplay}) · ${metricsSummary}${partialBatchNote}`,
   };
 }
 

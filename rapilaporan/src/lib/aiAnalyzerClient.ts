@@ -27,13 +27,16 @@ import {
 
 const MAX_SINGLE_CALL_PARAGRAPHS = 20;
 const MAX_SINGLE_CALL_CHARS = 7_000;
-const MAX_BATCH_PARAGRAPHS = 25;
-const MAX_BATCH_CHARS = 8_000;
+const MAX_LITE_BATCH_PARAGRAPHS = 65;
+const MAX_LITE_BATCH_CHARS = 20_000;
+const MAX_THINKING_BATCH_PARAGRAPHS = 25;
+const MAX_THINKING_BATCH_CHARS = 8_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
 const PASS2_CONCURRENCY = 1;
 const PASS2_BATCH_GAP_MS = 350;
+const PASS2_LARGE_DOC_GAP_MS = 1_500;
 const CLIENT_TRANSIENT_RETRY_DELAY_MS = 1_200;
 const FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
@@ -320,6 +323,7 @@ function buildPass1Outline(inputs: AiParagraphInput[]): AiParagraphInput[] {
 async function extractHttpErrorMeta(res: Response): Promise<{
   reason: string;
   isConfigOrAuthError: boolean;
+  isQuotaWall: boolean;
   exhaustedModels: string[];
 }> {
   let serverReason = "";
@@ -353,6 +357,9 @@ async function extractHttpErrorMeta(res: Response): Promise<{
     res.status === 401 ||
     res.status === 403 ||
     /API key (?:belum diset|ditolak|API key)/i.test(serverReason);
+  const isQuotaWall =
+    res.status === 429 ||
+    (exhaustedModels.length > 0 && /429\s*\(kuota\)/i.test(serverReason));
   const reason =
     serverReason ||
     (res.status === 503
@@ -364,7 +371,32 @@ async function extractHttpErrorMeta(res: Response): Promise<{
           : res.status === 404
             ? "Endpoint AI 404 / tidak ditemukan"
             : `HTTP ${res.status}`);
-  return { reason, isConfigOrAuthError, exhaustedModels };
+  return { reason, isConfigOrAuthError, isQuotaWall, exhaustedModels };
+}
+
+function buildAdaptiveBatches(
+  inputs: AiParagraphInput[],
+  maxParagraphs: number,
+  maxChars: number
+): AiParagraphInput[][] {
+  const out: AiParagraphInput[][] = [];
+  let currentBatch: AiParagraphInput[] = [];
+  let currentChars = 0;
+  for (const item of inputs) {
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= maxParagraphs ||
+        currentChars + item.text.length > maxChars)
+    ) {
+      out.push(currentBatch);
+      currentBatch = [];
+      currentChars = 0;
+    }
+    currentBatch.push(item);
+    currentChars += item.text.length;
+  }
+  if (currentBatch.length > 0) out.push(currentBatch);
+  return out;
 }
 
 function readJsonModelField(
@@ -397,13 +429,22 @@ async function postAiAnalyzeWithRetry(
   });
   if (res.status === 429 || res.status === 503) {
     let shouldRetry = res.status === 429;
-    if (res.status === 503) {
-      try {
-        const errClone = (await res.clone().json()) as { error?: string };
+    try {
+      const errClone = (await res.clone().json()) as {
+        error?: string;
+        exhaustedModels?: unknown[];
+      };
+      if (res.status === 503) {
         shouldRetry = errClone?.error !== "AI_NOT_CONFIGURED";
-      } catch {
-        shouldRetry = true;
+      } else if (
+        Array.isArray(errClone?.exhaustedModels) &&
+        errClone.exhaustedModels.length > 0
+      ) {
+        // Server sudah menghabiskan rantai fallback/retry 429; jangan tembak server lagi dengan 429 berulang.
+        shouldRetry = false;
       }
+    } catch {
+      shouldRetry = true;
     }
     if (shouldRetry) {
       await new Promise((resolve) =>
@@ -552,36 +593,17 @@ export async function analyzeDocumentWithAi(
       inputs.length <= MAX_SINGLE_CALL_PARAGRAPHS &&
       totalInputChars <= MAX_SINGLE_CALL_CHARS;
 
-    // Dokumen ringkas (<= 20 paragraf & <= 7.000 karakter) dikirim dalam 1 panggilan AI gabungan;
-    // dokumen lebih panjang dipecah ketat <= 25 paragraf & <= 8.000 karakter per batch sekuensial.
-    const batches: AiParagraphInput[][] = [];
-    if (useSingleCombinedCall) {
-      batches.push(inputs);
-    } else {
-      let currentBatch: AiParagraphInput[] = [];
-      let currentChars = 0;
-      for (const item of inputs) {
-        if (
-          currentBatch.length > 0 &&
-          (currentBatch.length >= MAX_BATCH_PARAGRAPHS ||
-            currentChars + item.text.length > MAX_BATCH_CHARS)
-        ) {
-          batches.push(currentBatch);
-          currentBatch = [];
-          currentChars = 0;
-        }
-        currentBatch.push(item);
-        currentChars += item.text.length;
-      }
-      if (currentBatch.length > 0) batches.push(currentBatch);
-    }
-
     let documentMap: AiDocumentMap | undefined;
     let requestedModel: string | undefined;
     let winningModel: string | undefined;
     let anyFallbackOccurred = false;
     const fallbackReasonParts: string[] = [];
     const exhaustedModels = new Set<string>();
+    let preferredKeyIndex: number | undefined;
+    const estimatedLiteBatches = Math.max(
+      1,
+      Math.ceil(inputs.length / MAX_LITE_BATCH_PARAGRAPHS)
+    );
 
     if (!useSingleCombinedCall) {
       // PASS 1: Peta Struktur Global (Document Map) untuk dokumen panjang
@@ -589,7 +611,7 @@ export async function analyzeDocumentWithAi(
       if (outlineInputs.length > 0) {
         onProgress?.({
           currentBatch: 0,
-          totalBatches: batches.length,
+          totalBatches: estimatedLiteBatches,
           phase: "mapping",
         });
 
@@ -607,16 +629,23 @@ export async function analyzeDocumentWithAi(
             (err.name === "TimeoutError" || err.name === "AbortError")
               ? "Timeout koneksi ke server AI"
               : "Server API AI tidak terjangkau";
-          return makeFallbackAnalysis(netReason, 0, batches.length);
+          return makeFallbackAnalysis(netReason, 0, estimatedLiteBatches);
         }
 
         if (!pass1Res.ok) {
           const { reason } = await extractHttpErrorMeta(pass1Res);
-          return makeFallbackAnalysis(reason, 0, batches.length);
+          return makeFallbackAnalysis(reason, 0, estimatedLiteBatches);
         }
 
         const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
         mergeExhaustedModels(exhaustedModels, pass1Json?.exhaustedModels);
+        if (
+          typeof pass1Json?.activeKeyIndex === "number" &&
+          Number.isInteger(pass1Json.activeKeyIndex) &&
+          pass1Json.activeKeyIndex >= 0
+        ) {
+          preferredKeyIndex = pass1Json.activeKeyIndex;
+        }
         requestedModel = readJsonModelField(pass1Json, "requestedModel");
         winningModel =
           readJsonModelField(pass1Json, "winningModel") ??
@@ -642,7 +671,28 @@ export async function analyzeDocumentWithAi(
       }
     }
 
-    // PASS 2: Eksekusi sekuensial (concurrency = 1, jeda 350ms) dengan promosi winningModel & retry -lite per batch
+    // Hybrid 2-Model Routing & Adaptive Batch Sizing:
+    // - gemini-3.5-flash-lite memakai kapasitas besar (<= 65 paragraf / <= 20.000 karakter) agar hemat RPM/RPD.
+    // - Model thinking (gemini-3.8-flash / 3.7-flash) memakai batch ringkas (<= 25 paragraf / <= 8.000 karakter).
+    let pass2PreferredModel: string | undefined =
+      winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
+    if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
+      pass2PreferredModel = undefined;
+    }
+    const isThinkingPass2Model = Boolean(
+      pass2PreferredModel && !/-lite(?:-|$)/i.test(pass2PreferredModel)
+    );
+    const batches: AiParagraphInput[][] = useSingleCombinedCall
+      ? [inputs]
+      : buildAdaptiveBatches(
+          inputs,
+          isThinkingPass2Model
+            ? MAX_THINKING_BATCH_PARAGRAPHS
+            : MAX_LITE_BATCH_PARAGRAPHS,
+          isThinkingPass2Model ? MAX_THINKING_BATCH_CHARS : MAX_LITE_BATCH_CHARS
+        );
+
+    // PASS 2: Eksekusi sekuensial (concurrency = 1) dengan jeda adaptif (1500ms bila >4 batch) & berhenti langsung saat semua model 429
     interface BatchOutcome {
       requestedModel?: string;
       modelUsed?: string;
@@ -656,6 +706,7 @@ export async function analyzeDocumentWithAi(
     );
     const failedBatchReasons: string[] = [];
     let stopRemainingBatches = false;
+    let hitQuotaWallStop = false;
 
     onProgress?.({
       currentBatch: Math.min(1, batches.length),
@@ -668,7 +719,12 @@ export async function analyzeDocumentWithAi(
       preferredModelPref?: string
     ): Promise<
       | { ok: true; json: Record<string, unknown> }
-      | { ok: false; reason: string; isConfigOrAuthError: boolean }
+      | {
+          ok: false;
+          reason: string;
+          isConfigOrAuthError: boolean;
+          isQuotaWall: boolean;
+        }
     > => {
       try {
         const res = await postAiAnalyzeWithRetry({
@@ -678,6 +734,9 @@ export async function analyzeDocumentWithAi(
           ...(activeRules ? { activeRules } : {}),
           ...(preferredModelPref && !exhaustedModels.has(preferredModelPref.toLowerCase())
             ? { preferredModel: preferredModelPref }
+            : {}),
+          ...(typeof preferredKeyIndex === "number"
+            ? { preferredKeyIndex }
             : {}),
           ...(exhaustedModels.size > 0
             ? { exhaustedModels: Array.from(exhaustedModels) }
@@ -690,6 +749,7 @@ export async function analyzeDocumentWithAi(
             ok: false,
             reason: meta.reason,
             isConfigOrAuthError: meta.isConfigOrAuthError,
+            isQuotaWall: meta.isQuotaWall,
           };
         }
         const json = (await res.json()) as Record<string, unknown>;
@@ -704,17 +764,13 @@ export async function analyzeDocumentWithAi(
               ? "Timeout"
               : "Server API AI tidak terjangkau",
           isConfigOrAuthError: false,
+          isQuotaWall: false,
         };
       }
     };
 
-    // Hybrid 2-Model Routing: bila Pass 1 memakai gemini-3.7-flash, arahkan Pass 2 langsung ke gemini-3.5-flash-lite
-    // sambil melewati model yang sudah terkena 429 pada batch sebelumnya.
-    let pass2PreferredModel: string | undefined =
-      winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
-    if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
-      pass2PreferredModel = undefined;
-    }
+    const interBatchGapMs =
+      batches.length > 4 ? PASS2_LARGE_DOC_GAP_MS : PASS2_BATCH_GAP_MS;
 
     for (
       let idx = 0;
@@ -722,9 +778,7 @@ export async function analyzeDocumentWithAi(
       idx++
     ) {
       if (idx > 0) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, PASS2_BATCH_GAP_MS)
-        );
+        await new Promise((resolve) => setTimeout(resolve, interBatchGapMs));
       }
 
       if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
@@ -741,6 +795,7 @@ export async function analyzeDocumentWithAi(
       if (
         !result.ok &&
         !result.isConfigOrAuthError &&
+        !result.isQuotaWall &&
         pass2PreferredModel !== FAST_FALLBACK_MODEL &&
         !exhaustedModels.has(FAST_FALLBACK_MODEL) &&
         !result.reason.includes(FAST_FALLBACK_MODEL)
@@ -768,13 +823,15 @@ export async function analyzeDocumentWithAi(
                 ? result.reason
                 : `${result.reason} | ${liteRetryResult.reason}`,
             isConfigOrAuthError: liteRetryResult.isConfigOrAuthError,
+            isQuotaWall: liteRetryResult.isQuotaWall,
           };
         }
       }
 
       if (!result.ok) {
         failedBatchReasons.push(result.reason);
-        if (result.isConfigOrAuthError) {
+        if (result.isConfigOrAuthError || result.isQuotaWall) {
+          if (result.isQuotaWall) hitQuotaWallStop = true;
           stopRemainingBatches = true;
           break;
         }
@@ -814,6 +871,13 @@ export async function analyzeDocumentWithAi(
       if (!requestedModel && batchRequested) {
         requestedModel = batchRequested;
       }
+      if (
+        typeof json?.activeKeyIndex === "number" &&
+        Number.isInteger(json.activeKeyIndex) &&
+        json.activeKeyIndex >= 0
+      ) {
+        preferredKeyIndex = json.activeKeyIndex;
+      }
       if (batchWinningModel) {
         winningModel = batchWinningModel;
         pass2PreferredModel = batchWinningModel;
@@ -829,7 +893,7 @@ export async function analyzeDocumentWithAi(
     const batchesTotal = batches.length;
     const batchesCompleted = batchOutcomes.filter(Boolean).length;
 
-    if (batchesCompleted === 0) {
+    if (batchesCompleted === 0 && !(hitQuotaWallStop && documentMap)) {
       const combinedFailReason = Array.from(
         new Set(failedBatchReasons.filter(Boolean))
       ).join(" | ");

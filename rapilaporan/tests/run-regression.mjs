@@ -2435,12 +2435,14 @@ async function main() {
 
 async function verifyHybridAiMode() {
   const prevApiKey = process.env.GEMINI_API_KEY;
+  const prevApiKeys = process.env.GEMINI_API_KEYS;
   const prevModel = process.env.GEMINI_MODEL;
   const origFetch = globalThis.fetch;
 
   try {
-    // A. Route Handler: 503 when GEMINI_API_KEY missing + clear diagnostic reason
+    // A. Route Handler: 503 when GEMINI_API_KEY / GEMINI_API_KEYS missing + clear diagnostic reason
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEYS;
     const req503 = new Request("http://localhost/api/ai-analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.1" },
@@ -2747,6 +2749,69 @@ async function verifyHybridAiMode() {
 
     // 429 Quota short-circuit: NEVER retry 429 twice on same model in one loop, record in exhaustedModels, skip across requests, format concise reason without URL dumps
     let quota429Urls = [];
+    // 1. Single retry on HTTP 429 for gemini-3.5-flash-lite using retryDelay/Retry-After -> recovers cleanly without exhausting
+    let liteRetryCalls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      quota429Urls.push(u);
+      if (u.includes("gemini-3.5-flash-lite")) {
+        liteRetryCalls++;
+        if (liteRetryCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                status: "RESOURCE_EXHAUSTED",
+                message: "Quota exceeded. Please retry in 600ms.",
+                details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "600ms" }],
+              },
+            }),
+            { status: 429 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 2, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected fallback url ${u}`);
+    };
+    const res429LiteRecover = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.17" },
+        body: JSON.stringify({
+          mode: "pass2-audit",
+          paragraphs: [{ index: 2, text: "Uji retryDelay 429.", localRole: "body" }],
+        }),
+      })
+    );
+    assert.equal(res429LiteRecover.status, 200);
+    assert.equal(liteRetryCalls, 2, "gemini-3.5-flash-lite must retry 429 ONCE after retryDelay");
+    const jsonLiteRecover = await res429LiteRecover.json();
+    assert.equal(jsonLiteRecover.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(jsonLiteRecover.fallbackOccurred, false);
+    assert.deepEqual(jsonLiteRecover.exhaustedModels, []);
+
+    // 2. Repeated 429 on gemini-3.5-flash-lite: retry ONCE then mark exhausted and fall back; non-lite 429 NEVER retries twice
+    quota429Urls = [];
     globalThis.fetch = async (url) => {
       const u = String(url);
       quota429Urls.push(u);
@@ -2756,6 +2821,7 @@ async function verifyHybridAiMode() {
             error: {
               status: "RESOURCE_EXHAUSTED",
               message: "Quota exceeded for quota metric 'Generate Content API requests'. Visit https://ai.google.dev/gemini-api/docs/rate-limits",
+              details: [{ retryDelay: "500ms" }],
             },
           }),
           { status: 429 }
@@ -2797,20 +2863,103 @@ async function verifyHybridAiMode() {
     assert.equal(res429Fallback.status, 200);
     assert.equal(
       quota429Urls.filter((u) => u.includes("gemini-3.5-flash-lite")).length,
-      1,
-      `429 must NEVER retry the same model twice; got ${JSON.stringify(quota429Urls)}`
+      2,
+      `gemini-3.5-flash-lite must retry 429 ONCE before falling back (total 2 calls); got ${JSON.stringify(quota429Urls)}`
     );
     const json429Fallback = await res429Fallback.json();
     assert.equal(json429Fallback.fallbackReason, "gemini-3.5-flash-lite: 429 (kuota)");
     assert.equal(json429Fallback.fallbackReason.includes("https://"), false);
     assert.ok(json429Fallback.exhaustedModels?.includes("gemini-3.5-flash-lite"));
 
-    // Subsequent batch passing exhaustedModels MUST skip gemini-3.5-flash-lite immediately without hitting 429 again
-    quota429Urls = [];
-    const resShortCircuitNextBatch = await aiAnalyzePost(
+    // Non-lite models (gemini-3.7-flash) MUST NEVER retry 429 twice even with Retry-After header
+    process.env.GEMINI_MODEL = "gemini-3.7-flash";
+    const nonLite429Urls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      nonLite429Urls.push(u);
+      if (u.includes("gemini-3.7-flash")) {
+        return new Response(
+          JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "429 on 3.7-flash" } }),
+          { status: 429, headers: { "Retry-After": "1" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      coverRange: null,
+                      frontMatterRange: null,
+                      tocRange: null,
+                      bab1StartIndex: null,
+                      bibliographyHeadingIndex: null,
+                      appendixHeadingIndex: null,
+                      chapterIndices: [],
+                      detectedProperNouns: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const resNonLite429 = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.19" },
+        body: JSON.stringify({
+          mode: "pass1-map",
+          paragraphs: [{ index: 0, text: "BAB I PENDAHULUAN", localRole: "heading1" }],
+        }),
+      })
+    );
+    delete process.env.GEMINI_MODEL;
+    assert.equal(resNonLite429.status, 200);
+    assert.equal(
+      nonLite429Urls.filter((u) => u.includes("gemini-3.7-flash")).length,
+      1,
+      `Non-lite model 429 must NEVER retry twice; got ${JSON.stringify(nonLite429Urls)}`
+    );
+
+    // Subsequent batch passing exhaustedModels MUST skip gemini-3.5-flash-lite immediately without hitting 429 again
+    quota429Urls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      quota429Urls.push(u);
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      bab1StartIndex: null,
+                      paragraphDecisions: [{ index: 2, role: "body", italicTerms: [] }],
+                      editorialWarnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const resShortCircuitNextBatch = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.20" },
         body: JSON.stringify({
           mode: "pass2-audit",
           exhaustedModels: json429Fallback.exhaustedModels,
@@ -3632,6 +3781,8 @@ async function verifyHybridAiMode() {
     globalThis.fetch = origFetch;
     if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevApiKey;
+    if (prevApiKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevApiKeys;
     if (prevModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = prevModel;
   }
@@ -3899,10 +4050,12 @@ async function verifyTemplateIdentityAndPreservation() {
 
 async function verifyTwoPassAiAndVerifier() {
   const prevApiKey = process.env.GEMINI_API_KEY;
+  const prevApiKeys = process.env.GEMINI_API_KEYS;
   const prevModel = process.env.GEMINI_MODEL;
   const origFetch = globalThis.fetch;
 
   try {
+    delete process.env.GEMINI_API_KEYS;
     process.env.GEMINI_API_KEY = "dummy-test-key";
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
 
@@ -4270,9 +4423,9 @@ async function verifyTwoPassAiAndVerifier() {
       "Paragraphs omitted from sparse decisions[] must default cleanly to body/Normal"
     );
 
-    // 3. End-to-end Hybrid 2-Model Routing + Pass 1 10s Timeout recovery + Partial Batch Resilience (2/3):
-    // When GEMINI_MODEL=gemini-3.7-flash: Pass 1 tries 3.7-flash (10s tight timeout -> immediately switches to 3.5-flash-lite),
-    // and Pass 2 batches run directly on gemini-3.5-flash-lite with ZERO 3.7-flash wait!
+    // 3. End-to-end Hybrid 2-Model Routing + Pass 1 10s Timeout recovery + Adaptive -lite batching + Partial Batch Resilience (1/2):
+    // When GEMINI_MODEL=gemini-3.7-flash: Pass 1 tries 3.7-flash (timeout -> immediately switches to 3.5-flash-lite),
+    // and Pass 2 batches pack 71 paragraphs cleanly into 2 adaptive batches (<=65 each) directly on gemini-3.5-flash-lite with ZERO 3.7-flash wait!
     process.env.GEMINI_MODEL = "gemini-3.7-flash";
     let upstreamBatchCallIndex = 0;
     const upstreamBatchModelsByPhase = [];
@@ -4309,9 +4462,9 @@ async function verifyTwoPassAiAndVerifier() {
         );
       }
 
-      // Final batch (3rd Pass 2 batch, starting >= index 50) fails hard on all models to verify partial batch retention (2/3)!
+      // Final batch (2nd adaptive Pass 2 batch on -lite, starting >= index 65) fails hard on all models to verify partial batch retention (1/2)!
       const firstIdx = userJson.paragraphs?.[0]?.index ?? 0;
-      if (firstIdx >= 50) {
+      if (firstIdx >= 65) {
         return new Response(
           JSON.stringify({ error: { status: "INTERNAL", message: "Simulated partial batch outage" } }),
           { status: 500 }
@@ -4331,17 +4484,17 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(partialRes.source, "ai", "Partial batch failure must preserve AI results from successful batches instead of 0 heading/struktur fallback");
     assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite");
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
-    assert.equal(partialRes.batchesCompleted, 2, `Expected 2/3 batches completed, got ${partialRes.batchesCompleted}`);
-    assert.equal(partialRes.batchesTotal, 3, `Expected batchesTotal=3, got ${partialRes.batchesTotal}`);
+    assert.equal(partialRes.batchesCompleted, 1, `Expected 1/2 adaptive batches completed, got ${partialRes.batchesCompleted}`);
+    assert.equal(partialRes.batchesTotal, 2, `Expected adaptive -lite batchesTotal=2 for 71 paras, got ${partialRes.batchesTotal}`);
     assert.ok(partialRes.fallbackReason?.includes("gemini-3.7-flash: Timeout"), `Expected concise Timeout in fallbackReason, got ${partialRes.fallbackReason}`);
 
     const pass2SuccessCalls = upstreamBatchModelsByPhase.filter(
-      (e) => e.phase === "pass2:0" || e.phase === "pass2:25"
+      (e) => e.phase === "pass2:0"
     );
     assert.equal(
       pass2SuccessCalls.length,
-      2,
-      `Expected 1 call each on pass2:0 and pass2:25, got ${JSON.stringify(pass2SuccessCalls)}`
+      1,
+      `Expected 1 call on pass2:0, got ${JSON.stringify(pass2SuccessCalls)}`
     );
     assert.equal(
       pass2SuccessCalls.some((e) => e.url.includes("gemini-3.7-flash")),
@@ -4789,6 +4942,8 @@ async function verifyTwoPassAiAndVerifier() {
     globalThis.fetch = origFetch;
     if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevApiKey;
+    if (prevApiKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevApiKeys;
     if (prevModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = prevModel;
   }
@@ -5109,6 +5264,488 @@ async function verifyUniversalArchetypesAndSelfHealing() {
   assert.equal(attrW(directChild(healedSect, "pgNumType"), "fmt"), "decimal", "verifyAndHealDocxXml must heal lowerRoman to decimal on single-section article");
   const healedH1 = Array.from(healStyles.getElementsByTagNameNS(W_NS, "style")).find((s) => attrW(s, "styleId") === "Heading1");
   assert.equal(attrW(directChild(directChild(healedH1, "pPr"), "jc"), "val"), "left", "verifyAndHealDocxXml must enforce left Heading1 alignment from acm-sigconf");
+
+  // --- Adaptive Batching (300 paras -> <=6 batches + RPM pacing) + 429 Quota Wall Stop + Status Pill Tests ---
+  {
+    const longZip = new JSZip();
+    longZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+    );
+    longZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    const longParts = [
+      `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>ANALISIS SKALA BESAR</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+    ];
+    for (let i = 0; i < 294; i++) {
+      longParts.push(
+        `<w:p><w:r><w:t>Paragraf isi ke-${i + 1} menggunakan tools dan framework akademik yang terukur.</w:t></w:r></w:p>`
+      );
+    }
+    longParts.push(`<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>`);
+    longZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${longParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+    );
+    const longFile = new File([await longZip.generateAsync({ type: "nodebuffer" })], "long-300.docx", { type: DOCX_MIME });
+    const longBlocks = await classifyDocxBlocksForAnalysis(longFile, idSkripsiRule);
+
+    const prevFetchLong = globalThis.fetch;
+    try {
+      // Case A: 300 paragraphs on gemini-3.5-flash-lite -> <= 6 Pass 2 batches + >= 1500ms RPM pacing
+      const pass2Lengths = [];
+      const pass2Starts = [];
+      globalThis.fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.mode === "pass1-map") {
+          return new Response(
+            JSON.stringify({
+              documentMap: {
+                documentLanguage: "id",
+                coverRange: [0, 1],
+                frontMatterRange: [2, 3],
+                tocRange: [3, 3],
+                bab1StartIndex: 4,
+                bibliographyHeadingIndex: 299,
+                appendixHeadingIndex: null,
+                chapterIndices: [2, 3, 4, 299],
+                detectedProperNouns: [],
+              },
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        pass2Starts.push(Date.now());
+        pass2Lengths.push(body.paragraphs.length);
+        return new Response(
+          JSON.stringify({
+            documentLanguage: "id",
+            detectedProperNouns: [],
+            bab1StartIndex: 4,
+            paragraphDecisions: [],
+            editorialWarnings: [],
+            requestedModel: "gemini-3.5-flash-lite",
+            modelUsed: "gemini-3.5-flash-lite",
+            winningModel: "gemini-3.5-flash-lite",
+            fallbackOccurred: false,
+            source: "ai",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const res300 = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
+      assert.ok(
+        pass2Lengths.length >= 4 && pass2Lengths.length <= 6,
+        `300-paragraph doc on gemini-3.5-flash-lite must fit in <=6 Pass 2 batches (got ${pass2Lengths.length}: ${JSON.stringify(pass2Lengths)})`
+      );
+      assert.equal(Math.max(...pass2Lengths) <= 65, true, `Each -lite batch must be <=65 paragraphs; got ${JSON.stringify(pass2Lengths)}`);
+      assert.equal(res300.batchesCompleted, pass2Lengths.length);
+      assert.equal(res300.batchesTotal, pass2Lengths.length);
+      assert.ok(
+        pass2Starts[1] - pass2Starts[0] >= 1400,
+        `Large multi-batch doc (>4 batches) must pace >=1500ms between Pass 2 batches; got ${pass2Starts[1] - pass2Starts[0]}ms`
+      );
+
+      // Case B: All-models 429 Quota Wall on Batch 2 MUST immediately break remaining Pass 2 batches and keep documentMap
+      let wallPass2Calls = 0;
+      globalThis.fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.mode === "pass1-map") {
+          return new Response(
+            JSON.stringify({
+              documentMap: {
+                documentLanguage: "id",
+                coverRange: [0, 1],
+                frontMatterRange: [2, 3],
+                tocRange: [3, 3],
+                bab1StartIndex: 4,
+                bibliographyHeadingIndex: 299,
+                appendixHeadingIndex: null,
+                chapterIndices: [2, 3, 4, 299],
+                detectedProperNouns: [],
+              },
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        wallPass2Calls++;
+        if (wallPass2Calls === 1) {
+          return new Response(
+            JSON.stringify({
+              documentLanguage: "id",
+              detectedProperNouns: [],
+              bab1StartIndex: 4,
+              paragraphDecisions: [{ index: 4, role: "heading1" }],
+              editorialWarnings: [],
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: "AI_UPSTREAM_ERROR",
+            status: 429,
+            reason: "gemini-3.5-flash-lite: 429 (kuota)",
+            requestedModel: "gemini-3.5-flash-lite",
+            exhaustedModels: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"],
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const resQuotaWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
+      assert.equal(wallPass2Calls, 2, `429 Quota Wall must STOP loop immediately after failing batch (2 calls instead of ${pass2Lengths.length}); got ${wallPass2Calls}`);
+      assert.equal(resQuotaWall.source, "ai", "Quota wall with Pass 1 documentMap must preserve source='ai'");
+      assert.ok(resQuotaWall.documentMap, "Quota wall result must retain Pass 1 documentMap");
+      assert.equal(resQuotaWall.batchesCompleted, 1);
+      assert.equal(resQuotaWall.batchesTotal, pass2Lengths.length);
+
+      // Even 0/N Pass 2 batches completed must stay source='ai' when Pass 1 documentMap succeeded and apply EYD/structure
+      let zeroBatchPass2Calls = 0;
+      globalThis.fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.mode === "pass1-map") {
+          return new Response(
+            JSON.stringify({
+              documentMap: {
+                documentLanguage: "id",
+                coverRange: [0, 1],
+                frontMatterRange: [2, 3],
+                tocRange: [3, 3],
+                bab1StartIndex: 4,
+                bibliographyHeadingIndex: 299,
+                appendixHeadingIndex: null,
+                chapterIndices: [2, 3, 4, 299],
+                detectedProperNouns: [],
+              },
+              requestedModel: "gemini-3.5-flash-lite",
+              modelUsed: "gemini-3.5-flash-lite",
+              winningModel: "gemini-3.5-flash-lite",
+              fallbackOccurred: false,
+              source: "ai",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        zeroBatchPass2Calls++;
+        return new Response(
+          JSON.stringify({
+            error: "AI_UPSTREAM_ERROR",
+            status: 429,
+            reason: "gemini-3.5-flash-lite: 429 (kuota)",
+            exhaustedModels: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"],
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const resZeroWall = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
+      assert.equal(zeroBatchPass2Calls, 1, "0/N Quota Wall must immediately stop after Batch 1");
+      assert.equal(resZeroWall.source, "ai");
+      assert.ok(resZeroWall.documentMap);
+      let zeroWallStats = null;
+      await autoFixDocx(longFile, idSkripsiRule, {
+        mode: "ai",
+        aiAnalysis: resZeroWall,
+        onStats: (s) => {
+          zeroWallStats = s;
+        },
+      });
+      assert.ok((zeroWallStats?.headingStructureCount ?? 0) >= 3, "documentMap + rules must still format structure after 0/N quota stop");
+      assert.ok((zeroWallStats?.appliedItalicCount ?? 0) >= 2, "Curated Indonesian EYD must still italicize foreign terms after quota stop");
+    } finally {
+      globalThis.fetch = prevFetchLong;
+    }
+
+    // Case C: buildAiStatusPillSummary must NEVER show redundant 'fallback dari <same-model>'
+    const sameModel429Pill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "gemini-3.5-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      winningModel: "gemini-3.5-flash-lite",
+      fallbackOccurred: true,
+      fallbackReason: "gemini-3.5-flash-lite: 429 (kuota)",
+      batchesCompleted: 1,
+      batchesTotal: 5,
+      stats: {
+        headingStructureCount: 8,
+        pageBreakCount: 4,
+        numberingFixCount: 0,
+        typoFixedCount: 2,
+        foreignItalicCount: 5,
+        appliedItalicCount: 5,
+      },
+      editorialWarnings: [],
+    });
+    assert.equal(
+      sameModel429Pill.label.includes("fallback dari"),
+      false,
+      `Status badge must NEVER say 'fallback dari' when modelUsed === requestedModel; got: ${sameModel429Pill.label}`
+    );
+    assert.ok(
+      sameModel429Pill.label.includes("Mode AI Aktif (gemini-3.5-flash-lite · sebagian batch kena limit 429)"),
+      `Expected concise 429 partial label; got: ${sameModel429Pill.label}`
+    );
+    assert.ok(sameModel429Pill.label.includes("1/5 batch berhasil"));
+    assert.equal(sameModel429Pill.tone, "fallback");
+
+    const sameModel503Pill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "Gemini-3.5-Flash-Lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      fallbackOccurred: true,
+      fallbackReason: "gemini-3.5-flash-lite: 503 (padat)",
+      batchesCompleted: 2,
+      batchesTotal: 4,
+      stats: { headingStructureCount: 3, pageBreakCount: 2, numberingFixCount: 0 },
+      editorialWarnings: [],
+    });
+    assert.equal(sameModel503Pill.label.includes("fallback dari"), false);
+    assert.ok(sameModel503Pill.label.includes("sebagian batch server padat"));
+
+    const switchedModelPill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "gemini-3.7-flash",
+      modelUsed: "gemini-3.5-flash-lite",
+      winningModel: "gemini-3.5-flash-lite",
+      fallbackOccurred: true,
+      fallbackReason: "gemini-3.7-flash: 429 (kuota)",
+      batchesCompleted: 5,
+      batchesTotal: 5,
+      stats: { headingStructureCount: 4, pageBreakCount: 2, numberingFixCount: 0 },
+      editorialWarnings: [],
+    });
+    assert.ok(
+      switchedModelPill.label.includes("gemini-3.5-flash-lite · fallback dari gemini-3.7-flash: gemini-3.7-flash: 429 (kuota)"),
+      `Real model fallback must still explain 'fallback dari <requestedModel>'; got: ${switchedModelPill.label}`
+    );
+
+    // Case D: batchesCompleted === 0 MUST NOT say 'Mode AI Aktif (... sebagian batch kena limit 429)' or '0/N batch berhasil'
+    const zeroBatch429Pill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "gemini-3.5-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      winningModel: "gemini-3.5-flash-lite",
+      fallbackOccurred: true,
+      fallbackReason: "gemini-3.5-flash-lite: 429 (kuota)",
+      batchesCompleted: 0,
+      batchesTotal: 5,
+      stats: {
+        headingStructureCount: 8,
+        pageBreakCount: 4,
+        numberingFixCount: 0,
+        typoFixedCount: 0,
+        foreignItalicCount: 7,
+        appliedItalicCount: 7,
+      },
+      editorialWarnings: [],
+    });
+    assert.equal(zeroBatch429Pill.tone, "fallback");
+    assert.ok(
+      zeroBatch429Pill.label.includes("Kuota AI habis (429) · diproses dengan aturan lokal & EYD"),
+      `0/N quota pill must show honest 429 notice; got: ${zeroBatch429Pill.label}`
+    );
+    assert.equal(zeroBatch429Pill.label.includes("Mode AI Aktif"), false);
+    assert.equal(zeroBatch429Pill.label.includes("sebagian batch kena limit 429"), false);
+    assert.equal(zeroBatch429Pill.label.includes("0/5 batch berhasil"), false);
+    assert.ok(zeroBatch429Pill.label.includes("8 heading/struktur · 4 page-break · 0 typo diperbaiki · 7 istilah asing EYD"));
+
+    // 'sebagian batch kena limit 429' only appears when 0 < batchesCompleted < batchesTotal
+    const completedWithReasonPill = buildAiStatusPillSummary({
+      source: "ai",
+      requestedModel: "gemini-3.5-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
+      fallbackOccurred: false,
+      fallbackReason: "gemini-3.5-flash-lite: 429 (kuota)",
+      batchesCompleted: 5,
+      batchesTotal: 5,
+      stats: { headingStructureCount: 4, pageBreakCount: 2, numberingFixCount: 0 },
+      editorialWarnings: [],
+    });
+    assert.equal(
+      completedWithReasonPill.label.includes("sebagian batch kena limit 429"),
+      false,
+      "Must NEVER show 'sebagian batch kena limit 429' when all batches completed"
+    );
+
+    // Case E: Multi-API-Key Rotation (GEMINI_API_KEYS + GEMINI_API_KEY dedup, 429 failover -> Key #2 on -lite, secret redaction)
+    const prevKeyEnv = process.env.GEMINI_API_KEY;
+    const prevKeysEnv = process.env.GEMINI_API_KEYS;
+    const prevModelEnv = process.env.GEMINI_MODEL;
+    const prevFetchKeys = globalThis.fetch;
+    try {
+      process.env.GEMINI_API_KEYS = "AIzaTestSecretKeyOne11111, AIzaTestSecretKeyTwo22222 ";
+      process.env.GEMINI_API_KEY = "AIzaTestSecretKeyOne11111"; // Duplicate must dedupe
+      delete process.env.GEMINI_MODEL;
+
+      const rotationCalls = [];
+      globalThis.fetch = async (url, init) => {
+        const keyUsed = init?.headers?.["x-goog-api-key"] ?? init?.headers?.get?.("x-goog-api-key") ?? "";
+        rotationCalls.push({ url: String(url), keyUsed });
+        if (keyUsed === "AIzaTestSecretKeyOne11111") {
+          return new Response(
+            JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "429 on key one" } }),
+            { status: 429 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        bab1StartIndex: null,
+                        paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const resMultiKeyLite = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.1" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Paragraf uji rotasi API key.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(resMultiKeyLite.status, 200);
+      assert.equal(rotationCalls.length, 2, `Expected immediate failover from Key #1 to Key #2 (2 calls), got ${JSON.stringify(rotationCalls)}`);
+      assert.equal(rotationCalls[0].keyUsed, "AIzaTestSecretKeyOne11111");
+      assert.equal(rotationCalls[1].keyUsed, "AIzaTestSecretKeyTwo22222");
+      assert.ok(rotationCalls[1].url.includes("gemini-3.5-flash-lite"));
+      const jsonMultiKeyLite = await resMultiKeyLite.json();
+      assert.equal(jsonMultiKeyLite.activeKeyIndex, 1);
+      assert.equal(jsonMultiKeyLite.fallbackOccurred, false);
+      const rawMultiKeyLite = JSON.stringify(jsonMultiKeyLite);
+      assert.equal(rawMultiKeyLite.includes("AIzaTestSecretKey"), false, "API keys must NEVER be exposed in response JSON");
+
+      // Non-lite 3.7-flash hitting 429 on Key #1 rotates to Key #2 AND retries on gemini-3.5-flash-lite
+      process.env.GEMINI_MODEL = "gemini-3.7-flash";
+      const nonLiteRotateCalls = [];
+      globalThis.fetch = async (url, init) => {
+        const keyUsed = init?.headers?.["x-goog-api-key"] ?? "";
+        nonLiteRotateCalls.push({ url: String(url), keyUsed });
+        if (String(url).includes("gemini-3.7-flash") && keyUsed === "AIzaTestSecretKeyOne11111") {
+          return new Response(
+            JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota hit for AIzaTestSecretKeyOne11111" } }),
+            { status: 429 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        coverRange: null,
+                        frontMatterRange: null,
+                        tocRange: null,
+                        bab1StartIndex: 0,
+                        bibliographyHeadingIndex: null,
+                        appendixHeadingIndex: null,
+                        chapterIndices: [0],
+                        detectedProperNouns: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const resNonLiteRotate = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.2" },
+          body: JSON.stringify({
+            mode: "pass1-map",
+            paragraphs: [{ index: 0, text: "BAB I PENDAHULUAN", localRole: "heading1" }],
+          }),
+        })
+      );
+      assert.equal(resNonLiteRotate.status, 200);
+      assert.equal(nonLiteRotateCalls.length, 2);
+      assert.ok(nonLiteRotateCalls[0].url.includes("gemini-3.7-flash"));
+      assert.equal(nonLiteRotateCalls[0].keyUsed, "AIzaTestSecretKeyOne11111");
+      assert.ok(nonLiteRotateCalls[1].url.includes("gemini-3.5-flash-lite"), "Non-lite 429 must rotate key and retry on gemini-3.5-flash-lite");
+      assert.equal(nonLiteRotateCalls[1].keyUsed, "AIzaTestSecretKeyTwo22222");
+      const jsonNonLiteRotate = await resNonLiteRotate.json();
+      assert.equal(jsonNonLiteRotate.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonNonLiteRotate.activeKeyIndex, 1);
+
+      // All keys failing 429 must never leak key material even if upstream error echoes key
+      delete process.env.GEMINI_MODEL;
+      globalThis.fetch = async (_url, init) => {
+        const keyUsed = init?.headers?.["x-goog-api-key"] ?? "";
+        return new Response(
+          JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: `Limit exceeded for key ${keyUsed}` } }),
+          { status: 429 }
+        );
+      };
+      const resAllKeys429 = await aiAnalyzePost(
+        new Request("http://localhost/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.3" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Paragraf uji semua key habis.", localRole: "body" }],
+          }),
+        })
+      );
+      assert.equal(resAllKeys429.status, 429);
+      const rawAllKeys429 = JSON.stringify(await resAllKeys429.json());
+      assert.equal(rawAllKeys429.includes("AIzaTestSecretKey"), false, "429 error response must never expose API key values");
+    } finally {
+      globalThis.fetch = prevFetchKeys;
+      if (prevKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKeyEnv;
+      if (prevKeysEnv === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevKeysEnv;
+      if (prevModelEnv === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prevModelEnv;
+    }
+  }
 }
 
 main().catch((err) => {
