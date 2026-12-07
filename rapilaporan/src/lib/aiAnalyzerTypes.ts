@@ -1,3 +1,5 @@
+import type { FormatRule } from "../types/format";
+
 export type AiBlueprintRole =
   | "cover"
   | "front_matter_title"
@@ -23,9 +25,55 @@ export interface AiParagraphInput {
   index: number;
   text: string;
   localRole: string;
+  styleId?: string | null;
   styleName?: string;
   isBold?: boolean;
   isCentered?: boolean;
+  prevHasPageBreak?: boolean;
+  hasSectPr?: boolean;
+  isLandscape?: boolean;
+  inTable?: boolean;
+  hasProtectedMedia?: boolean;
+}
+
+export interface AiActiveRulesSummary {
+  presetName: string;
+  fontFamily: string;
+  bodySizePt: number;
+  lineSpacing: number;
+  spaceAfterPt: number;
+  heading1Align: "center" | "left";
+  heading1SizePt: number;
+  useRomanFrontMatter: boolean;
+  customTemplateActive: boolean;
+}
+
+export type AiDocumentRange = [number, number] | null;
+
+export interface AiDocumentMap {
+  documentLanguage: "id" | "en" | "mixed";
+  coverRange: AiDocumentRange;
+  frontMatterRange: AiDocumentRange;
+  tocRange: AiDocumentRange;
+  bab1StartIndex: number | null;
+  bibliographyHeadingIndex: number | null;
+  appendixHeadingIndex: number | null;
+  chapterIndices: number[];
+  detectedProperNouns: string[];
+}
+
+export type AiEditorialCategory =
+  | "draft_note"
+  | "placeholder"
+  | "typo"
+  | "consistency";
+
+export interface AiEditorialWarning {
+  index: number;
+  category: AiEditorialCategory;
+  snippet: string;
+  issue: string;
+  suggestion?: string;
 }
 
 export interface AiParagraphItalicDecision {
@@ -52,15 +100,18 @@ export interface AiDocumentAnalysis {
   bab1StartIndex: number | null;
   paragraphDecisions: AiParagraphItalicDecision[];
   roleSuggestions: AiRoleSuggestion[];
+  documentMap?: AiDocumentMap;
+  editorialWarnings?: AiEditorialWarning[];
   source: "ai" | "fallback-local";
   modelUsed?: string;
+  fallbackOccurred?: boolean;
   warning?: string;
   fallbackReason?: string;
 }
 
 export type SanitizedAiRawResponse = Omit<
   AiDocumentAnalysis,
-  "source" | "modelUsed" | "warning" | "fallbackReason"
+  "source" | "modelUsed" | "warning" | "fallbackReason" | "fallbackOccurred" | "documentMap"
 >;
 
 const VALID_DOC_LANGUAGES = new Set(["id", "en", "mixed"]);
@@ -98,6 +149,166 @@ const VALID_SUGGESTED_ROLES = new Set([
   "caption",
 ]);
 const VALID_CONFIDENCES = new Set(["high", "medium"]);
+const VALID_EDITORIAL_CATEGORIES = new Set<AiEditorialCategory>([
+  "draft_note",
+  "placeholder",
+  "typo",
+  "consistency",
+]);
+
+export function buildAiActiveRulesSummary(
+  rule?: FormatRule | null
+): AiActiveRulesSummary | undefined {
+  if (!rule) return undefined;
+  return {
+    presetName: rule.name,
+    fontFamily: rule.fontFamily,
+    bodySizePt: rule.fontSizePt,
+    lineSpacing: rule.lineSpacing,
+    spaceAfterPt: rule.spaceAfterPt,
+    heading1Align: rule.headings.h1Center ? "center" : "left",
+    heading1SizePt: rule.headings.h1Pt,
+    useRomanFrontMatter: Boolean(rule.pageNumbering?.frontMatterRoman),
+    customTemplateActive: Boolean(
+      rule.id.startsWith("custom-template-") ||
+        rule.badge === "Dari Template" ||
+        rule.id === "custom"
+    ),
+  };
+}
+
+export function dedupeEditorialWarnings(
+  warnings: AiEditorialWarning[]
+): AiEditorialWarning[] {
+  const seen = new Set<string>();
+  const out: AiEditorialWarning[] = [];
+  for (const w of warnings) {
+    if (!w || typeof w !== "object") continue;
+    if (
+      typeof w.index !== "number" ||
+      !Number.isInteger(w.index) ||
+      w.index < 0 ||
+      !VALID_EDITORIAL_CATEGORIES.has(w.category)
+    ) {
+      continue;
+    }
+    const snippet = typeof w.snippet === "string"
+      ? w.snippet.replace(/\s+/g, " ").trim().slice(0, 140)
+      : "";
+    const issue = typeof w.issue === "string"
+      ? w.issue.replace(/\s+/g, " ").trim().slice(0, 240)
+      : "";
+    if (!snippet || !issue) continue;
+    const suggestion =
+      typeof w.suggestion === "string"
+        ? w.suggestion.replace(/\s+/g, " ").trim().slice(0, 200)
+        : "";
+    const dedupeKey = `${w.index}:${w.category}:${snippet.toLowerCase().slice(0, 48)}:${issue.toLowerCase().slice(0, 60)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({
+      index: w.index,
+      category: w.category,
+      snippet,
+      issue,
+      ...(suggestion ? { suggestion } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeOptionalIndex(
+  raw: unknown,
+  allowedIndices?: Set<number>
+): number | null {
+  if (
+    typeof raw !== "number" ||
+    !Number.isInteger(raw) ||
+    raw < 0 ||
+    (allowedIndices && !allowedIndices.has(raw))
+  ) {
+    return null;
+  }
+  return raw;
+}
+
+function sanitizeDocumentRange(
+  raw: unknown,
+  maxAllowedIndex?: number
+): AiDocumentRange {
+  if (!Array.isArray(raw) || raw.length !== 2) return null;
+  const [start, end] = raw;
+  if (
+    typeof start !== "number" ||
+    typeof end !== "number" ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    end < start
+  ) {
+    return null;
+  }
+  if (maxAllowedIndex !== undefined && end > maxAllowedIndex) {
+    return null;
+  }
+  return [start, end];
+}
+
+export function sanitizeRawAiDocumentMap(
+  raw: unknown,
+  allowedIndices?: Set<number>,
+  maxAllowedIndex?: number
+): AiDocumentMap {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const rawLang =
+    typeof obj.documentLanguage === "string"
+      ? obj.documentLanguage.trim().toLowerCase()
+      : "id";
+  const documentLanguage: AiDocumentMap["documentLanguage"] =
+    VALID_DOC_LANGUAGES.has(rawLang)
+      ? (rawLang as AiDocumentMap["documentLanguage"])
+      : "id";
+
+  let inferredMax = maxAllowedIndex;
+  if (inferredMax === undefined && allowedIndices && allowedIndices.size > 0) {
+    inferredMax = -1;
+    for (const idx of allowedIndices) {
+      if (idx > inferredMax) inferredMax = idx;
+    }
+  }
+
+  const chapterIndices: number[] = [];
+  if (Array.isArray(obj.chapterIndices)) {
+    const seen = new Set<number>();
+    for (const item of obj.chapterIndices) {
+      const valid = sanitizeOptionalIndex(item, allowedIndices);
+      if (valid !== null && !seen.has(valid)) {
+        seen.add(valid);
+        chapterIndices.push(valid);
+      }
+    }
+    chapterIndices.sort((a, b) => a - b);
+  }
+
+  return {
+    documentLanguage,
+    coverRange: sanitizeDocumentRange(obj.coverRange, inferredMax),
+    frontMatterRange: sanitizeDocumentRange(obj.frontMatterRange, inferredMax),
+    tocRange: sanitizeDocumentRange(obj.tocRange, inferredMax),
+    bab1StartIndex: sanitizeOptionalIndex(obj.bab1StartIndex, allowedIndices),
+    bibliographyHeadingIndex: sanitizeOptionalIndex(
+      obj.bibliographyHeadingIndex,
+      allowedIndices
+    ),
+    appendixHeadingIndex: sanitizeOptionalIndex(
+      obj.appendixHeadingIndex,
+      allowedIndices
+    ),
+    chapterIndices,
+    detectedProperNouns: cleanStringArray(obj.detectedProperNouns, 120, 120),
+  };
+}
 
 /**
  * Mengizinkan AI melakukan perbaikan spasi mekanis pada penomoran/judul (mis. "BAB IITINJAUAN" -> "BAB II TINJAUAN",
@@ -263,11 +474,48 @@ export function sanitizeRawAiResponse(
     }
   }
 
+  const rawEditorialWarnings: AiEditorialWarning[] = [];
+  if (Array.isArray(obj.editorialWarnings)) {
+    for (const entry of obj.editorialWarnings) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const index = rec.index;
+      if (
+        typeof index !== "number" ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        (allowedIndices && !allowedIndices.has(index))
+      ) {
+        continue;
+      }
+      const rawCat =
+        typeof rec.category === "string" ? rec.category.trim() : "";
+      if (!VALID_EDITORIAL_CATEGORIES.has(rawCat as AiEditorialCategory)) {
+        continue;
+      }
+      const snippet =
+        typeof rec.snippet === "string" ? rec.snippet.trim() : "";
+      const issue = typeof rec.issue === "string" ? rec.issue.trim() : "";
+      if (!snippet || !issue) continue;
+      const suggestion =
+        typeof rec.suggestion === "string" ? rec.suggestion.trim() : "";
+      rawEditorialWarnings.push({
+        index,
+        category: rawCat as AiEditorialCategory,
+        snippet,
+        issue,
+        ...(suggestion ? { suggestion } : {}),
+      });
+    }
+  }
+  const editorialWarnings = dedupeEditorialWarnings(rawEditorialWarnings);
+
   return {
     documentLanguage,
     detectedProperNouns,
     bab1StartIndex,
     paragraphDecisions,
     roleSuggestions,
+    ...(editorialWarnings.length > 0 ? { editorialWarnings } : {}),
   };
 }

@@ -1,55 +1,164 @@
 import { NextResponse } from "next/server";
 import {
+  sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
+  type AiActiveRulesSummary,
+  type AiDocumentMap,
   type AiParagraphInput,
 } from "@/lib/aiAnalyzerTypes";
 
 export const maxDuration = 60;
 
 const MAX_PARAGRAPHS = 80;
+const MAX_OUTLINE_PARAGRAPHS = 180;
 const MAX_TOTAL_CHARS = 25_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 20;
+const RATE_LIMIT_MAX_REQUESTS = 30;
 
 const ipRequestLog = new Map<string, number[]>();
 
-const SYSTEM_INSTRUCTION = `You are a senior Indonesian academic & international manuscript structural editor (PUEBI / EYD V + APA/IEEE/Kampus layout architect).
+const PASS1_SYSTEM_INSTRUCTION = `You are a senior Indonesian academic & international manuscript structural architect (PUEBI / EYD V + APA/IEEE/Kampus layout expert).
 
-Analyze ONLY the plain-text paragraphs and formatting cues ("styleName", "isBold", "isCentered", "localRole") provided in JSON, and return strict JSON following the schema.
+Your task in PASS 1 is to inspect a compact structural outline of an ENTIRE manuscript ("outline" array with index, text, localRole, styleId, isBold, isCentered, prevHasPageBreak, hasSectPr, isLandscape) along with "activeRules", and return a clean global Document Map JSON.
 
-1. Classify "documentLanguage":
-   - "en": Predominantly English manuscript (return empty "italicTerms" for all paragraphs, but still analyze structural "role", "pageBreakBefore", "alignment", "numberingFix", and "bab1StartIndex").
-   - "id" or "mixed": Indonesian academic document (or Indonesian body with foreign terms).
+Rules for Document Map JSON:
+1. "documentLanguage": "id" (Indonesian or Indonesian with foreign technical terms), "en" (predominantly English manuscript), or "mixed".
+2. "coverRange": [startIndex, endIndex] or null.
+   - MUST start from the first title/cover line and end on the VERY LAST trailing cover line (including institution, faculty, study program, city, and year such as "Tahun 2025", "2025", "Yogyakarta") immediately BEFORE front matter (LEMBAR PENGESAHAN / PERNYATAAN / KATA PENGANTAR / ABSTRAK / DAFTAR ISI).
+   - Never exclude trailing cover institution/city/year lines from coverRange.
+3. "frontMatterRange": [startIndex, endIndex] or null.
+   - Spans from the first front-matter page after cover through the end of front matter right BEFORE main body (BAB I / Chapter I).
+4. "tocRange": [startIndex, endIndex] or null.
+   - Covers DAFTAR ISI, DAFTAR TABEL, DAFTAR GAMBAR, DAFTAR LAMPIRAN and their table-of-contents lines.
+5. "bab1StartIndex": exact integer index where main body starts (BAB I / BAB 1 / Chapter 1 / 1. Introduction), or null.
+6. "bibliographyHeadingIndex": exact integer index of standalone "DAFTAR PUSTAKA" / "REFERENSI" / "BIBLIOGRAPHY" heading, or null.
+7. "appendixHeadingIndex": exact integer index of standalone "LAMPIRAN" / "APPENDIX" heading, or null.
+8. "chapterIndices": sorted array of all major section / chapter heading indices (ABSTRAK, INTISARI, DAFTAR ISI, BAB I..V, DAFTAR PUSTAKA, LAMPIRAN).
+9. "detectedProperNouns": ALL company/organization/institution/hospital/agency names, software/product/brand names, personal names, and ALL-CAPS acronyms discovered across the outline. These MUST NEVER be italicized.`;
 
-2. Detect "bab1StartIndex":
-   - Return the exact integer "index" of the paragraph where BAB I / Chapter I / main Arabic-numbered body begins (or null if this batch has no BAB I start).
+const PASS1_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  required: [
+    "documentLanguage",
+    "coverRange",
+    "frontMatterRange",
+    "tocRange",
+    "bab1StartIndex",
+    "bibliographyHeadingIndex",
+    "appendixHeadingIndex",
+    "chapterIndices",
+    "detectedProperNouns",
+  ],
+  properties: {
+    documentLanguage: {
+      type: "STRING",
+      enum: ["id", "en", "mixed"],
+    },
+    coverRange: {
+      type: "ARRAY",
+      nullable: true,
+      items: { type: "INTEGER" },
+    },
+    frontMatterRange: {
+      type: "ARRAY",
+      nullable: true,
+      items: { type: "INTEGER" },
+    },
+    tocRange: {
+      type: "ARRAY",
+      nullable: true,
+      items: { type: "INTEGER" },
+    },
+    bab1StartIndex: {
+      type: "INTEGER",
+      nullable: true,
+    },
+    bibliographyHeadingIndex: {
+      type: "INTEGER",
+      nullable: true,
+    },
+    appendixHeadingIndex: {
+      type: "INTEGER",
+      nullable: true,
+    },
+    chapterIndices: {
+      type: "ARRAY",
+      items: { type: "INTEGER" },
+    },
+    detectedProperNouns: {
+      type: "ARRAY",
+      items: { type: "STRING" },
+    },
+  },
+} as const;
 
-3. Populate "detectedProperNouns" with ALL company names, stores, universities, organizations, software/product/brand names, personal names, and ALL-CAPS acronyms discovered in the batch. These MUST NEVER be italicized.
+const PASS2_SYSTEM_INSTRUCTION = `You are a senior Indonesian academic & international manuscript structural + EYD V copy editor.
 
-4. Emit items in "paragraphDecisions" matching exact "index" for every paragraph needing structural or EYD guidance:
-   - "role": Choose from "cover", "front_matter_title", "front_matter_body", "toc", "heading1", "heading2", "heading3", "heading4", "body", "list_item", "caption_table", "caption_figure", "table_source", "bibliography", "quote", "code", "skip".
-     * Keep trailing cover lines (institution, faculty, city/year like "Tahun 2025") as "cover".
-     * Standalone section headings ("KATA PENGANTAR", "ABSTRAK", "ABSTRACT", "DAFTAR ISI", "DAFTAR TABEL", "DAFTAR GAMBAR") MUST use "front_matter_title". Standalone "DAFTAR PUSTAKA", "REFERENSI", "BIBLIOGRAPHY", "LAMPIRAN" MUST ALWAYS use "heading1" — NEVER mark those standalone headings as "bibliography" or "body". Only reference entries AFTER "DAFTAR PUSTAKA" get "role": "bibliography".
-   - "pageBreakBefore": true ONLY for major top-level section starts (front_matter_title like KATA PENGANTAR / ABSTRAK / DAFTAR ISI, BAB I..BAB V / heading1 chapters, DAFTAR PUSTAKA, LAMPIRAN); false otherwise. Never break cover paragraphs.
-   - "alignment": "left", "center", "right", "justify", or "keep".
-     * ALWAYS return "alignment": "center" (or "keep") for "cover", "front_matter_title", and "heading1" (chapters/major section titles like BAB I, DAFTAR ISI, DAFTAR PUSTAKA, LAMPIRAN) — NEVER return "left" for them.
-   - "numberingFix": ONLY provide when a heading or numbered label has broken mechanical spacing/punctuation (e.g. "BAB IITINJAUAN PUSTAKA" -> "BAB II TINJAUAN PUSTAKA", "1.1Latar Belakang" -> "1.1 Latar Belakang", "1.2.  Tujuan" -> "1.2 Tujuan"). NEVER rewrite, translate, or alter the user's words! Omit or keep empty if spacing is already clean.
-   - "italicTerms": Genuine unassimilated foreign terms/phrases (English, Latin, Arabic transliterations, medical/legal/accounting/engineering/IT phrases) that MUST be italicized under EYD/PUEBI.
-     * ALWAYS capture consecutive multi-word foreign phrases as a single full phrase (e.g., "dashboard monitoring", "machine learning", "raw data", "Gantt chart", "user interface", "supply chain") rather than dropping trailing words or splitting adjacent words.
-     * ALWAYS include standalone technical English nouns when written inside Indonesian sentences (e.g., "tools", "rule", "framework", "outline", "script", "coding", "equation", "textbox", "e-book", "e-journal", "e-proceeding", and hyphenated English compounds).
-     * NEVER italicize standard Indonesian or KBBI words ("tanggal", "motto", "pendamping", "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain", "modal").
-     * NEVER include proper nouns, ALL-CAPS acronyms, URLs, filenames, snake_case/camelCase, or author names in citations (ONLY "et al." may be italicized inside citations).
-   - "excludeTerms": Words in that paragraph that look foreign or are homonyms but MUST stay upright in context (e.g. "modal" in "investasi modal").`;
+You receive:
+- "paragraphs": batch of paragraphs with XML metadata ("index", "text", "localRole", "styleId", "styleName", "isBold", "isCentered", "prevHasPageBreak", "hasSectPr", "isLandscape", "inTable", "hasProtectedMedia")
+- Optional global "documentMap" from Pass 1 (coverRange, frontMatterRange, tocRange, bab1StartIndex, bibliographyHeadingIndex, appendixHeadingIndex, chapterIndices)
+- Optional "activeRules" (presetName, heading1Align, heading1SizePt, fontFamily, bodySizePt, lineSpacing, spaceAfterPt, useRomanFrontMatter, customTemplateActive)
 
-const RESPONSE_SCHEMA = {
+Return STRICT JSON matching the schema.
+
+CORE RULES:
+1. "documentLanguage":
+   - "en": Predominantly English manuscript -> leave "italicTerms" empty for all paragraphs, while still validating structure ("role", "pageBreakBefore", "alignment", "numberingFix", "bab1StartIndex") and "editorialWarnings".
+   - "id" or "mixed": Indonesian manuscript (apply Indonesian EYD V foreign-term rules).
+2. "bab1StartIndex": exact integer index if BAB I / BAB 1 starts in this batch (else match documentMap or null).
+3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms. NEVER italicize them.
+4. "paragraphDecisions" structural rules:
+   - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
+   - Keep trailing cover lines (institution, city, "Tahun 2025") as "role": "cover".
+   - Standalone major front-matter headings ("KATA PENGANTAR", "LEMBAR PENGESAHAN", "PERNYATAAN KEASLIAN", "ABSTRAK", "ABSTRACT", "INTISARI", "DAFTAR ISI", "DAFTAR TABEL", "DAFTAR GAMBAR") MUST use "role": "front_matter_title".
+   - Standalone "DAFTAR PUSTAKA", "REFERENSI", "BIBLIOGRAPHY", "LAMPIRAN", and "BAB I..V" MUST ALWAYS use "role": "heading1" (NEVER mark them as "bibliography" or "body"!). Only reference entries AFTER bibliographyHeadingIndex get "role": "bibliography".
+   - Respect "activeRules.heading1Align": for "cover", "front_matter_title", and "heading1", use alignment matching activeRules.heading1Align ("center" for centered presets, or "keep") — NEVER left-align centered BAB / DAFTAR ISI / DAFTAR PUSTAKA titles.
+   - "numberingFix": ONLY repair broken mechanical spacing around numbering/chapter prefixes (e.g., "BAB IITINJAUAN" -> "BAB II TINJAUAN", "1.1Latar" -> "1.1 Latar", "1.2.  Tujuan" -> "1.2 Tujuan"). NEVER rewrite, paraphrase, or correct user prose typos in numberingFix!
+5. EYD V "italicTerms" & "excludeTerms" rules (for "id" / "mixed"):
+   - Capture multi-word foreign phrases as a single full phrase; never split or drop trailing words.
+   - Always include standalone technical English nouns inside Indonesian sentences.
+   - NEVER italicize Indonesian/KBBI words ("tanggal", "motto", "pendamping", "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling", "label", "kluster", "ritel", "diskon", "promosi", "survei", "audit", "algoritma", "implementasi", "evaluasi", "validasi", "normalisasi", "aplikasi", "web", "admin", "stok", "desain", "modal").
+   - NEVER italicize URLs, filenames, snake_case/camelCase code identifiers, proper nouns, ALL-CAPS acronyms, or author names in citations (ONLY "et al." may be italicized inside citations).
+   - Skip italicizing inside cover, pengesahan, pernyataan keaslian, motto, kata pengantar, TOC, and bibliography lists unless explicitly "et al.".
+6. "editorialWarnings" (READ-ONLY editorial review — NEVER modify user prose automatically!):
+   - Flag concrete issues spotted in paragraphs:
+     * "draft_note": leftover draft notes, TODOs, author notes (e.g., "catatan: cek lagi", "TODO", "revisi dosen").
+     * "placeholder": unfilled templates/markers (e.g., "[ISI DATA DISINI]", "XXX", "Nama Mahasiswa", "202X").
+     * "typo": clear typos in prose (e.g., "belumm", "yanggg", "penelitiian") with short correction in "suggestion".
+     * "consistency": citation/numbering/terminology mismatches with "documentMap" or surrounding paragraphs (e.g., broken chapter sequence, "(Anonim, 202X)" or obvious mismatch).
+   - Keep "snippet" short (<= 100 chars exact substring from text) and only report genuine high-signal findings (omit nitpicks).
+
+FEW-SHOT EXAMPLES:
+- Example 1 (Multi-word foreign phrases):
+  Text: "Sistem menampilkan dashboard monitoring berbasis machine learning untuk mengolah raw data dan jadwal Gantt chart pada user interface."
+  -> italicTerms: ["dashboard monitoring", "machine learning", "raw data", "Gantt chart", "user interface"]
+- Example 2 (Standalone technical English nouns & hyphenated compounds):
+  Text: "Penulis menggunakan tools dan framework sesuai rule pada outline, termasuk script, coding, equation, textbox, e-book, e-journal, dan e-proceeding."
+  -> italicTerms: ["tools", "framework", "rule", "outline", "script", "coding", "equation", "textbox", "e-book", "e-journal", "e-proceeding"]
+- Example 3 (Protected standalone headings vs bibliography items & double break prevention):
+  Input: { index: 45, text: "DAFTAR PUSTAKA", prevHasPageBreak: true }, { index: 46, text: "Brown, A. et al. (2021). Analytics Review." }, { index: 80, text: "LAMPIRAN", prevHasPageBreak: false }
+  -> { index: 45, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] }, { index: 46, role: "bibliography", pageBreakBefore: false, italicTerms: ["et al."] }, { index: 80, role: "heading1", pageBreakBefore: true, alignment: "center", italicTerms: [] }
+- Example 4 (Proper nouns, acronyms, KBBI trap safelist, excludeTerms):
+  Text: "Pada tanggal 10 Januari, PT Nusantara Smart Logistics mengevaluasi pelanggan dengan investasi modal, kluster ritel, normalisasi label, dan aplikasi web."
+  -> detectedProperNouns: ["PT Nusantara Smart Logistics"], decision: { excludeTerms: ["modal"], italicTerms: [] }
+- Example 5 (Editorial warnings — report only, never auto-rewrite):
+  Text: "Catatan penulis: cek angka ini [ISI DATA DISINI] karena hasil belumm final."
+  -> numberingFix omitted, editorialWarnings: [
+       { index, category: "draft_note", snippet: "Catatan penulis: cek angka ini", issue: "Catatan draf pribadi masih tertinggal di paragraf", suggestion: "Hapus catatan internal sebelum naskah dikumpulkan" },
+       { index, category: "placeholder", snippet: "[ISI DATA DISINI]", issue: "Placeholder naskah belum diganti data aktual", suggestion: "Ganti dengan nilai hasil penelitian" },
+       { index, category: "typo", snippet: "hasil belumm final", issue: "Salah ketik kata 'belumm'", suggestion: "belum" }
+     ]`;
+
+const PASS2_RESPONSE_SCHEMA = {
   type: "OBJECT",
   required: [
     "documentLanguage",
     "detectedProperNouns",
     "bab1StartIndex",
     "paragraphDecisions",
+    "editorialWarnings",
   ],
   properties: {
     documentLanguage: {
@@ -104,8 +213,27 @@ const RESPONSE_SCHEMA = {
         },
       },
     },
+    editorialWarnings: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        required: ["index", "category", "snippet", "issue"],
+        properties: {
+          index: { type: "INTEGER" },
+          category: {
+            type: "STRING",
+            enum: ["draft_note", "placeholder", "typo", "consistency"],
+          },
+          snippet: { type: "STRING" },
+          issue: { type: "STRING" },
+          suggestion: { type: "STRING" },
+        },
+      },
+    },
   },
 } as const;
+
+const RETRYABLE_UPSTREAM_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
 
 function getClientIp(req: Request): string {
   const fwd = req.headers.get("x-forwarded-for");
@@ -134,6 +262,156 @@ function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number 
   history.push(now);
   ipRequestLog.set(ip, history);
   return { allowed: true };
+}
+
+function sanitizeActiveRules(raw: unknown): AiActiveRulesSummary | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const presetName =
+    typeof obj.presetName === "string" && obj.presetName.trim()
+      ? obj.presetName.trim().slice(0, 80)
+      : "Standar";
+  const fontFamily =
+    typeof obj.fontFamily === "string" && obj.fontFamily.trim()
+      ? obj.fontFamily.trim().slice(0, 60)
+      : "Times New Roman";
+  const bodySizePt =
+    typeof obj.bodySizePt === "number" && Number.isFinite(obj.bodySizePt)
+      ? obj.bodySizePt
+      : 12;
+  const lineSpacing =
+    typeof obj.lineSpacing === "number" && Number.isFinite(obj.lineSpacing)
+      ? obj.lineSpacing
+      : 1.5;
+  const spaceAfterPt =
+    typeof obj.spaceAfterPt === "number" && Number.isFinite(obj.spaceAfterPt)
+      ? obj.spaceAfterPt
+      : 0;
+  const heading1Align =
+    obj.heading1Align === "left" ? "left" : "center";
+  const heading1SizePt =
+    typeof obj.heading1SizePt === "number" && Number.isFinite(obj.heading1SizePt)
+      ? obj.heading1SizePt
+      : 14;
+  return {
+    presetName,
+    fontFamily,
+    bodySizePt,
+    lineSpacing,
+    spaceAfterPt,
+    heading1Align,
+    heading1SizePt,
+    useRomanFrontMatter: Boolean(obj.useRomanFrontMatter),
+    customTemplateActive: Boolean(obj.customTemplateActive),
+  };
+}
+
+function parseParagraphInputs(
+  rawList: unknown[],
+  maxItems: number,
+  maxItemChars: number
+):
+  | {
+      ok: true;
+      paragraphs: AiParagraphInput[];
+      allowedIndices: Set<number>;
+      originalTextByIndex: Map<number, string>;
+    }
+  | { ok: false; status: number; error: string; reason: string } {
+  if (rawList.length > maxItems) {
+    return {
+      ok: false,
+      status: 413,
+      error: "TOO_MANY_PARAGRAPHS",
+      reason: "Jumlah paragraf melebihi batas (413)",
+    };
+  }
+
+  let totalChars = 0;
+  const paragraphs: AiParagraphInput[] = [];
+  const allowedIndices = new Set<number>();
+  const originalTextByIndex = new Map<number, string>();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") {
+      return {
+        ok: false,
+        status: 400,
+        error: "INVALID_PARAGRAPHS",
+        reason: "Item paragraf tidak valid (400)",
+      };
+    }
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.index !== "number" ||
+      !Number.isInteger(rec.index) ||
+      rec.index < 0 ||
+      typeof rec.text !== "string"
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: "INVALID_PARAGRAPHS",
+        reason: "Struktur paragraf tidak valid (400)",
+      };
+    }
+    if (rec.text.length > maxItemChars) {
+      return {
+        ok: false,
+        status: 413,
+        error: "PARAGRAPH_TOO_LONG",
+        reason: "Panjang paragraf melebihi batas (413)",
+      };
+    }
+    totalChars += rec.text.length;
+    if (totalChars > MAX_TOTAL_CHARS) {
+      return {
+        ok: false,
+        status: 413,
+        error: "PAYLOAD_TOO_LARGE",
+        reason: "Total karakter melebihi batas (413)",
+      };
+    }
+
+    const text = rec.text.trim();
+    if (!text) continue;
+
+    const localRole =
+      typeof rec.localRole === "string" && rec.localRole.trim()
+        ? rec.localRole.trim().slice(0, 32)
+        : "body";
+    const styleId =
+      typeof rec.styleId === "string" && rec.styleId.trim()
+        ? rec.styleId.trim().slice(0, 48)
+        : undefined;
+    const styleName =
+      typeof rec.styleName === "string" && rec.styleName.trim()
+        ? rec.styleName.trim().slice(0, 48)
+        : undefined;
+
+    paragraphs.push({
+      index: rec.index,
+      text,
+      localRole,
+      ...(styleId ? { styleId } : {}),
+      ...(styleName ? { styleName } : {}),
+      ...(typeof rec.isBold === "boolean" ? { isBold: rec.isBold } : {}),
+      ...(typeof rec.isCentered === "boolean" ? { isCentered: rec.isCentered } : {}),
+      ...(typeof rec.prevHasPageBreak === "boolean"
+        ? { prevHasPageBreak: rec.prevHasPageBreak }
+        : {}),
+      ...(typeof rec.hasSectPr === "boolean" ? { hasSectPr: rec.hasSectPr } : {}),
+      ...(typeof rec.isLandscape === "boolean" ? { isLandscape: rec.isLandscape } : {}),
+      ...(typeof rec.inTable === "boolean" ? { inTable: rec.inTable } : {}),
+      ...(typeof rec.hasProtectedMedia === "boolean"
+        ? { hasProtectedMedia: rec.hasProtectedMedia }
+        : {}),
+    });
+    allowedIndices.add(rec.index);
+    originalTextByIndex.set(rec.index, text);
+  }
+
+  return { ok: true, paragraphs, allowedIndices, originalTextByIndex };
 }
 
 export async function POST(req: Request) {
@@ -180,17 +458,23 @@ export async function POST(req: Request) {
     parsedBody && typeof parsedBody === "object"
       ? (parsedBody as Record<string, unknown>)
       : {};
-  const rawParagraphs = bodyObj.paragraphs;
+  const mode = bodyObj.mode === "pass1-map" ? "pass1-map" : "pass2-audit";
+  const rawInputList =
+    mode === "pass1-map"
+      ? bodyObj.outline ?? bodyObj.paragraphs
+      : bodyObj.paragraphs;
 
-  if (Array.isArray(rawParagraphs)) {
-    if (rawParagraphs.length > MAX_PARAGRAPHS) {
+  // Validate size limits before checking API key so oversized requests fail fast (413)
+  if (Array.isArray(rawInputList)) {
+    const maxItems = mode === "pass1-map" ? MAX_OUTLINE_PARAGRAPHS : MAX_PARAGRAPHS;
+    if (rawInputList.length > maxItems) {
       return NextResponse.json(
         { error: "TOO_MANY_PARAGRAPHS", reason: "Jumlah paragraf melebihi batas (413)" },
         { status: 413 }
       );
     }
-    let totalChars = 0;
-    for (const item of rawParagraphs) {
+    let preChars = 0;
+    for (const item of rawInputList) {
       if (!item || typeof item !== "object") continue;
       const text = (item as Record<string, unknown>).text;
       if (typeof text === "string") {
@@ -200,10 +484,10 @@ export async function POST(req: Request) {
             { status: 413 }
           );
         }
-        totalChars += text.length;
+        preChars += text.length;
       }
     }
-    if (totalChars > MAX_TOTAL_CHARS) {
+    if (preChars > MAX_TOTAL_CHARS) {
       return NextResponse.json(
         { error: "PAYLOAD_TOO_LARGE", reason: "Total karakter melebihi batas (413)" },
         { status: 413 }
@@ -219,78 +503,74 @@ export async function POST(req: Request) {
     );
   }
 
-  if (!Array.isArray(rawParagraphs) || rawParagraphs.length === 0) {
+  if (!Array.isArray(rawInputList) || rawInputList.length === 0) {
     return NextResponse.json(
       { error: "INVALID_PARAGRAPHS", reason: "Daftar paragraf kosong (400)" },
       { status: 400 }
     );
   }
 
-  const paragraphs: AiParagraphInput[] = [];
-  const allowedIndices = new Set<number>();
-  const originalTextByIndex = new Map<number, string>();
-  for (const item of rawParagraphs) {
-    if (!item || typeof item !== "object") {
-      return NextResponse.json(
-        { error: "INVALID_PARAGRAPHS", reason: "Item paragraf tidak valid (400)" },
-        { status: 400 }
-      );
-    }
-    const rec = item as Record<string, unknown>;
-    if (
-      typeof rec.index !== "number" ||
-      !Number.isInteger(rec.index) ||
-      rec.index < 0 ||
-      typeof rec.text !== "string"
-    ) {
-      return NextResponse.json(
-        { error: "INVALID_PARAGRAPHS", reason: "Struktur paragraf tidak valid (400)" },
-        { status: 400 }
-      );
-    }
-    const text = rec.text.trim();
-    if (!text) continue;
-    const localRole =
-      typeof rec.localRole === "string" && rec.localRole.trim()
-        ? rec.localRole.trim().slice(0, 32)
-        : "body";
-    const styleName =
-      typeof rec.styleName === "string" && rec.styleName.trim()
-        ? rec.styleName.trim().slice(0, 48)
-        : undefined;
-    const isBold = typeof rec.isBold === "boolean" ? rec.isBold : undefined;
-    const isCentered =
-      typeof rec.isCentered === "boolean" ? rec.isCentered : undefined;
-    paragraphs.push({
-      index: rec.index,
-      text,
-      localRole,
-      ...(styleName ? { styleName } : {}),
-      ...(isBold !== undefined ? { isBold } : {}),
-      ...(isCentered !== undefined ? { isCentered } : {}),
-    });
-    allowedIndices.add(rec.index);
-    originalTextByIndex.set(rec.index, text);
+  const parsedInput = parseParagraphInputs(
+    rawInputList,
+    mode === "pass1-map" ? MAX_OUTLINE_PARAGRAPHS : MAX_PARAGRAPHS,
+    MAX_PARAGRAPH_CHARS
+  );
+  if (!parsedInput.ok) {
+    return NextResponse.json(
+      { error: parsedInput.error, reason: parsedInput.reason },
+      { status: parsedInput.status }
+    );
   }
 
+  const { paragraphs, allowedIndices, originalTextByIndex } = parsedInput;
+  const activeRules = sanitizeActiveRules(bodyObj.activeRules);
+  const totalParagraphCount =
+    typeof bodyObj.totalParagraphCount === "number" &&
+    Number.isInteger(bodyObj.totalParagraphCount) &&
+    bodyObj.totalParagraphCount > 0
+      ? bodyObj.totalParagraphCount
+      : undefined;
+
   if (paragraphs.length === 0) {
+    if (mode === "pass1-map") {
+      return NextResponse.json({
+        documentMap: sanitizeRawAiDocumentMap({}),
+        modelUsed: process.env.GEMINI_MODEL?.trim() || "gemini-3.7-flash",
+        fallbackOccurred: false,
+        source: "ai" as const,
+      });
+    }
     return NextResponse.json({
       documentLanguage: "id",
       detectedProperNouns: [],
       bab1StartIndex: null,
       paragraphDecisions: [],
       roleSuggestions: [],
-      source: "ai",
+      editorialWarnings: [],
+      fallbackOccurred: false,
+      source: "ai" as const,
     });
   }
 
-  const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+  const documentMap: AiDocumentMap | undefined =
+    mode === "pass2-audit" && bodyObj.documentMap && typeof bodyObj.documentMap === "object"
+      ? sanitizeRawAiDocumentMap(bodyObj.documentMap)
+      : undefined;
+
+  const preferredModel =
+    typeof bodyObj.preferredModel === "string" &&
+    /^gemini-[\w.-]{3,60}$/i.test(bodyObj.preferredModel.trim())
+      ? bodyObj.preferredModel.trim()
+      : "";
+  const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.7-flash";
   const modelChain = Array.from(
     new Set(
       [
+        preferredModel,
         primaryModel,
         "gemini-3.7-flash",
         "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
       ]
         .map((m) => m.trim())
@@ -298,16 +578,32 @@ export async function POST(req: Request) {
     )
   );
 
-  const RETRYABLE_UPSTREAM_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
-  const deadlineAt = Date.now() + 55_000;
-  let lastError = "AI_UPSTREAM_ERROR";
+  const systemInstructionText =
+    mode === "pass1-map" ? PASS1_SYSTEM_INSTRUCTION : PASS2_SYSTEM_INSTRUCTION;
+  const responseSchema =
+    mode === "pass1-map" ? PASS1_RESPONSE_SCHEMA : PASS2_RESPONSE_SCHEMA;
+  const userPayload =
+    mode === "pass1-map"
+      ? {
+          outline: paragraphs,
+          ...(activeRules ? { activeRules } : {}),
+          ...(totalParagraphCount ? { totalParagraphCount } : {}),
+        }
+      : {
+          paragraphs,
+          ...(documentMap ? { documentMap } : {}),
+          ...(activeRules ? { activeRules } : {}),
+        };
+
+  const deadlineAt = Date.now() + 45_000;
   let lastStatus = 502;
-  let lastReason = "Gagal menghubungi server AI";
+  let lastError = "AI_UPSTREAM_ERROR";
+  let lastReason = "Koneksi ke Gemini API gagal";
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
     const model = modelChain[mIdx];
     const remainingMs = deadlineAt - Date.now();
-    if (remainingMs < 3_000) {
+    if (remainingMs < 3_500) {
       lastError = "AI_TIMEOUT";
       lastStatus = 504;
       lastReason = "Timeout 45 detik";
@@ -320,23 +616,17 @@ export async function POST(req: Request) {
 
     const isGemini3Family = /^gemini-3(?:\.\d+)?-/i.test(model);
     const supportsThinkingLevel =
-      /^gemini-3\.(?:6|7|8)(?:-|$)/i.test(model) &&
+      /^gemini-3\.(?:6|7|8|9)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
 
     const generationConfig: Record<string, unknown> = {
+      ...(isGemini3Family ? {} : { temperature: 0.1 }),
+      ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
       responseMimeType: "application/json",
-      responseSchema: RESPONSE_SCHEMA,
+      responseSchema,
     };
-    if (supportsThinkingLevel) {
-      generationConfig.thinkingConfig = {
-        thinkingLevel: "LOW",
-      };
-    }
-    if (!isGemini3Family) {
-      generationConfig.temperature = 0.1;
-    }
 
-    const attemptTimeoutMs = Math.min(20_000, Math.max(4_000, remainingMs));
+    const attemptTimeoutMs = Math.min(18_000, Math.max(4_000, remainingMs));
 
     try {
       const geminiRes = await fetch(endpoint, {
@@ -348,12 +638,12 @@ export async function POST(req: Request) {
         signal: AbortSignal.timeout(attemptTimeoutMs),
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: SYSTEM_INSTRUCTION }],
+            parts: [{ text: systemInstructionText }],
           },
           contents: [
             {
               role: "user",
-              parts: [{ text: JSON.stringify({ paragraphs }) }],
+              parts: [{ text: JSON.stringify(userPayload) }],
             },
           ],
           generationConfig,
@@ -394,7 +684,7 @@ export async function POST(req: Request) {
           RETRYABLE_UPSTREAM_STATUSES.has(status) &&
           deadlineAt - Date.now() > 4_400
         ) {
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          await new Promise((resolve) => setTimeout(resolve, 350));
           continue;
         }
         break;
@@ -422,13 +712,33 @@ export async function POST(req: Request) {
         lastStatus = 502;
         lastReason = "Respons AI kosong";
         if (mIdx + 1 < modelChain.length && deadlineAt - Date.now() > 4_400) {
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          await new Promise((resolve) => setTimeout(resolve, 350));
           continue;
         }
         break;
       }
 
       const parsedOutput = JSON.parse(stripped);
+      const fallbackOccurred = preferredModel
+        ? mIdx > 0 || model !== primaryModel
+        : mIdx > 0;
+
+      if (mode === "pass1-map") {
+        const sanitizedMap = sanitizeRawAiDocumentMap(
+          parsedOutput,
+          allowedIndices,
+          totalParagraphCount !== undefined
+            ? Math.max(0, totalParagraphCount - 1)
+            : undefined
+        );
+        return NextResponse.json({
+          documentMap: sanitizedMap,
+          modelUsed: model,
+          fallbackOccurred,
+          source: "ai" as const,
+        });
+      }
+
       const sanitized = sanitizeRawAiResponse(
         parsedOutput,
         allowedIndices,
@@ -438,6 +748,7 @@ export async function POST(req: Request) {
       return NextResponse.json({
         ...sanitized,
         modelUsed: model,
+        fallbackOccurred,
         source: "ai" as const,
       });
     } catch (err) {
@@ -455,7 +766,7 @@ export async function POST(req: Request) {
 
       const hasNextModel = mIdx + 1 < modelChain.length;
       if (hasNextModel && deadlineAt - Date.now() > 4_400) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, 350));
         continue;
       }
       break;

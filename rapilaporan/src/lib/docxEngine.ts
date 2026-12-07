@@ -93,9 +93,17 @@ const BAB_ONLY_RE = /^BAB\s+[IVXLCDM0-9]+\s*$/i;
 const BIB_HEADING_RE =
   /^(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(DAFTAR PUSTAKA|DAFTAR REFERENSI|REFERENSI|REFERENCES|WORKS CITED|BIBLIOGRAPHY)\s*:?\s*$/i;
 const FRONT_MATTER_HEADING_RE =
-  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:KATA\s+PENGANTAR|PRAKATA|ABSTRAK|ABSTRACT|RINGKASAN|EXECUTIVE\s+SUMMARY|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|PERNYATAAN\s+KEASLIAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH))\s*:?\s*$/i;
+  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|EXECUTIVE\s+SUMMARY|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|PERNYATAAN\s+KEASLIAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|MOTTO(?:\s+HIDUP|\s+PENULIS)?|PERSEMBAHAN|UCAPAN\s+TERIMA\s+KASIH))\s*:?\s*$/i;
 const PROTECTED_TOP_LEVEL_HEADING_RE =
-  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:DAFTAR\s+(?:PUSTAKA|REFERENSI|ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH)|REFERENSI|BIBLIOGRAPHY|REFERENCES|WORKS\s+CITED|KATA\s+PENGANTAR|PRAKATA|ABSTRAK|ABSTRACT|RINGKASAN|GLOSARIUM|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*[^\n.]{1,80})?)\s*:?\s*$|BAB\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]?\s+[^\n.]{1,80})?\s*\.?\s*$)/i;
+  /^(?:(?:(?:\d+|[IVXLCDM]+)\.?\s+)?(?:DAFTAR\s+(?:PUSTAKA|REFERENSI|ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH)|REFERENSI|BIBLIOGRAPHY|REFERENCES|WORKS\s+CITED|KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|GLOSARIUM|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*[^\n.]{1,80})?)\s*:?\s*$|BAB\s+[IVXLCDM0-9]+(?:\s*[:.\-–—]?\s+[^\n.]{1,80})?\s*\.?\s*$)/i;
+
+function hasTextboxContent(p: Element): boolean {
+  const all = p.getElementsByTagName("*");
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].localName === "txbxContent") return true;
+  }
+  return false;
+}
 
 function isProtectedTopHeadingText(txt: string): boolean {
   const clean = txt.trim();
@@ -2820,9 +2828,11 @@ async function setupSectionsAndPageNumbering(
               .map((d) => d.index)
           )
         : null;
+    const docMapCoverRange =
+      aiAnalysis?.source === "ai" ? aiAnalysis.documentMap?.coverRange ?? null : null;
     for (
       let i = lastCoverIdx + 1;
-      i < Math.min(initialBlocks.length, origLastCoverIdx + 8);
+      i < Math.min(initialBlocks.length, origLastCoverIdx + 12);
       i++
     ) {
       const b = initialBlocks[i];
@@ -2833,14 +2843,27 @@ async function setupSectionsAndPageNumbering(
       ) {
         continue;
       }
-      if (b.role === "toc-heading" || b.role === "table" || b.role === "cover-table") {
+      const bTrim = b.text.trim();
+      if (
+        b.role === "toc-heading" ||
+        b.role === "table" ||
+        b.role === "cover-table" ||
+        FRONT_MATTER_HEADING_RE.test(bTrim) ||
+        BIB_HEADING_RE.test(bTrim) ||
+        /^BAB\s+[IVXLCDM0-9]+\b/i.test(bTrim)
+      ) {
         break;
       }
+      const paraIndices = b.el.localName === "p" ? origParaIndicesMap?.get(b.el) ?? [] : [];
       const isAiCover =
         aiCoverOrigSet !== null &&
-        b.el.localName === "p" &&
-        (origParaIndicesMap?.get(b.el) ?? []).some((idx) => aiCoverOrigSet.has(idx));
-      if (isAiCover || isCoverClosingParagraphText(b.text)) {
+        paraIndices.some((idx) => aiCoverOrigSet.has(idx));
+      const inDocMapCover =
+        docMapCoverRange !== null &&
+        paraIndices.some(
+          (idx) => idx >= docMapCoverRange[0] && idx <= docMapCoverRange[1]
+        );
+      if (isAiCover || inDocMapCover || isCoverClosingParagraphText(b.text)) {
         lastCoverIdx = i;
         continue;
       }
@@ -3355,7 +3378,7 @@ const FOREIGN_BOILERPLATE_ZONE_START_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|PUSTAKA)|TABLE\s+OF\s+CONTENTS|REFERENCES|WORKS\s+CITED|BIBLIOGRAPHY)\b/i;
 
 const FOREIGN_BODY_RESUME_RE =
-  /^(?:BAB\s+[IVXLCDM0-9]+\b|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|ABSTRACT|ABSTRAK|SYSTEM\s+REQUEST|TINJAUAN\s+PUSTAKA|METODOLOGI|HASIL\s+DAN\s+PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|LAMPIRAN\b)/i;
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|INTISARI|ABSTRACT|ABSTRAK|SYSTEM\s+REQUEST|TINJAUAN\s+PUSTAKA|METODOLOGI|HASIL\s+DAN\s+PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|LAMPIRAN\b)/i;
 
 function isForeignTermBlockRoleEligible(blk: ClassifiedBlock): boolean {
   return (
@@ -3369,15 +3392,48 @@ function isForeignTermBlockRoleEligible(blk: ClassifiedBlock): boolean {
 
 function collectForeignEligibleBlocks(
   blocks: ClassifiedBlock[],
-  aiSpecialRoleMap?: WeakMap<Element, AiBlueprintRole>
+  aiSpecialRoleMap?: WeakMap<Element, AiBlueprintRole>,
+  aiAnalysis?: AiDocumentAnalysis,
+  origParaIndicesMap?: WeakMap<Element, number[]>
 ): ClassifiedBlock[] {
   const eligible: ClassifiedBlock[] = [];
   let inBoilerplateZone = false;
+  const docMap = aiAnalysis?.source === "ai" ? aiAnalysis.documentMap : undefined;
 
   for (const blk of blocks) {
     if (blk.el.localName !== "p") continue;
     const txt = blk.text.trim();
     if (!txt) continue;
+
+    if (docMap && origParaIndicesMap) {
+      const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+      if (origIndices.length > 0) {
+        if (
+          docMap.coverRange &&
+          origIndices.some(
+            (idx) => idx >= docMap.coverRange![0] && idx <= docMap.coverRange![1]
+          )
+        ) {
+          continue;
+        }
+        if (
+          docMap.tocRange &&
+          origIndices.some(
+            (idx) => idx >= docMap.tocRange![0] && idx <= docMap.tocRange![1]
+          )
+        ) {
+          inBoilerplateZone = true;
+          continue;
+        }
+        if (
+          docMap.bibliographyHeadingIndex !== null &&
+          origIndices.includes(docMap.bibliographyHeadingIndex)
+        ) {
+          inBoilerplateZone = true;
+          continue;
+        }
+      }
+    }
 
     const specialRole = aiSpecialRoleMap?.get(blk.el);
     if (
@@ -3727,7 +3783,8 @@ function applyAiBlueprintDirectives(
     if (
       AI_BLUEPRINT_PROTECTED_ROLES.has(blk.role) ||
       hasParagraphDrawing(blk.el) ||
-      hasParagraphMath(blk.el)
+      hasParagraphMath(blk.el) ||
+      hasTextboxContent(blk.el)
     ) {
       continue;
     }
@@ -3833,6 +3890,138 @@ function applyAiBlueprintDirectives(
   }
 
   return headingStructureCount;
+}
+
+const COMPACT_SHEET_HEADING_RE =
+  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN.*)?)\b/i;
+
+/**
+ * Verifikator deterministik pasca-AI: menjaga 5 invarian keras OOXML agar keputusan AI
+ * tidak pernah menyebabkan page break ganda, salah tempat sectPr cover, heading utama rusak,
+ * gangguan halaman pengesahan/landscape/media, atau EYD pada zona terlarang.
+ */
+export function verifyAndConstrainAiBlueprint(
+  blocks: ClassifiedBlock[],
+  origParaIndicesMap: WeakMap<Element, number[]>,
+  aiAnalysis: AiDocumentAnalysis,
+  rule: FormatRule,
+  aiSpecialRoleMap: WeakMap<Element, AiBlueprintRole>,
+  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>
+): void {
+  if (aiAnalysis.source !== "ai") return;
+
+  const emptyRemovedSet = new Set<Element>();
+  const coverRange = aiAnalysis.documentMap?.coverRange ?? null;
+  let inCompactSheet = false;
+
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const blk = blocks[bIdx];
+    if (blk.el.localName !== "p") continue;
+
+    const trimmed = blk.text.trim();
+    if (!trimmed) continue;
+
+    const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+    const aiDec = aiDecisionByEl.get(blk.el);
+    const hasProtectedMedia =
+      hasParagraphDrawing(blk.el) ||
+      hasParagraphMath(blk.el) ||
+      hasTextboxContent(blk.el);
+
+    const isCompactStart =
+      COMPACT_SHEET_HEADING_RE.test(trimmed) && trimmed.length <= 80;
+    if (isCompactStart) {
+      inCompactSheet = true;
+    } else if (
+      FRONT_MATTER_HEADING_RE.test(trimmed) ||
+      BIB_HEADING_RE.test(trimmed) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      /^LAMPIRAN\b/i.test(trimmed)
+    ) {
+      inCompactSheet = false;
+    }
+
+    const inCoverDocMap =
+      coverRange !== null &&
+      origIndices.some((idx) => idx >= coverRange[0] && idx <= coverRange[1]);
+
+    // 1. Cegah double page break, pageBreakBefore pada cover/media/halaman pengesahan
+    if (aiDec && aiDec.pageBreakBefore === true) {
+      const hasAlreadyBreak =
+        blk.precededBySectionBreak ||
+        hasPrecedingManualOrSectionBreak(blocks, bIdx, emptyRemovedSet, true);
+      if (
+        hasAlreadyBreak ||
+        blk.role === "cover" ||
+        inCoverDocMap ||
+        hasProtectedMedia ||
+        (inCompactSheet && !isCompactStart)
+      ) {
+        aiDec.pageBreakBefore = false;
+      }
+    }
+
+    // 2. Proteksi halaman cover dari promosi ke body/bibliography/h1
+    if (
+      inCoverDocMap &&
+      trimmed.length <= 140 &&
+      !isProtectedTopHeadingText(trimmed) &&
+      blk.role !== "toc-heading" &&
+      blk.role !== "cover-table"
+    ) {
+      if (blk.role === "bibliography" || blk.role === "h1") {
+        blk.role = "cover";
+      }
+      if (aiSpecialRoleMap.get(blk.el) === "bibliography") {
+        aiSpecialRoleMap.set(blk.el, "cover");
+      }
+    }
+
+    // 3. Pastikan heading utama (BAB, DAFTAR PUSTAKA, REFERENSI, LAMPIRAN, DAFTAR ISI, INTISARI, ABSTRACT)
+    //    tidak pernah berubah menjadi bibliography/body & selalu patuh alignment activeRules
+    if (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) {
+      if (
+        blk.role === "bibliography" ||
+        blk.role === "body" ||
+        blk.role === "list" ||
+        blk.role === "h2" ||
+        blk.role === "h3" ||
+        blk.role === "h4" ||
+        blk.role === "caption"
+      ) {
+        blk.role = "h1";
+      }
+      const isFrontMatterTitle =
+        FRONT_MATTER_HEADING_RE.test(trimmed) &&
+        !BIB_HEADING_RE.test(trimmed) &&
+        !/^LAMPIRAN\b/i.test(trimmed);
+
+      if (isFrontMatterTitle) {
+        aiSpecialRoleMap.set(blk.el, "front_matter_title");
+      } else {
+        const curSpecial = aiSpecialRoleMap.get(blk.el);
+        if (curSpecial === "bibliography" || curSpecial === "body") {
+          aiSpecialRoleMap.delete(blk.el);
+        }
+      }
+
+      if (aiDec) {
+        aiDec.role = isFrontMatterTitle ? "front_matter_title" : "heading1";
+        aiDec.alignment = rule.headings.h1Center
+          ? "center"
+          : isFrontMatterTitle
+            ? "keep"
+            : "left";
+      }
+      continue;
+    }
+
+    // 4. Proteksi baris isi/tanda tangan LEMBAR PENGESAHAN / PERNYATAAN agar tidak dipaksa menjadi H1
+    if (inCompactSheet && !isCompactStart && blk.role === "h1") {
+      blk.role = "body";
+      aiSpecialRoleMap.delete(blk.el);
+    }
+  }
 }
 
 function buildHybridForeignFinder(
@@ -5176,6 +5365,14 @@ export async function autoFixDocx(
       aiSpecialRoleMap,
       aiDecisionByEl
     );
+    verifyAndConstrainAiBlueprint(
+      blocks,
+      origParaIndicesMap,
+      options.aiAnalysis,
+      rule,
+      aiSpecialRoleMap,
+      aiDecisionByEl
+    );
   }
 
   // Lindungi heading utama (DAFTAR PUSTAKA, REFERENSI, LAMPIRAN, dll.) agar tidak pernah mendapat indentasi gantung bibliography
@@ -6317,7 +6514,9 @@ export async function autoFixDocx(
   if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis, options?.mode)) {
     for (const blk of collectForeignEligibleBlocks(
       blocks,
-      isAiMode ? aiSpecialRoleMap : undefined
+      isAiMode ? aiSpecialRoleMap : undefined,
+      options?.aiAnalysis,
+      origParaIndicesMap
     )) {
       if (removedSet.has(blk.el)) continue;
       const origIndices = origParaIndicesMap.get(blk.el) ?? [];

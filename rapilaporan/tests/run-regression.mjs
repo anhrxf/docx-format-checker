@@ -50,12 +50,12 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
 };
 
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
-const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
+const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, verifyAndConstrainAiBlueprint } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
 const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
-const { sanitizeRawAiResponse } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
+const { dedupeEditorialWarnings, sanitizeRawAiDocumentMap, sanitizeRawAiResponse } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
@@ -2419,7 +2419,10 @@ async function main() {
   console.log("16. Verifying Template Style Inheritance & Identity Preservation (styles.xml -> extracted rule -> Mode Standar & Mode AI)...");
   await verifyTemplateIdentityAndPreservation();
 
-  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync + template identity).");
+  console.log("17. Verifying 2-Pass AI Pipeline, 503-to-Lite Fallback, Post-AI Verifier & Editorial Warnings...");
+  await verifyTwoPassAiAndVerifier();
+
+  console.log("ALL OOXML REGRESSION ASSERTIONS PASSED (14/14 presets + full Meida + APA 7th gold/template + UAS template + 2x idempotency + split flags + PTA modes + KP strict typography + custom-numbered H3 indentation + foreign term italicizer + surgical editor + pre-launch quality pack + hybrid AI mode + pagination sync + template identity + 2-pass AI pipeline).");
 }
 
 async function verifyHybridAiMode() {
@@ -2483,7 +2486,7 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res413Chars.status, 413, `Expected 413 for >25k chars, got ${res413Chars.status}`);
 
-    // C. Route Handler: Default model chain (gemini-3.5-flash-lite -> 3.7-flash -> 3.8-flash -> 2.5-flash-lite) + Anti-503 fallback + expanded blueprint
+    // C. Route Handler: Default model chain (gemini-3.7-flash -> 3.8-flash -> 3.5-flash-lite -> 2.5-flash-lite) + Anti-503 fallback + expanded blueprint
     delete process.env.GEMINI_MODEL;
     let capturedGeminiUrls = [];
     let capturedConfigs = [];
@@ -2525,6 +2528,15 @@ async function verifyHybridAiMode() {
                         italicTerms: ["hallucinated"],
                       },
                     ],
+                    editorialWarnings: [
+                      {
+                        index: 3,
+                        category: "typo",
+                        snippet: "metodee",
+                        issue: "Salah ketik kata 'metodee'",
+                        suggestion: "metode",
+                      },
+                    ],
                   }),
                 },
               ],
@@ -2545,35 +2557,37 @@ async function verifyHybridAiMode() {
         body: JSON.stringify({
           paragraphs: [
             { index: 2, text: "BAB IITINJAUAN PUSTAKA", localRole: "body", isBold: true },
-            { index: 3, text: "Penelitian memakai in vitro dan accrual basis.", localRole: "body" },
+            { index: 3, text: "Penelitian memakai metodee in vitro dan accrual basis.", localRole: "body" },
           ],
         }),
       })
     );
     assert.equal(res200.status, 200, `Expected 200 from /api/ai-analyze, got ${res200.status}`);
     assert.ok(
-      capturedGeminiUrls[0].includes("gemini-3.5-flash-lite:generateContent"),
-      `Expected default primary model gemini-3.5-flash-lite, got ${capturedGeminiUrls[0]}`
+      capturedGeminiUrls[0].includes("gemini-3.7-flash:generateContent"),
+      `Expected default primary model gemini-3.7-flash, got ${capturedGeminiUrls[0]}`
     );
     assert.equal(capturedConfigs[0]?.headers?.["x-goog-api-key"], "dummy-test-key");
-    assert.equal(capturedConfigs[0]?.generationConfig?.thinkingConfig, undefined, "gemini-3.5-flash-lite must omit thinkingConfig");
+    assert.equal(capturedConfigs[0]?.generationConfig?.thinkingConfig?.thinkingLevel, "LOW", "gemini-3.7-flash sets thinkingLevel LOW");
     assert.equal(capturedConfigs[0]?.generationConfig?.temperature, undefined, "Gemini 3.x must omit temperature");
 
     const json200 = await res200.json();
-    assert.equal(json200.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(json200.modelUsed, "gemini-3.7-flash");
+    assert.equal(json200.fallbackOccurred, false);
     assert.equal(json200.bab1StartIndex, 2);
     assert.deepEqual(json200.detectedProperNouns, ["PT Nusantara Smart Logistics"]);
     assert.equal(json200.paragraphDecisions.length, 2);
     assert.equal(json200.paragraphDecisions[0].numberingFix, "BAB II TINJAUAN PUSTAKA");
+    assert.equal(json200.editorialWarnings?.length, 1);
 
-    // Anti-503 Model Fallback Chain: first model returns 503 -> automatically waits & succeeds on gemini-3.7-flash with thinkingLevel="LOW"
+    // Anti-503 Model Fallback Chain: 3.7-flash & 3.8-flash return 503 -> automatically retries & succeeds on gemini-3.5-flash-lite with thinkingConfig omitted
     capturedGeminiUrls = [];
     capturedConfigs = [];
     globalThis.fetch = async (url, init) => {
       const urlStr = String(url);
       capturedGeminiUrls.push(urlStr);
       capturedConfigs.push(JSON.parse(String(init?.body ?? "{}")).generationConfig);
-      if (urlStr.includes("gemini-3.5-flash-lite")) {
+      if (urlStr.includes("gemini-3.7-flash") || urlStr.includes("gemini-3.8-flash")) {
         return new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 });
       }
       return new Response(
@@ -2590,6 +2604,7 @@ async function verifyHybridAiMode() {
                       paragraphDecisions: [
                         { index: 2, role: "body", italicTerms: ["in vitro"] },
                       ],
+                      editorialWarnings: [],
                     }),
                   },
                 ],
@@ -2610,14 +2625,18 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(resFallback200.status, 200, "Anti-503 fallback chain must return 200 when second model succeeds");
-    assert.equal(capturedGeminiUrls.length, 2, `Expected 2 model attempts, got ${capturedGeminiUrls.length}`);
-    assert.ok(capturedGeminiUrls[0].includes("gemini-3.5-flash-lite"));
-    assert.ok(capturedGeminiUrls[1].includes("gemini-3.7-flash"));
-    assert.equal(capturedConfigs[0]?.thinkingConfig, undefined, "First lite attempt omits thinkingConfig");
-    assert.equal(capturedConfigs[1]?.thinkingConfig?.thinkingLevel, "LOW", "gemini-3.7-flash attempt sets thinkingLevel LOW");
+    assert.equal(resFallback200.status, 200, "Anti-503 fallback chain must return 200 when lite model succeeds");
+    assert.equal(capturedGeminiUrls.length, 3, `Expected 3 model attempts (3.7 -> 3.8 -> 3.5-lite), got ${capturedGeminiUrls.length}`);
+    assert.ok(capturedGeminiUrls[0].includes("gemini-3.7-flash"));
+    assert.ok(capturedGeminiUrls[1].includes("gemini-3.8-flash"));
+    assert.ok(capturedGeminiUrls[2].includes("gemini-3.5-flash-lite"));
+    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "LOW", "3.7-flash uses thinkingLevel LOW");
+    assert.equal(capturedConfigs[1]?.thinkingConfig?.thinkingLevel, "LOW", "3.8-flash uses thinkingLevel LOW");
+    assert.equal(capturedConfigs[2]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
+    assert.equal(capturedConfigs[2]?.temperature, undefined, "gemini-3.5-flash-lite omits temperature");
     const jsonFallback200 = await resFallback200.json();
-    assert.equal(jsonFallback200.modelUsed, "gemini-3.7-flash");
+    assert.equal(jsonFallback200.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(jsonFallback200.fallbackOccurred, true);
 
     // Non-3.x model (gemini-2.5-flash-lite) uses temperature and omits thinkingConfig
     process.env.GEMINI_MODEL = "gemini-2.5-flash-lite";
@@ -2753,10 +2772,16 @@ async function verifyHybridAiMode() {
     assert.equal(fallbackResult.fallbackReason, "Model 404 / tidak ditemukan (gemini-3.8-flash)");
     assert.ok(fallbackResult.warning?.includes("Model 404 / tidak ditemukan"));
 
-    // Simulate /api/ai-analyze returning full "Siap Jadi" blueprint INCLUDING deliberate KBBI/URL/citation traps
+    // Simulate /api/ai-analyze returning 2-Pass pipeline ("pass1-map" + "pass2-audit") INCLUDING deliberate KBBI/URL/citation traps
+    let sawPass1 = false;
+    let sawPass2 = false;
     globalThis.fetch = async (_url, init) => {
       const reqPayload = JSON.parse(String(init?.body ?? "{}"));
-      const sentTexts = reqPayload.paragraphs.map((p) => p.text);
+      const sentItems =
+        reqPayload.mode === "pass1-map"
+          ? reqPayload.outline ?? []
+          : reqPayload.paragraphs ?? [];
+      const sentTexts = sentItems.map((p) => p.text);
       for (const excludedText of [/Pendamping dan Dekan/i, /plagiarisme/i]) {
         assert.equal(
           sentTexts.some((t) => excludedText.test(t)),
@@ -2764,12 +2789,39 @@ async function verifyHybridAiMode() {
           `Pengesahan/Pernyataan Keaslian (${excludedText}) must never be uploaded to AI`
         );
       }
+      if (reqPayload.mode === "pass1-map") {
+        sawPass1 = true;
+        assert.equal(reqPayload.activeRules?.presetName, rule.name);
+        return new Response(
+          JSON.stringify({
+            documentMap: {
+              documentLanguage: "id",
+              coverRange: null,
+              frontMatterRange: [0, 7],
+              tocRange: null,
+              bab1StartIndex: 8,
+              bibliographyHeadingIndex: null,
+              appendixHeadingIndex: null,
+              chapterIndices: [8, 10],
+              detectedProperNouns: ["PT Nusantara Smart Logistics"],
+            },
+            modelUsed: "gemini-3.7-flash",
+            fallbackOccurred: false,
+            source: "ai",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      sawPass2 = true;
+      assert.equal(reqPayload.preferredModel, "gemini-3.7-flash");
+      assert.equal(reqPayload.documentMap?.bab1StartIndex, 8);
       return new Response(
         JSON.stringify({
           documentLanguage: "id",
           detectedProperNouns: ["PT Nusantara Smart Logistics"],
           bab1StartIndex: 8,
           modelUsed: "gemini-3.7-flash",
+          fallbackOccurred: false,
           paragraphDecisions: [
             {
               index: 2,
@@ -2836,12 +2888,15 @@ async function verifyHybridAiMode() {
               italicTerms: [],
             },
           ],
+          editorialWarnings: [],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     };
 
-    const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks);
+    const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks, undefined, rule);
+    assert.equal(sawPass1, true, "analyzeDocumentWithAi must execute Pass 1 pass1-map");
+    assert.equal(sawPass2, true, "analyzeDocumentWithAi must execute Pass 2 pass2-audit");
     assert.equal(aiAnalysis.source, "ai");
     assert.equal(aiAnalysis.modelUsed, "gemini-3.7-flash");
     assert.equal(aiAnalysis.bab1StartIndex, 8);
@@ -3521,6 +3576,417 @@ async function verifyTemplateIdentityAndPreservation() {
     assert.equal(attrW(landMar, "left"), "1701", `[${label}] Landscape left margin preserved`);
     assert.equal(attrW(landMar, "bottom"), "1701", `[${label}] Landscape bottom margin preserved`);
     assert.equal(attrW(landMar, "right"), "2268", `[${label}] Landscape right margin preserved`);
+  }
+}
+
+async function verifyTwoPassAiAndVerifier() {
+  const prevApiKey = process.env.GEMINI_API_KEY;
+  const prevModel = process.env.GEMINI_MODEL;
+  const origFetch = globalThis.fetch;
+
+  try {
+    process.env.GEMINI_API_KEY = "dummy-test-key";
+    delete process.env.GEMINI_MODEL;
+
+    // 1. /api/ai-analyze Pass 1 (pass1-map) + 503-to-lite fallback (omits thinkingConfig on -lite)
+    const pass1Configs = [];
+    const pass1Urls = [];
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      pass1Urls.push(urlStr);
+      const parsedBody = JSON.parse(String(init?.body ?? "{}"));
+      pass1Configs.push(parsedBody.generationConfig);
+      if (urlStr.includes("gemini-3.7-flash") || urlStr.includes("gemini-3.8-flash")) {
+        return new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: "internal reasoning" },
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      coverRange: [0, 2],
+                      frontMatterRange: [3, 6],
+                      tocRange: [5, 6],
+                      bab1StartIndex: 7,
+                      bibliographyHeadingIndex: 70,
+                      appendixHeadingIndex: 72,
+                      chapterIndices: [3, 5, 7, 70, 72],
+                      detectedProperNouns: ["Universitas Gadjah Mada"],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const resPass1 = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.41" },
+        body: JSON.stringify({
+          mode: "pass1-map",
+          totalParagraphCount: 75,
+          activeRules: {
+            presetName: "Skripsi Indonesia",
+            fontFamily: "Times New Roman",
+            bodySizePt: 12,
+            lineSpacing: 1.5,
+            spaceAfterPt: 6,
+            heading1Align: "center",
+            heading1SizePt: 14,
+            useRomanFrontMatter: true,
+            customTemplateActive: false,
+          },
+          outline: [
+            { index: 0, text: "SKRIPSI ANALISIS DATA", localRole: "cover", isBold: true, isCentered: true },
+            { index: 2, text: "Tahun 2025", localRole: "body", isCentered: true },
+            { index: 3, text: "INTISARI", localRole: "abstract-heading", isBold: true, prevHasPageBreak: true },
+            { index: 5, text: "DAFTAR ISI", localRole: "toc-heading", isBold: true },
+            { index: 7, text: "BAB I PENDAHULUAN", localRole: "h1", isBold: true, prevHasPageBreak: true },
+            { index: 70, text: "DAFTAR PUSTAKA", localRole: "h1", isBold: true },
+            { index: 72, text: "LAMPIRAN", localRole: "h1", isBold: true },
+          ],
+        }),
+      })
+    );
+    assert.equal(resPass1.status, 200, "Pass 1 pass1-map must succeed via 503->lite fallback");
+    assert.equal(pass1Urls.length, 3);
+    assert.ok(pass1Urls[0].includes("gemini-3.7-flash"));
+    assert.ok(pass1Urls[1].includes("gemini-3.8-flash"));
+    assert.ok(pass1Urls[2].includes("gemini-3.5-flash-lite"));
+    assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingLevel, "LOW");
+    assert.equal(pass1Configs[1]?.thinkingConfig?.thinkingLevel, "LOW");
+    assert.equal(pass1Configs[2]?.thinkingConfig, undefined, "Lite fallback MUST omit thinkingConfig on Pass 1");
+    const jsonPass1 = await resPass1.json();
+    assert.equal(jsonPass1.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(jsonPass1.fallbackOccurred, true);
+    assert.deepEqual(jsonPass1.documentMap.coverRange, [0, 2]);
+    assert.equal(jsonPass1.documentMap.bab1StartIndex, 7);
+    assert.equal(jsonPass1.documentMap.bibliographyHeadingIndex, 70);
+    assert.equal(jsonPass1.documentMap.appendixHeadingIndex, 72);
+
+    // 2. Editorial warnings deduplication + Pass 2 concurrency=3 multi-batch client test + Post-AI Verifier invariants
+    const deduped = dedupeEditorialWarnings([
+      {
+        index: 12,
+        category: "typo",
+        snippet: "hasil belumm sesuai",
+        issue: "Salah ketik kata 'belumm'",
+        suggestion: "belum",
+      },
+      {
+        index: 12,
+        category: "typo",
+        snippet: "hasil   belumm sesuai",
+        issue: "Salah ketik   kata 'belumm'",
+        suggestion: "belum",
+      },
+      {
+        index: 15,
+        category: "placeholder",
+        snippet: "[ISI DATA DISINI]",
+        issue: "Placeholder belum diganti",
+      },
+    ]);
+    assert.equal(deduped.length, 2, "dedupeEditorialWarnings must collapse normalized duplicate warnings");
+
+    const directMap = sanitizeRawAiDocumentMap(
+      {
+        documentLanguage: "id",
+        coverRange: [0, 2],
+        chapterIndices: [10, 4, 999],
+        bab1StartIndex: 4,
+      },
+      new Set([0, 2, 4, 10]),
+      12
+    );
+    assert.deepEqual(directMap.coverRange, [0, 2]);
+    assert.deepEqual(directMap.chapterIndices, [4, 10]);
+
+    const verifierDoc = parser.parseFromString(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+        `</w:body></w:document>`,
+      "application/xml"
+    );
+    const vPs = Array.from(verifierDoc.getElementsByTagNameNS(W_NS, "p"));
+    const vBlocks = [
+      { index: 0, el: vPs[0], role: "bibliography", sectionIndex: 0, text: "DAFTAR PUSTAKA", tabText: "DAFTAR PUSTAKA", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: true },
+      { index: 1, el: vPs[1], role: "body", sectionIndex: 0, text: "LAMPIRAN", tabText: "LAMPIRAN", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+    ];
+    const vIdxMap = new WeakMap();
+    vIdxMap.set(vPs[0], [0]);
+    vIdxMap.set(vPs[1], [1]);
+    const vSpecialMap = new WeakMap();
+    vSpecialMap.set(vPs[0], "bibliography");
+    const vDecMap = new WeakMap();
+    vDecMap.set(vPs[0], { index: 0, role: "bibliography", alignment: "left", pageBreakBefore: true, italicTerms: [] });
+    vDecMap.set(vPs[1], { index: 1, role: "body", alignment: "left", italicTerms: [] });
+    verifyAndConstrainAiBlueprint(
+      vBlocks,
+      vIdxMap,
+      {
+        documentLanguage: "id",
+        detectedProperNouns: [],
+        bab1StartIndex: null,
+        paragraphDecisions: [],
+        roleSuggestions: [],
+        source: "ai",
+      },
+      FORMAT_PRESETS.find((r) => r.id === "skripsi-4433"),
+      vSpecialMap,
+      vDecMap
+    );
+    assert.equal(vBlocks[0].role, "h1", "Direct verifier must promote DAFTAR PUSTAKA out of bibliography");
+    assert.equal(vDecMap.get(vPs[0]).alignment, "center", "Direct verifier must enforce centered heading1 alignment");
+    assert.equal(vDecMap.get(vPs[0]).pageBreakBefore, false, "Direct verifier must suppress duplicate pageBreakBefore after section break");
+    assert.equal(vBlocks[1].role, "h1", "Direct verifier must protect LAMPIRAN as h1");
+    assert.equal(vDecMap.get(vPs[1]).alignment, "center");
+
+    const zip2Pass = new JSZip();
+    zip2Pass.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    zip2Pass.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    zip2Pass.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="120"/><w:jc w:val="both"/><w:ind w:firstLine="567"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>`
+    );
+
+    const bodyParts = [
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>SKRIPSI</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>ANALISIS IMPLEMENTASI SISTEM</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Tahun 2025</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>`,
+      `<w:p><w:r><w:t>INTISARI</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>Ringkasan ini membahas tools dan framework untuk riset akademik dengan catatan: cek angka [ISI DATA DISINI] karena belumm lengkap.</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>`,
+      `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t xml:space="preserve">BAB I PENDAHULUAN\t1</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+    ];
+    // Add 60 body paragraphs -> splits into 3 Pass 2 batches cleanly
+    for (let i = 0; i < 60; i++) {
+      const txt =
+        i === 0
+          ? "Penelitian menggunakan tools, framework, dan equation serta referensi e-book dan e-journal untuk pelanggan tunggal pada tanggal tertentu secara massal."
+          : `Paragraf pembuktian ke-${i + 1} menjelaskan evaluasi sistem akademik berbasis data terstruktur secara menyeluruh pada lingkungan kampus.`;
+      bodyParts.push(`<w:p><w:r><w:t>${txt}</w:t></w:r></w:p>`);
+    }
+    bodyParts.push(`<w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>`);
+    bodyParts.push(`<w:p><w:r><w:t>Brown, A. et al. (2023). Academic Methods.</w:t></w:r></w:p>`);
+    bodyParts.push(`<w:p><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>`);
+    bodyParts.push(
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`
+    );
+
+    zip2Pass.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${bodyParts.join("")}</w:body></w:document>`
+    );
+    const buf2Pass = await zip2Pass.generateAsync({ type: "nodebuffer" });
+    const file2Pass = new File([buf2Pass], "twopass-test.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    const blocks2Pass = await classifyDocxBlocksForAnalysis(file2Pass, skripsiRule);
+
+    let pass1Called = false;
+    let pass2BatchCount = 0;
+    let activePass2 = 0;
+    let maxConcurrentPass2 = 0;
+    const progressEvents = [];
+
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}"));
+      if (payload.mode === "pass1-map") {
+        pass1Called = true;
+        assert.ok(payload.outline.some((n) => n.text === "Tahun 2025"));
+        assert.ok(payload.outline.some((n) => n.text === "INTISARI"));
+        const intisariOutline = payload.outline.find((n) => n.text === "INTISARI");
+        assert.equal(intisariOutline?.prevHasPageBreak, true, "Outline must detect preceding <w:br w:type='page'/>");
+        return new Response(
+          JSON.stringify({
+            documentMap: {
+              documentLanguage: "id",
+              coverRange: [0, 2],
+              frontMatterRange: [3, 6],
+              tocRange: [5, 6],
+              bab1StartIndex: 7,
+              bibliographyHeadingIndex: 68,
+              appendixHeadingIndex: 70,
+              chapterIndices: [3, 5, 7, 68, 70],
+              detectedProperNouns: [],
+            },
+            modelUsed: "gemini-3.8-flash",
+            fallbackOccurred: true,
+            source: "ai",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      pass2BatchCount++;
+      activePass2++;
+      maxConcurrentPass2 = Math.max(maxConcurrentPass2, activePass2);
+      await new Promise((r) => setTimeout(r, 20));
+      activePass2--;
+
+      assert.equal(payload.preferredModel, "gemini-3.8-flash", "Pass 2 must reuse Pass 1 winning fallback model");
+      assert.deepEqual(payload.documentMap?.coverRange, [0, 2]);
+      assert.equal(payload.activeRules?.heading1Align, "center");
+
+      const decisions = [];
+      const warnings = [];
+      for (const p of payload.paragraphs) {
+        if (p.index === 2) {
+          // Deliberate AI error: try promoting Tahun 2025 to bibliography/body
+          decisions.push({ index: 2, role: "body", pageBreakBefore: true, italicTerms: [] });
+        } else if (p.index === 3) {
+          // Deliberate AI error: INTISARI left-aligned + duplicate pageBreakBefore even though prevHasPageBreak=true!
+          decisions.push({ index: 3, role: "heading1", pageBreakBefore: true, alignment: "left", italicTerms: [] });
+        } else if (p.index === 5) {
+          // Deliberate AI error: DAFTAR ISI left-aligned + duplicate pageBreakBefore after br=page
+          decisions.push({ index: 5, role: "front_matter_title", pageBreakBefore: true, alignment: "left", italicTerms: [] });
+        } else if (p.index === 8) {
+          decisions.push({
+            index: 8,
+            role: "body",
+            italicTerms: ["tools", "framework", "equation", "e-book", "e-journal", "tanggal", "pelanggan"],
+          });
+        } else if (p.index === 68 || p.index === 70) {
+          // Deliberate AI error: mark standalone DAFTAR PUSTAKA & LAMPIRAN as bibliography/left
+          decisions.push({ index: p.index, role: "bibliography", alignment: "left", italicTerms: [] });
+        }
+        if (p.index === 4) {
+          warnings.push(
+            { index: 4, category: "draft_note", snippet: "catatan: cek angka", issue: "Catatan draf pribadi tertinggal", suggestion: "Hapus catatan" },
+            { index: 4, category: "placeholder", snippet: "[ISI DATA DISINI]", issue: "Placeholder belum diisi" },
+            { index: 4, category: "typo", snippet: "belumm lengkap", issue: "Typo kata belumm", suggestion: "belum" }
+          );
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 7,
+          paragraphDecisions: decisions,
+          editorialWarnings: warnings,
+          modelUsed: "gemini-3.8-flash",
+          fallbackOccurred: false,
+          source: "ai",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const twoPassRes = await analyzeDocumentWithAi(
+      file2Pass,
+      blocks2Pass,
+      (ev) => progressEvents.push(ev),
+      skripsiRule
+    );
+    assert.equal(pass1Called, true);
+    assert.equal(pass2BatchCount, 3, `Expected 3 Pass 2 batches for 71 inputs, got ${pass2BatchCount}`);
+    assert.ok(maxConcurrentPass2 >= 2 && maxConcurrentPass2 <= 3, `Expected controlled concurrency 2..3, got ${maxConcurrentPass2}`);
+    assert.equal(twoPassRes.modelUsed, "gemini-3.8-flash");
+    assert.equal(twoPassRes.fallbackOccurred, true);
+    assert.equal(twoPassRes.editorialWarnings?.length, 3, "Expected 3 clean editorialWarnings merged from Pass 2");
+    assert.ok(progressEvents.some((e) => e.phase === "mapping"), "onProgress must signal mapping phase");
+
+    // Apply Post-AI Verifier + autoFixDocx and verify ALL OOXML invariants hold
+    const fixed2PassBlob = await autoFixDocx(file2Pass, skripsiRule, {
+      mode: "ai",
+      aiAnalysis: twoPassRes,
+    });
+    const fixed2PassZip = await JSZip.loadAsync(await fixed2PassBlob.arrayBuffer());
+    const fixed2PassDoc = parser.parseFromString(
+      await fixed2PassZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const outPs = Array.from(fixed2PassDoc.getElementsByTagNameNS(W_NS, "p"));
+
+    // Cover <w:sectPr> must sit ON "Tahun 2025", never on an earlier cover paragraph
+    const yearPara = outPs.find((p) => getParaText(p) === "Tahun 2025");
+    assert.ok(yearPara, "'Tahun 2025' missing in output");
+    assert.ok(
+      directChild(directChild(yearPara, "pPr"), "sectPr"),
+      "Cover <w:sectPr> must be attached onto trailing cover line 'Tahun 2025' via documentMap.coverRange"
+    );
+
+    // INTISARI & DAFTAR ISI must stay CENTERED and must NOT receive duplicate pageBreakBefore after br=page / sectPr
+    const intisariP = outPs.find((p) => getParaText(p) === "INTISARI");
+    assert.ok(intisariP, "INTISARI paragraph missing");
+    assert.equal(attrW(directChild(directChild(intisariP, "pPr"), "jc"), "val"), "center", "INTISARI must obey preset center alignment");
+    assert.equal(
+      directChild(directChild(intisariP, "pPr"), "pageBreakBefore"),
+      null,
+      "INTISARI preceded by cover sectPr must NOT get duplicate pageBreakBefore"
+    );
+
+    const daftarIsiP = outPs.find((p) => getParaText(p) === "DAFTAR ISI");
+    assert.ok(daftarIsiP);
+    assert.equal(attrW(directChild(directChild(daftarIsiP, "pPr"), "jc"), "val"), "center");
+    assert.equal(
+      directChild(directChild(daftarIsiP, "pPr"), "pageBreakBefore"),
+      null,
+      "DAFTAR ISI preceded by <w:br w:type='page'/> must NOT receive duplicate pageBreakBefore"
+    );
+
+    // DAFTAR PUSTAKA & LAMPIRAN wrongly marked "bibliography" + "left" by AI must remain Heading1 + center
+    for (const protectedTitle of ["DAFTAR PUSTAKA", "LAMPIRAN"]) {
+      const pEl = outPs.find((p) => getParaText(p) === protectedTitle);
+      assert.ok(pEl, `Missing protected heading '${protectedTitle}'`);
+      const pPr = directChild(pEl, "pPr");
+      assert.equal(attrW(directChild(pPr, "pStyle"), "val"), "Heading1", `'${protectedTitle}' must stay Heading1`);
+      assert.equal(attrW(directChild(pPr, "jc"), "val"), "center", `'${protectedTitle}' must stay centered`);
+    }
+
+    // Technical English terms italicized cleanly while KBBI words remain upright
+    const techPara = outPs.find((p) => getParaText(p).includes("referensi e-book"));
+    assert.ok(techPara, "Technical body paragraph missing");
+    const techRuns = [];
+    for (const r of directChildren(techPara, "r")) {
+      const t = getParaText(r);
+      if (!t) continue;
+      const iEl = directChild(directChild(r, "rPr"), "i");
+      techRuns.push({
+        text: t,
+        italic: Boolean(iEl && attrW(iEl, "val") !== "0" && attrW(iEl, "val") !== "false"),
+      });
+    }
+    for (const term of ["tools", "framework", "equation", "e-book", "e-journal"]) {
+      assert.ok(
+        techRuns.some((r) => r.italic && r.text.toLowerCase().includes(term)),
+        `Expected technical term '${term}' italicized; got ${JSON.stringify(techRuns)}`
+      );
+    }
+    for (const kbbiWord of ["tanggal", "pelanggan", "tunggal", "massal"]) {
+      assert.equal(
+        techRuns.some((r) => r.italic && r.text.toLowerCase().includes(kbbiWord)),
+        false,
+        `KBBI word '${kbbiWord}' must NEVER be italicized`
+      );
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevApiKey;
+    if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+    else process.env.GEMINI_MODEL = prevModel;
   }
 }
 

@@ -28,6 +28,7 @@ import {
   type ProcessingMode,
 } from "@/lib/docxEngine";
 import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
+import type { AiEditorialWarning } from "@/lib/aiAnalyzerTypes";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
@@ -80,6 +81,7 @@ export default function HomePage() {
     source: "ai" | "fallback-local";
     modelUsed?: string;
     fallbackReason?: string;
+    editorialWarnings?: AiEditorialWarning[];
     stats: AutoFixStats;
   } | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
@@ -404,11 +406,16 @@ export default function HomePage() {
         const aiAnalysis = await analyzeDocumentWithAi(
           file,
           blocks,
-          ({ currentBatch, totalBatches }) => {
-            setFixingLabel(
-              `Menganalisis konteks bahasa & struktur (bagian ${currentBatch}/${totalBatches})...`
-            );
-          }
+          ({ currentBatch, totalBatches, phase }) => {
+            if (phase === "mapping" || currentBatch === 0) {
+              setFixingLabel("Memetakan struktur & gaya dokumen (Pass 1)...");
+            } else {
+              setFixingLabel(
+                `Menganalisis konteks & audit editorial (${currentBatch}/${totalBatches})...`
+              );
+            }
+          },
+          rule
         );
 
         if (aiAnalysis.source === "ai") {
@@ -431,6 +438,7 @@ export default function HomePage() {
           setAiResultStatus({
             source: "ai",
             modelUsed: aiAnalysis.modelUsed,
+            editorialWarnings: aiAnalysis.editorialWarnings ?? [],
             stats: measuredStats,
           });
         } else {
@@ -497,7 +505,7 @@ export default function HomePage() {
     ? aiResultStatus.source === "ai"
       ? {
           tone: "ai" as const,
-          label: `Mode AI Aktif (${aiResultStatus.modelUsed || "gemini"}) · ${aiResultStatus.stats.headingStructureCount} heading/struktur, ${aiResultStatus.stats.pageBreakCount} page-break, ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran, ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD`,
+          label: `Mode AI Aktif (${aiResultStatus.modelUsed || "gemini"}) · ${aiResultStatus.stats.headingStructureCount} heading/struktur · ${aiResultStatus.stats.pageBreakCount} page-break${aiResultStatus.stats.numberingFixCount > 0 ? ` · ${aiResultStatus.stats.numberingFixCount} perbaikan penomoran` : ""} · ${aiResultStatus.stats.foreignItalicCount} istilah asing EYD · ${aiResultStatus.editorialWarnings?.length ?? 0} temuan editorial`,
         }
       : {
           tone: "fallback" as const,
@@ -818,6 +826,8 @@ export default function HomePage() {
                       fixedDone={fixedDone}
                       onAutoFix={handleAutoFix}
                       aiStatusPill={aiStatusPill}
+                      editorialWarnings={aiResultStatus?.editorialWarnings}
+                      showAiEditorialAudit={aiResultStatus?.source === "ai"}
                       modeLabel={
                         (ruleSourceTab === "template" && templateAnalysis) ||
                         rule.badge === "Dari Template"
