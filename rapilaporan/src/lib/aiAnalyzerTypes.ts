@@ -23,11 +23,12 @@ export interface AiDocumentAnalysis {
   roleSuggestions: AiRoleSuggestion[];
   source: "ai" | "fallback-local";
   warning?: string;
+  fallbackReason?: string;
 }
 
 export type SanitizedAiRawResponse = Omit<
   AiDocumentAnalysis,
-  "source" | "warning"
+  "source" | "warning" | "fallbackReason"
 >;
 
 const VALID_DOC_LANGUAGES = new Set(["id", "en", "mixed"]);

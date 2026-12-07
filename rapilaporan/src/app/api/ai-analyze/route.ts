@@ -119,7 +119,7 @@ export async function POST(req: Request) {
   const rate = checkRateLimit(ip);
   if (!rate.allowed) {
     return NextResponse.json(
-      { error: "RATE_LIMITED" },
+      { error: "RATE_LIMITED", reason: "Rate limit 429" },
       {
         status: 429,
         headers: { "Retry-After": String(rate.retryAfterSec ?? 60) },
@@ -131,18 +131,27 @@ export async function POST(req: Request) {
   try {
     rawBody = await req.text();
   } catch {
-    return NextResponse.json({ error: "INVALID_REQUEST" }, { status: 400 });
+    return NextResponse.json(
+      { error: "INVALID_REQUEST", reason: "Request tidak dapat dibaca (400)" },
+      { status: 400 }
+    );
   }
 
   if (rawBody.length > MAX_RAW_BODY_BYTES) {
-    return NextResponse.json({ error: "PAYLOAD_TOO_LARGE" }, { status: 413 });
+    return NextResponse.json(
+      { error: "PAYLOAD_TOO_LARGE", reason: "Ukuran payload melebihi batas (413)" },
+      { status: 413 }
+    );
   }
 
   let parsedBody: unknown;
   try {
     parsedBody = rawBody ? JSON.parse(rawBody) : {};
   } catch {
-    return NextResponse.json({ error: "INVALID_JSON" }, { status: 400 });
+    return NextResponse.json(
+      { error: "INVALID_JSON", reason: "Format JSON request tidak valid (400)" },
+      { status: 400 }
+    );
   }
 
   const bodyObj =
@@ -153,7 +162,10 @@ export async function POST(req: Request) {
 
   if (Array.isArray(rawParagraphs)) {
     if (rawParagraphs.length > MAX_PARAGRAPHS) {
-      return NextResponse.json({ error: "TOO_MANY_PARAGRAPHS" }, { status: 413 });
+      return NextResponse.json(
+        { error: "TOO_MANY_PARAGRAPHS", reason: "Jumlah paragraf melebihi batas (413)" },
+        { status: 413 }
+      );
     }
     let totalChars = 0;
     for (const item of rawParagraphs) {
@@ -162,7 +174,7 @@ export async function POST(req: Request) {
       if (typeof text === "string") {
         if (text.length > MAX_PARAGRAPH_CHARS) {
           return NextResponse.json(
-            { error: "PARAGRAPH_TOO_LONG" },
+            { error: "PARAGRAPH_TOO_LONG", reason: "Panjang paragraf melebihi batas (413)" },
             { status: 413 }
           );
         }
@@ -170,24 +182,36 @@ export async function POST(req: Request) {
       }
     }
     if (totalChars > MAX_TOTAL_CHARS) {
-      return NextResponse.json({ error: "PAYLOAD_TOO_LARGE" }, { status: 413 });
+      return NextResponse.json(
+        { error: "PAYLOAD_TOO_LARGE", reason: "Total karakter melebihi batas (413)" },
+        { status: 413 }
+      );
     }
   }
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return NextResponse.json({ error: "AI_NOT_CONFIGURED" }, { status: 503 });
+    return NextResponse.json(
+      { error: "AI_NOT_CONFIGURED", reason: "API key belum diset di server" },
+      { status: 503 }
+    );
   }
 
   if (!Array.isArray(rawParagraphs) || rawParagraphs.length === 0) {
-    return NextResponse.json({ error: "INVALID_PARAGRAPHS" }, { status: 400 });
+    return NextResponse.json(
+      { error: "INVALID_PARAGRAPHS", reason: "Daftar paragraf kosong (400)" },
+      { status: 400 }
+    );
   }
 
   const paragraphs: AiParagraphInput[] = [];
   const allowedIndices = new Set<number>();
   for (const item of rawParagraphs) {
     if (!item || typeof item !== "object") {
-      return NextResponse.json({ error: "INVALID_PARAGRAPHS" }, { status: 400 });
+      return NextResponse.json(
+        { error: "INVALID_PARAGRAPHS", reason: "Item paragraf tidak valid (400)" },
+        { status: 400 }
+      );
     }
     const rec = item as Record<string, unknown>;
     if (
@@ -196,7 +220,10 @@ export async function POST(req: Request) {
       rec.index < 0 ||
       typeof rec.text !== "string"
     ) {
-      return NextResponse.json({ error: "INVALID_PARAGRAPHS" }, { status: 400 });
+      return NextResponse.json(
+        { error: "INVALID_PARAGRAPHS", reason: "Struktur paragraf tidak valid (400)" },
+        { status: 400 }
+      );
     }
     const text = rec.text.trim();
     if (!text) continue;
@@ -264,9 +291,34 @@ export async function POST(req: Request) {
     });
 
     if (!geminiRes.ok) {
+      let upstreamStatusCode = "";
+      try {
+        const errJson = (await geminiRes.json()) as {
+          error?: { status?: string };
+        };
+        if (typeof errJson?.error?.status === "string") {
+          upstreamStatusCode = errJson.error.status.trim().slice(0, 40);
+        }
+      } catch {
+        // Abaikan error body non-JSON
+      }
+      const status = geminiRes.status;
+      const reason =
+        status === 404
+          ? `Model 404 / tidak ditemukan (${model})`
+          : status === 429
+            ? "Rate limit 429"
+            : status === 401 || status === 403
+              ? `API key ditolak (${status})`
+              : status === 400
+                ? `Request ditolak API (400${upstreamStatusCode ? `: ${upstreamStatusCode}` : ""})`
+                : status >= 500
+                  ? `Server Gemini bermasalah (${status})`
+                  : `Error upstream Gemini (${status})`;
+
       return NextResponse.json(
-        { error: "AI_UPSTREAM_ERROR", status: geminiRes.status },
-        { status: 502 }
+        { error: "AI_UPSTREAM_ERROR", status, reason },
+        { status: status === 429 ? 429 : 502 }
       );
     }
 
@@ -289,7 +341,7 @@ export async function POST(req: Request) {
 
     if (!stripped) {
       return NextResponse.json(
-        { error: "AI_EMPTY_RESPONSE" },
+        { error: "AI_EMPTY_RESPONSE", reason: "Respons AI kosong" },
         { status: 502 }
       );
     }
@@ -305,8 +357,14 @@ export async function POST(req: Request) {
     const isTimeout =
       err instanceof Error &&
       (err.name === "TimeoutError" || err.name === "AbortError");
+    const isJsonErr = err instanceof SyntaxError;
+    const reason = isTimeout
+      ? "Timeout 45 detik"
+      : isJsonErr
+        ? "Format JSON respons AI tidak valid"
+        : "Koneksi ke Gemini API gagal";
     return NextResponse.json(
-      { error: isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR" },
+      { error: isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR", reason },
       { status: isTimeout ? 504 : 502 }
     );
   }

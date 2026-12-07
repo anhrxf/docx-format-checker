@@ -2416,7 +2416,7 @@ async function verifyHybridAiMode() {
   const origFetch = globalThis.fetch;
 
   try {
-    // A. Route Handler: 503 when GEMINI_API_KEY missing
+    // A. Route Handler: 503 when GEMINI_API_KEY missing + clear diagnostic reason
     delete process.env.GEMINI_API_KEY;
     const req503 = new Request("http://localhost/api/ai-analyze", {
       method: "POST",
@@ -2429,6 +2429,16 @@ async function verifyHybridAiMode() {
     assert.equal(res503.status, 503, `Expected 503 without GEMINI_API_KEY, got ${res503.status}`);
     const body503 = await res503.json();
     assert.equal(body503.error, "AI_NOT_CONFIGURED");
+    assert.equal(body503.reason, "API key belum diset di server");
+
+    // Local Mode blind regex check: words with double consonants or -ing/-al MUST NEVER italicize
+    assert.deepEqual(
+      findForeignSpans(
+        "Pada tanggal 10 Januari, Motto kami adalah membantu Pendamping dan pelanggan dengan anggaran tunggal secara massal maupun daring saling terhubung."
+      ),
+      [],
+      "Indonesian words (tanggal, Motto, Pendamping, pelanggan, anggaran, tunggal, massal, daring, saling) must yield 0 foreign spans in Local Mode"
+    );
 
     // B. Route Handler: 413 on oversized paragraph count (> 80) and oversized chars (> 25,000)
     process.env.GEMINI_API_KEY = "dummy-test-key";
@@ -2569,6 +2579,48 @@ async function verifyHybridAiMode() {
     assert.equal(parsed35Body.generationConfig?.thinkingConfig, undefined);
     assert.equal(parsed35Body.generationConfig?.temperature, undefined);
 
+    // Upstream 404, 429, and TimeoutError return explicit non-sensitive reasons
+    process.env.GEMINI_MODEL = "gemini-3.8-flash";
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    const res404 = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.7" },
+        body: JSON.stringify({ paragraphs: [{ index: 0, text: "Uji.", localRole: "body" }] }),
+      })
+    );
+    assert.equal(res404.status, 502);
+    const json404 = await res404.json();
+    assert.ok(json404.reason.includes("404"), `Expected 404 reason, got ${json404.reason}`);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED" } }), { status: 429 });
+    const res429 = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.8" },
+        body: JSON.stringify({ paragraphs: [{ index: 0, text: "Uji.", localRole: "body" }] }),
+      })
+    );
+    assert.equal(res429.status, 429);
+    const json429 = await res429.json();
+    assert.ok(json429.reason.includes("429"), `Expected 429 reason, got ${json429.reason}`);
+
+    globalThis.fetch = async () => {
+      const err = new Error("Aborted");
+      err.name = "TimeoutError";
+      throw err;
+    };
+    const resTimeout = await aiAnalyzePost(
+      new Request("http://localhost/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.9" },
+        body: JSON.stringify({ paragraphs: [{ index: 0, text: "Uji.", localRole: "body" }] }),
+      })
+    );
+    assert.equal(resTimeout.status, 504);
+    const jsonTimeout = await resTimeout.json();
+    assert.equal(jsonTimeout.reason, "Timeout 45 detik");
+
     // D. Client fallback when /api/ai-analyze fails (network / 503) + English response sanitizer check
     const enSanitized = sanitizeRawAiResponse({
       documentLanguage: "en",
@@ -2596,9 +2648,16 @@ async function verifyHybridAiMode() {
       "word/document.xml",
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
         `<w:p><w:r><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t>Disetujui oleh Dekan.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Disetujui pada tanggal 10 Januari oleh Pendamping dan Dekan.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>MOTTO</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Motto kami membantu pelanggan dengan software sederhana.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>PERNYATAAN KEASLIAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Karya ini selesai pada tanggal 12 Maret tanpa plagiarisme.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Terima kasih untuk Pendamping dan anggaran dukungan software uji.</w:t></w:r></w:p>` +
         `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
-        `<w:p><w:r><w:t xml:space="preserve">Penelitian di PT Nusantara Smart Logistics meneliti uji in vitro, pencatatan accrual basis, asas actus reus (Brown et al., 2021; Smith, 2020), investasi modal, serta komponen modal dialog untuk pelanggan tunggal secara massal daring melalui sistem web normalisasi dan label produk. Lampiran https://example.com/api serta laporan_keuangan.csv memakai API HTML dan user_id_key.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">Penelitian di PT Nusantara Smart Logistics meneliti uji in vitro, pencatatan accrual basis, asas actus reus (Brown et al., 2021; Smith, 2020), investasi modal, serta komponen modal dialog untuk pelanggan tunggal secara massal daring melalui sistem web normalisasi dan label produk pada tanggal tersebut. Lampiran https://example.com/api serta laporan_keuangan.csv memakai API HTML dan user_id_key.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Pengujian memakai alur workflow dan database terpisah.</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Tinjauan Farmakologi Klinis</w:t></w:r></w:p>` +
         `<w:p><w:r><w:t>Pembahasan ini melengkapi kajian klinis serta evaluasi audit anggaran perusahaan.</w:t></w:r></w:p>` +
         `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
@@ -2612,29 +2671,39 @@ async function verifyHybridAiMode() {
     const rule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
     const preBlocks = await classifyDocxBlocksForAnalysis(hybridFile, rule);
 
-    // Simulate client network/API 503 failure -> clean fallback-local
-    globalThis.fetch = async () => new Response(JSON.stringify({ error: "AI_NOT_CONFIGURED" }), { status: 503 });
+    // Simulate client API 404 with diagnostic reason -> clean fallback-local carrying exact reason
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: "AI_UPSTREAM_ERROR",
+          status: 404,
+          reason: "Model 404 / tidak ditemukan (gemini-3.8-flash)",
+        }),
+        { status: 502 }
+      );
     const fallbackResult = await analyzeDocumentWithAi(hybridFile, preBlocks);
     assert.equal(fallbackResult.source, "fallback-local");
-    assert.ok(fallbackResult.warning && fallbackResult.warning.length > 0);
+    assert.equal(fallbackResult.fallbackReason, "Model 404 / tidak ditemukan (gemini-3.8-flash)");
+    assert.ok(fallbackResult.warning?.includes("Model 404 / tidak ditemukan"));
 
     // Simulate /api/ai-analyze returning rich hybrid guidance INCLUDING deliberate KBBI/URL/citation traps
     globalThis.fetch = async (_url, init) => {
       const reqPayload = JSON.parse(String(init?.body ?? "{}"));
-      // LEMBAR PENGESAHAN (idx 0 & 1) must be excluded from batch sent to AI
       const sentTexts = reqPayload.paragraphs.map((p) => p.text);
-      assert.equal(
-        sentTexts.some((t) => /Disetujui oleh Dekan/i.test(t)),
-        false,
-        "Pengesahan text must never be uploaded to AI"
-      );
+      for (const excludedText of [/Pendamping dan Dekan/i, /Motto kami/i, /plagiarisme/i, /anggaran dukungan/i]) {
+        assert.equal(
+          sentTexts.some((t) => excludedText.test(t)),
+          false,
+          `Front-matter boilerplate (${excludedText}) must never be uploaded to AI`
+        );
+      }
       return new Response(
         JSON.stringify({
           documentLanguage: "id",
           detectedProperNouns: ["PT Nusantara Smart Logistics"],
           paragraphDecisions: [
             {
-              index: 3,
+              index: 9,
               italicTerms: [
                 "in vitro",
                 "accrual basis",
@@ -2642,6 +2711,9 @@ async function verifyHybridAiMode() {
                 "modal dialog",
                 "et al.",
                 "pelanggan",
+                "tanggal",
+                "Pendamping",
+                "Motto",
                 "https://example.com/api",
                 "laporan_keuangan.csv",
                 "Brown",
@@ -2649,8 +2721,12 @@ async function verifyHybridAiMode() {
               ],
               excludeTerms: ["modal"],
             },
+            {
+              index: 10,
+              italicTerms: [], // AI explicitly chose NO italics here (whereas Local Mode WOULD italicize workflow/database!)
+            },
           ],
-          roleSuggestions: [{ index: 4, suggestedRole: "h2", confidence: "high" }],
+          roleSuggestions: [{ index: 11, suggestedRole: "h2", confidence: "high" }],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
@@ -2659,15 +2735,14 @@ async function verifyHybridAiMode() {
     const aiAnalysis = await analyzeDocumentWithAi(hybridFile, preBlocks);
     assert.equal(aiAnalysis.source, "ai");
 
-    // E. Apply Hybrid AI autoFixDocx with Auto-Correct ON
-    const fixedHybridBlob = await autoFixDocx(hybridFile, rule, { aiAnalysis });
-    const fixedZip = await JSZip.loadAsync(await fixedHybridBlob.arrayBuffer());
-    const fixedXml = await fixedZip.file("word/document.xml").async("text");
-    const fixedDoc = parser.parseFromString(fixedXml, "application/xml");
-    const fixedPs = Array.from(fixedDoc.getElementsByTagNameNS(W_NS, "p"));
-    const bodyPara = fixedPs.find((p) => getParaText(p).includes("PT Nusantara Smart Logistics"));
-    assert.ok(bodyPara, "Hybrid body paragraph missing after autoFixDocx");
-
+    // Local Mode OFF run vs AI Mode ON run MUST differ meaningfully (AI is authoritative!)
+    const fixedLocalBlob = await autoFixDocx(hybridFile, rule);
+    const localZip = await JSZip.loadAsync(await fixedLocalBlob.arrayBuffer());
+    const localDoc = parser.parseFromString(
+      await localZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const localPs = Array.from(localDoc.getElementsByTagNameNS(W_NS, "p"));
     const collectItalicRunsText = (pEl) => {
       const styled = [];
       for (const r of directChildren(pEl, "r")) {
@@ -2680,6 +2755,37 @@ async function verifyHybridAiMode() {
       }
       return styled;
     };
+    const localPara10 = localPs.find((p) => getParaText(p).includes("alur workflow dan database"));
+    assert.ok(
+      collectItalicRunsText(localPara10).some((rs) => rs.italic && rs.text.includes("workflow")),
+      "Local Mode OFF should italicize dictionary word 'workflow'"
+    );
+    // Boilerplate paragraphs must remain completely non-italic even in Local Mode
+    for (const bpText of ["Pendamping dan Dekan", "Motto kami", "tanggal 12 Maret", "anggaran dukungan"]) {
+      const bp = localPs.find((p) => getParaText(p).includes(bpText));
+      assert.ok(bp, `Missing boilerplate para '${bpText}'`);
+      assert.equal(
+        collectItalicRunsText(bp).some((rs) => rs.italic),
+        false,
+        `Boilerplate '${bpText}' must stay plain upright in Local Mode`
+      );
+    }
+
+    // E. Apply Hybrid AI autoFixDocx with Auto-Correct ON
+    const fixedHybridBlob = await autoFixDocx(hybridFile, rule, { aiAnalysis });
+    const fixedZip = await JSZip.loadAsync(await fixedHybridBlob.arrayBuffer());
+    const fixedXml = await fixedZip.file("word/document.xml").async("text");
+    const fixedDoc = parser.parseFromString(fixedXml, "application/xml");
+    const fixedPs = Array.from(fixedDoc.getElementsByTagNameNS(W_NS, "p"));
+    const bodyPara = fixedPs.find((p) => getParaText(p).includes("PT Nusantara Smart Logistics"));
+    assert.ok(bodyPara, "Hybrid body paragraph missing after autoFixDocx");
+
+    const aiPara10 = fixedPs.find((p) => getParaText(p).includes("alur workflow dan database"));
+    assert.equal(
+      collectItalicRunsText(aiPara10).some((rs) => rs.italic),
+      false,
+      "Mode AI ON must be authoritative (must NOT union with Local Mode 'workflow'/'database' when AI returned italicTerms: [])"
+    );
 
     const runStates = collectItalicRunsText(bodyPara);
     const hasRunState = (needle, expectedItalic) =>
@@ -2697,6 +2803,7 @@ async function verifyHybridAiMode() {
       "investasi modal",
       "PT Nusantara Smart Logistics",
       "pelanggan",
+      "tanggal",
       "tunggal",
       "massal",
       "daring",

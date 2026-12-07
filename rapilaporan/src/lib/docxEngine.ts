@@ -2947,7 +2947,13 @@ async function setupSectionsAndPageNumbering(
   return { blocks, sectionMaxWidthEmu, sectionPrintableTwip };
 }
 
-function isForeignTermBlockEligible(blk: ClassifiedBlock): boolean {
+const FOREIGN_BOILERPLATE_ZONE_START_RE =
+  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|PUSTAKA)|TABLE\s+OF\s+CONTENTS|REFERENCES|WORKS\s+CITED|BIBLIOGRAPHY)\b/i;
+
+const FOREIGN_BODY_RESUME_RE =
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|ABSTRACT|ABSTRAK|SYSTEM\s+REQUEST|TINJAUAN\s+PUSTAKA|METODOLOGI|HASIL\s+DAN\s+PEMBAHASAN|PEMBAHASAN|KESIMPULAN|PENUTUP|LAMPIRAN\b)/i;
+
+function isForeignTermBlockRoleEligible(blk: ClassifiedBlock): boolean {
   return (
     blk.role === "body" ||
     blk.role === "list" ||
@@ -2957,16 +2963,73 @@ function isForeignTermBlockEligible(blk: ClassifiedBlock): boolean {
   );
 }
 
+function collectForeignEligibleBlocks(
+  blocks: ClassifiedBlock[]
+): ClassifiedBlock[] {
+  const eligible: ClassifiedBlock[] = [];
+  let inBoilerplateZone = false;
+
+  for (const blk of blocks) {
+    if (blk.el.localName !== "p") continue;
+    const txt = blk.text.trim();
+    if (!txt) continue;
+
+    if (
+      blk.role === "cover" ||
+      blk.role === "cover-table" ||
+      blk.role === "toc-heading" ||
+      blk.role === "toc-entry" ||
+      blk.role === "toc" ||
+      blk.role === "bibliography" ||
+      blk.role === "signature"
+    ) {
+      if (blk.role === "toc-heading" || blk.role === "bibliography") {
+        inBoilerplateZone = true;
+      }
+      continue;
+    }
+
+    const isStructuralMarker =
+      blk.role === "h1" ||
+      blk.role === "h2" ||
+      blk.role === "abstract-heading" ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt);
+
+    if (
+      FOREIGN_BOILERPLATE_ZONE_START_RE.test(txt) &&
+      (isStructuralMarker || txt.length <= 80)
+    ) {
+      inBoilerplateZone = true;
+      continue;
+    }
+
+    if (isStructuralMarker && FOREIGN_BODY_RESUME_RE.test(txt)) {
+      inBoilerplateZone = false;
+    }
+
+    if (inBoilerplateZone) continue;
+
+    if (isForeignTermBlockRoleEligible(blk)) {
+      eligible.push(blk);
+    }
+  }
+
+  return eligible;
+}
+
 function shouldCheckForeignTerms(
   rule: FormatRule,
   blocks: ClassifiedBlock[],
   aiAnalysis?: AiDocumentAnalysis
 ): boolean {
-  if (!rule.italicizeForeignTerms) return false;
   if (aiAnalysis?.source === "ai") {
     if (aiAnalysis.documentLanguage === "en") return false;
-    return true;
+    return (
+      rule.italicizeForeignTerms !== false ||
+      aiAnalysis.paragraphDecisions.some((d) => d.italicTerms.length > 0)
+    );
   }
+  if (!rule.italicizeForeignTerms) return false;
   const samples: string[] = [];
   for (const b of blocks) {
     if (
@@ -3061,6 +3124,7 @@ function buildHybridForeignFinder(
   }
 
   const opts: HybridForeignOptions = {
+    aiAuthoritative: true,
     aiProperNouns: aiAnalysis.detectedProperNouns,
     aiItalicTerms,
     aiExcludeTerms,
@@ -3817,8 +3881,7 @@ export async function auditDocx(
     let unitalicizedForeignCount = 0;
     const foreignExamples: string[] = [];
     const seenExamples = new Set<string>();
-    for (const blk of blocks) {
-      if (!isForeignTermBlockEligible(blk) || blk.el.localName !== "p") continue;
+    for (const blk of collectForeignEligibleBlocks(blocks)) {
       const { fullText, chunks } = extractParagraphRunTextMap(
         blk.el,
         blk.pStyleVal,
@@ -5271,19 +5334,17 @@ export async function autoFixDocx(
   }
 
   if (shouldCheckForeignTerms(rule, blocks, options?.aiAnalysis)) {
-    for (const blk of blocks) {
-      if (removedSet.has(blk.el) || blk.el.localName !== "p") continue;
-      if (isForeignTermBlockEligible(blk)) {
-        const origIndices = origParaIndicesMap.get(blk.el) ?? [];
-        const finder = buildHybridForeignFinder(options?.aiAnalysis, origIndices);
-        applyItalicSpansToParagraph(
-          doc,
-          blk.el,
-          blk.pStyleVal,
-          styleCtx,
-          finder
-        );
-      }
+    for (const blk of collectForeignEligibleBlocks(blocks)) {
+      if (removedSet.has(blk.el)) continue;
+      const origIndices = origParaIndicesMap.get(blk.el) ?? [];
+      const finder = buildHybridForeignFinder(options?.aiAnalysis, origIndices);
+      applyItalicSpansToParagraph(
+        doc,
+        blk.el,
+        blk.pStyleVal,
+        styleCtx,
+        finder
+      );
     }
   }
 

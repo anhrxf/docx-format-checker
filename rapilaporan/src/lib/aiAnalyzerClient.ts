@@ -14,7 +14,7 @@ const MAX_BATCH_CHARS = 10_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 
 const FRONT_MATTER_PENGESAHAN_START_RE =
-  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|SURAT\s+PERNYATAAN|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS)\b/i;
+  /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+)?)?|MOTTO(?:\s+(?:DAN|&)\s+PERSEMBAHAN)?|PERSEMBAHAN|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|PUSTAKA)|TABLE\s+OF\s+CONTENTS|REFERENCES|WORKS\s+CITED|BIBLIOGRAPHY)\b/i;
 
 const BODY_CONTENT_START_RE =
   /^(?:BAB\s+[IVXLCDM0-9]+\b|\d+\.\d+\.?\s+\S|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|ABSTRACT|ABSTRAK|SYSTEM\s+REQUEST)\b/i;
@@ -32,14 +32,15 @@ const ELIGIBLE_AI_ROLES = new Set([
   "abstract-body",
 ]);
 
-function makeFallbackAnalysis(warning: string): AiDocumentAnalysis {
+function makeFallbackAnalysis(reason: string): AiDocumentAnalysis {
   return {
     documentLanguage: "id",
     detectedProperNouns: [],
     paragraphDecisions: [],
     roleSuggestions: [],
     source: "fallback-local",
-    warning,
+    warning: `Fallback ke Mode Lokal (${reason})`,
+    fallbackReason: reason,
   };
 }
 
@@ -66,9 +67,7 @@ export async function analyzeDocumentWithAi(
       const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
       const docFile = zip.file("word/document.xml");
       if (!docFile) {
-        return makeFallbackAnalysis(
-          "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
-        );
+        return makeFallbackAnalysis("Struktur word/document.xml tidak ditemukan");
       }
       const parser = new DOMParser();
       const doc = parser.parseFromString(
@@ -77,9 +76,7 @@ export async function analyzeDocumentWithAi(
       );
       const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
       if (!body) {
-        return makeFallbackAnalysis(
-          "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
-        );
+        return makeFallbackAnalysis("Struktur <w:body> tidak ditemukan");
       }
       findDirectChildren(body, "p").forEach((pEl, idx) =>
         directParaIndexMap.set(pEl, idx)
@@ -167,9 +164,31 @@ export async function analyzeDocumentWithAi(
       });
 
       if (!res.ok) {
-        return makeFallbackAnalysis(
-          "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
-        );
+        let serverReason = "";
+        try {
+          const errPayload = (await res.json()) as {
+            reason?: string;
+            error?: string;
+            status?: number;
+          };
+          if (typeof errPayload?.reason === "string" && errPayload.reason.trim()) {
+            serverReason = errPayload.reason.trim();
+          }
+        } catch {
+          // Abaikan payload non-JSON
+        }
+        const reason =
+          serverReason ||
+          (res.status === 503
+            ? "API key belum diset di server"
+            : res.status === 429
+              ? "Rate limit 429"
+              : res.status === 504
+                ? "Timeout 45 detik"
+                : res.status === 404
+                  ? "Endpoint AI 404 / tidak ditemukan"
+                  : `HTTP ${res.status}`);
+        return makeFallbackAnalysis(reason);
       }
 
       const json = (await res.json()) as unknown;
@@ -209,9 +228,11 @@ export async function analyzeDocumentWithAi(
         documentLanguage === "en" ? [] : Array.from(suggestionsByIndex.values()),
       source: "ai",
     };
-  } catch {
-    return makeFallbackAnalysis(
-      "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
-    );
+  } catch (err) {
+    const reason =
+      err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")
+        ? "Timeout koneksi ke server AI"
+        : "Server API AI tidak terjangkau";
+    return makeFallbackAnalysis(reason);
   }
 }

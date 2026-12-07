@@ -6,6 +6,7 @@ export interface ForeignSpan {
 }
 
 export interface HybridForeignOptions {
+  aiAuthoritative?: boolean;
   aiProperNouns?: string[];
   aiItalicTerms?: string[];
   aiExcludeTerms?: string[];
@@ -211,6 +212,7 @@ const ID_ONLY_WORDS = new Set([
   "hidung", "cacing", "dinding", "bimbing", "banting", "banding", "hebat",
   "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling",
   "kluster", "ritel", "promosi", "normalisasi", "stok", "desain",
+  "tanggal", "motto", "pendamping",
 ]);
 
 // Kata serapan baku KBBI yang ejaannya sama persis dengan bahasa Inggris
@@ -239,7 +241,7 @@ const HARD_KBBI_TRAP_WORDS = new Set([
   "label", "kluster", "ritel", "diskon", "promosi", "survei",
   "audit", "algoritma", "implementasi", "evaluasi", "validasi",
   "normalisasi", "aplikasi", "web", "admin", "stok", "desain",
-  "modal",
+  "modal", "tanggal", "motto", "pendamping",
 ]);
 
 // Frasa / ungkapan asing multikata & singkatan Latin ilmiah (match case-insensitive)
@@ -449,28 +451,17 @@ const FOREIGN_PHRASE_RES: RegExp[] = FOREIGN_PHRASES
     return new RegExp(`${prefixBoundary}${escaped}${suffixBoundary}`, "gi");
   });
 
-function isStrongForeignMorphology(lower: string): boolean {
-  if (lower.length < 4) return false;
-  if (INDONESIAN_ALL_KNOWN.has(lower)) return false;
-
-  // Akhiran Inggris khas (termasuk turunan jamak/lampau/adjektiva seperti -tional, -ments, -abled)
-  if (
-    /(?:tion|sion|ment|ness|ship|ance|ence|able|ible|ious|eous|ough|ight|ould|edge|logy|graphy|scopy|metry|ize|ise|ward|wise|less|ful)(?:al|ally|ary|ity|s|es|ed|ing|er|ers)?$/.test(
-      lower
-    )
-  ) {
-    // Kecualikan kata serapan Indonesia berakhiran -sional/-stansi/-si
-    if (!/(?:sional|nansi|nsial)$/.test(lower)) {
-      return true;
-    }
+function hasCuratedForeignStem(lower: string): boolean {
+  if (lower.length < 5) return false;
+  if (INDONESIAN_ALL_KNOWN.has(lower) || HARD_KBBI_TRAP_WORDS.has(lower)) {
+    return false;
   }
-
-  // Jangan terapkan fallback morfologi ringan bila polanya menyerupai kata berimbuhan Indonesia
   if (isLikelyIndonesianAffixedWord(lower)) {
     return false;
   }
 
-  // Cek bentuk dasar dari infleksi Inggris reguler (-s, -es, -ies, -ed, -ied)
+  // Hanya terima infleksi reguler Inggris (-s, -es, -ies, -ed, -ied) jika bentuk dasarnya
+  // terdaftar secara eksplisit di kamus FOREIGN_SINGLE_WORDS (tanpa heuristik akhiran/konsonan ganda).
   const stemCandidates: string[] = [];
   if (lower.endsWith("ies") && lower.length >= 6) {
     stemCandidates.push(`${lower.slice(0, -3)}y`);
@@ -484,41 +475,13 @@ function isStrongForeignMorphology(lower: string): boolean {
     stemCandidates.push(lower.slice(0, -2), lower.slice(0, -1));
   }
   for (const stem of stemCandidates) {
-    if (!INDONESIAN_ALL_KNOWN.has(stem) && FOREIGN_SINGLE_WORDS.has(stem)) {
+    if (
+      !INDONESIAN_ALL_KNOWN.has(stem) &&
+      !HARD_KBBI_TRAP_WORDS.has(stem) &&
+      FOREIGN_SINGLE_WORDS.has(stem)
+    ) {
       return true;
     }
-  }
-
-  // Kata berakhiran -ing panjang yang bukan kata dasar Indonesia
-  if (lower.length >= 6 && /ing$/.test(lower)) {
-    return true;
-  }
-
-  // Kata berakhiran konsonan + y (>= 4 huruf: study, query, policy, company, memory, ...)
-  if (/[bcdfghjklmnpqrstvwxz]y$/.test(lower)) {
-    return true;
-  }
-
-  // Akhiran Inggris -ic / -ate / -ive / -ly >= 5 huruf
-  if (lower.length >= 5 && /(?:ic|ate|ive|ly)$/.test(lower)) {
-    return true;
-  }
-
-  // Pola ortografi asing yang absen di ejaan Indonesia
-  if (/^(?:wh|th)/.test(lower) || /qu|wh|tch|dge/.test(lower)) {
-    return true;
-  }
-  if (/sh/.test(lower) && !/^shol|^shal/.test(lower)) {
-    return true;
-  }
-  if (/(?:ll|ss|tt|ff|pp|dd|gg|cc|ee|oo|ck)/.test(lower)) {
-    if (/(?:oo)/.test(lower) && /^koord|^kooper|^zoo/.test(lower)) {
-      return false;
-    }
-    return true;
-  }
-  if (/[bcdfghjklmnpqrstvwxz][cx]$/.test(lower) || /x/.test(lower)) {
-    return true;
   }
 
   return false;
@@ -530,17 +493,7 @@ function isLikelyIndonesianAffixedWord(lower: string): boolean {
     return false;
   }
   if (/^(?:meng|meny|mem|men|me|peng|peny|pem|pen|ber|ter|di|ke|se)[a-z]{4,}$/.test(lower)) {
-    if (/(?:kan|nya|lah|kah|an|i)$/.test(lower)) {
-      return true;
-    }
-    // Cek bila bukan ciri morfologi Inggris
-    if (
-      !/(?:tion|sion|ment|ness|able|ible|ous|ing|oo|ee|ll|ss|tt|ff|pp|qu|wh|sh|[bcdfghjklmnpqrstvwxz]y)$/.test(
-        lower
-      )
-    ) {
-      return true;
-    }
+    return true;
   }
   if (/^[a-z]{3,}(?:kan|nya|lah|kah|isasi)$/.test(lower)) {
     return true;
@@ -557,18 +510,18 @@ function classifySingleWordToken(rawWord: string, atClauseStart: boolean): boole
   if (/[a-z][A-Z]/.test(rawWord) || /\./.test(rawWord)) return false;
 
   const lower = rawWord.toLowerCase();
-  if (INDONESIAN_ALL_KNOWN.has(lower)) return false;
+  if (INDONESIAN_ALL_KNOWN.has(lower) || HARD_KBBI_TRAP_WORDS.has(lower)) return false;
   if (PROPER_NOUNS_AND_BRANDS.has(lower)) return false;
 
   if (FOREIGN_SINGLE_WORDS.has(lower)) return true;
 
-  // Kata TitleCase di tengah kalimat tanpa kecocokan kamus / morfologi kuat diasumsikan nama diri/instansi
+  // Kata TitleCase di tengah kalimat tanpa kecocokan langsung di kamus diasumsikan nama diri/instansi/judul
   const isTitleCase = /^[A-Z][a-z]+$/.test(rawWord);
   if (isTitleCase && !atClauseStart) {
-    return isStrongForeignMorphology(lower) && !isLikelyIndonesianAffixedWord(lower);
+    return false;
   }
 
-  return isStrongForeignMorphology(lower);
+  return hasCuratedForeignStem(lower);
 }
 
 function computeProtectedRanges(text: string): TextRange[] {
@@ -672,7 +625,7 @@ function isCitationAuthorContext(
   return false;
 }
 
-function isValidAiItalicCandidate(term: string): boolean {
+export function isValidAiItalicCandidate(term: string): boolean {
   const trimmed = term.trim();
   if (trimmed.length < 2 || trimmed.length > 120 || /[\r\n]/.test(trimmed)) {
     return false;
@@ -801,7 +754,7 @@ function detectForeignClauseSpans(
       }
       if (
         FOREIGN_SINGLE_WORDS.has(lower) ||
-        isStrongForeignMorphology(lower)
+        hasCuratedForeignStem(lower)
       ) {
         foreignHits++;
       } else if (/^[A-Z][a-z]+$/.test(w) && i > 0) {
@@ -914,99 +867,103 @@ export function findForeignSpans(
   ];
   const rawSpans: ForeignSpan[] = [...aiSpans];
 
-  // 1. Deteksi kalimat atau kutipan berbahasa asing penuh
-  rawSpans.push(...detectForeignClauseSpans(text, protectedRanges));
+  // Saat Mode AI aktif (aiAuthoritative), keputusan AI yang sudah lolos guard keras menjadi otoritas utama
+  // dan TIDAK digabung secara membabi-buta dengan heuristik regex lokal.
+  if (!hybridOpts?.aiAuthoritative) {
+    // 1. Deteksi kalimat atau kutipan berbahasa asing penuh
+    rawSpans.push(...detectForeignClauseSpans(text, protectedRanges));
 
-  // 2. Deteksi frasa multikata & ungkapan Latin baku
-  for (const re of FOREIGN_PHRASE_RES) {
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(text)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (overlapsProtected(start, end, protectedRanges)) continue;
-      if (isCitationAuthorContext(text, start, end, m[0])) continue;
-      rawSpans.push({
-        start,
-        end,
-        term: m[0],
-        kind: "phrase",
-      });
+    // 2. Deteksi frasa multikata & ungkapan Latin baku
+    for (const re of FOREIGN_PHRASE_RES) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (overlapsProtected(start, end, protectedRanges)) continue;
+        if (isCitationAuthorContext(text, start, end, m[0])) continue;
+        rawSpans.push({
+          start,
+          end,
+          term: m[0],
+          kind: "phrase",
+        });
+      }
     }
-  }
 
-  // 3. Deteksi kata tunggal & bentuk berimbuhan Indonesia ber-strip (mis. di-download, database-nya)
-  const wordRe = /[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*/g;
-  let wm: RegExpExecArray | null;
-  while ((wm = wordRe.exec(text)) !== null) {
-    const raw = wm[0];
-    const start = wm.index;
-    const end = start + raw.length;
-    if (overlapsProtected(start, end, protectedRanges)) continue;
-    if (isCitationAuthorContext(text, start, end, raw)) continue;
-    if (rawSpans.some((s) => start >= s.start && end <= s.end)) continue;
+    // 3. Deteksi kata tunggal & bentuk berimbuhan Indonesia ber-strip (mis. di-download, database-nya)
+    const wordRe = /[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*/g;
+    let wm: RegExpExecArray | null;
+    while ((wm = wordRe.exec(text)) !== null) {
+      const raw = wm[0];
+      const start = wm.index;
+      const end = start + raw.length;
+      if (overlapsProtected(start, end, protectedRanges)) continue;
+      if (isCitationAuthorContext(text, start, end, raw)) continue;
+      if (rawSpans.some((s) => start >= s.start && end <= s.end)) continue;
 
-    // Tentukan apakah berada di awal kalimat/klausa
-    const beforeCtx = text.slice(Math.max(0, start - 3), start);
-    const atClauseStart = start === 0 || /(?:^|[.!?:;("\u201C]\s*)$/.test(beforeCtx);
+      // Tentukan apakah berada di awal kalimat/klausa
+      const beforeCtx = text.slice(Math.max(0, start - 3), start);
+      const atClauseStart = start === 0 || /(?:^|[.!?:;("\u201C]\s*)$/.test(beforeCtx);
 
-    if (raw.includes("-")) {
-      const parts = raw.split("-");
-      const firstLower = parts[0].toLowerCase();
-      const lastLower = parts[parts.length - 1].toLowerCase();
+      if (raw.includes("-")) {
+        const parts = raw.split("-");
+        const firstLower = parts[0].toLowerCase();
+        const lastLower = parts[parts.length - 1].toLowerCase();
 
-      if (parts.length >= 2 && ID_HYPHEN_PREFIXES.has(firstLower)) {
-        const stem = parts.slice(1).join("-");
-        const stemStart = start + parts[0].length + 1;
-        const stemEnd = end;
+        if (parts.length >= 2 && ID_HYPHEN_PREFIXES.has(firstLower)) {
+          const stem = parts.slice(1).join("-");
+          const stemStart = start + parts[0].length + 1;
+          const stemEnd = end;
+          if (
+            parts.slice(1).some((p) => classifySingleWordToken(p, false)) ||
+            FOREIGN_SINGLE_WORDS.has(stem.toLowerCase())
+          ) {
+            rawSpans.push({
+              start: stemStart,
+              end: stemEnd,
+              term: text.slice(stemStart, stemEnd),
+              kind: "word",
+            });
+          }
+          continue;
+        }
+
+        if (parts.length >= 2 && ID_HYPHEN_SUFFIXES.has(lastLower)) {
+          const stem = parts.slice(0, -1).join("-");
+          const stemStart = start;
+          const stemEnd = end - parts[parts.length - 1].length - 1;
+          if (
+            parts.slice(0, -1).some((p) => classifySingleWordToken(p, atClauseStart)) ||
+            FOREIGN_SINGLE_WORDS.has(stem.toLowerCase())
+          ) {
+            rawSpans.push({
+              start: stemStart,
+              end: stemEnd,
+              term: text.slice(stemStart, stemEnd),
+              kind: "word",
+            });
+          }
+          continue;
+        }
+
+        // Kata majemuk ber-strip Inggris (real-time, open-source, e-commerce, user-friendly)
+        const lowerRaw = raw.toLowerCase();
+        const meaningfulParts = parts.filter((p) => p.toLowerCase() !== "e");
         if (
-          parts.slice(1).some((p) => classifySingleWordToken(p, false)) ||
-          FOREIGN_SINGLE_WORDS.has(stem.toLowerCase())
+          FOREIGN_SINGLE_WORDS.has(lowerRaw) ||
+          (meaningfulParts.length >= 1 &&
+            parts.some((p) => classifySingleWordToken(p, atClauseStart)) &&
+            !parts.some((p) => ID_ONLY_WORDS.has(p.toLowerCase())))
         ) {
-          rawSpans.push({
-            start: stemStart,
-            end: stemEnd,
-            term: text.slice(stemStart, stemEnd),
-            kind: "word",
-          });
+          rawSpans.push({ start, end, term: raw, kind: "word" });
         }
         continue;
       }
 
-      if (parts.length >= 2 && ID_HYPHEN_SUFFIXES.has(lastLower)) {
-        const stem = parts.slice(0, -1).join("-");
-        const stemStart = start;
-        const stemEnd = end - parts[parts.length - 1].length - 1;
-        if (
-          parts.slice(0, -1).some((p) => classifySingleWordToken(p, atClauseStart)) ||
-          FOREIGN_SINGLE_WORDS.has(stem.toLowerCase())
-        ) {
-          rawSpans.push({
-            start: stemStart,
-            end: stemEnd,
-            term: text.slice(stemStart, stemEnd),
-            kind: "word",
-          });
-        }
-        continue;
-      }
-
-      // Kata majemuk ber-strip Inggris (real-time, open-source, e-commerce, user-friendly)
-      const lowerRaw = raw.toLowerCase();
-      const meaningfulParts = parts.filter((p) => p.toLowerCase() !== "e");
-      if (
-        FOREIGN_SINGLE_WORDS.has(lowerRaw) ||
-        (meaningfulParts.length >= 1 &&
-          parts.some((p) => classifySingleWordToken(p, atClauseStart)) &&
-          !parts.some((p) => ID_ONLY_WORDS.has(p.toLowerCase())))
-      ) {
+      if (classifySingleWordToken(raw, atClauseStart)) {
         rawSpans.push({ start, end, term: raw, kind: "word" });
       }
-      continue;
-    }
-
-    if (classifySingleWordToken(raw, atClauseStart)) {
-      rawSpans.push({ start, end, term: raw, kind: "word" });
     }
   }
 

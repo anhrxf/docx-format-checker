@@ -23,6 +23,7 @@ import { FORMAT_PRESETS } from "@/lib/presets";
 import { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis } from "@/lib/docxEngine";
 import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
 import type { AiDocumentAnalysis } from "@/lib/aiAnalyzerTypes";
+import { isValidAiItalicCandidate } from "@/lib/foreignDetector";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import { applySurgicalEdit, type SurgicalEdit } from "@/lib/docxSurgicalEditor";
@@ -74,6 +75,7 @@ export default function HomePage() {
   const [aiResultStatus, setAiResultStatus] = useState<{
     source: "ai" | "fallback-local";
     warning?: string;
+    fallbackReason?: string;
     documentLanguage: "id" | "en" | "mixed";
     italicCount: number;
     properNounCount: number;
@@ -407,16 +409,20 @@ export default function HomePage() {
           }
         );
         fixOptions.aiAnalysis = aiAnalysis;
-        const uniqueAiTerms = new Set(
+        const validContextualTerms = new Set(
           aiAnalysis.paragraphDecisions.flatMap((d) =>
-            d.italicTerms.map((t) => t.trim().toLowerCase()).filter(Boolean)
+            d.italicTerms
+              .map((t) => t.trim())
+              .filter((t) => isValidAiItalicCandidate(t))
+              .map((t) => t.toLowerCase())
           )
         );
         setAiResultStatus({
           source: aiAnalysis.source,
           warning: aiAnalysis.warning,
+          fallbackReason: aiAnalysis.fallbackReason,
           documentLanguage: aiAnalysis.documentLanguage,
-          italicCount: uniqueAiTerms.size,
+          italicCount: validContextualTerms.size,
           properNounCount: aiAnalysis.detectedProperNouns.length,
         });
         setFixingLabel("Menerapkan format OOXML...");
@@ -460,6 +466,23 @@ export default function HomePage() {
         ? "Ikuti Template · Auto-Correct"
         : "Ikuti Template · Murni"
       : "Preset Standar";
+
+  const aiStatusPill = aiResultStatus
+    ? aiResultStatus.source === "ai"
+      ? {
+          tone: "ai" as const,
+          label:
+            aiResultStatus.documentLanguage === "en"
+              ? `Mode AI Aktif · 0 istilah kontekstual (Inggris penuh), ${aiResultStatus.properNounCount} entitas dilindungi`
+              : `Mode AI Aktif · ${aiResultStatus.italicCount} istilah kontekstual, ${aiResultStatus.properNounCount} entitas dilindungi`,
+        }
+      : {
+          tone: "fallback" as const,
+          label: `Fallback ke Mode Lokal (${
+            aiResultStatus.fallbackReason || "Mode AI tidak merespons"
+          })`,
+        }
+    : null;
 
   const buildTechnicalFeedbackPayload = () => {
     const ua = typeof navigator !== "undefined" ? navigator.userAgent : "Unknown";
@@ -731,28 +754,29 @@ export default function HomePage() {
                   </button>
                 </div>
 
-                {aiResultStatus && (
+                {aiStatusPill && (
                   <div
                     role="status"
-                    className={`flex items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
-                      aiResultStatus.source === "fallback-local"
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                      aiStatusPill.tone === "fallback"
                         ? "border-amber-200 bg-amber-50 text-amber-900"
-                        : "border-slate-200 bg-white text-slate-800 shadow-xs"
+                        : "border-emerald-200 bg-emerald-50/70 text-emerald-900"
                     }`}
                   >
-                    <p className="leading-relaxed">
-                      {aiResultStatus.source === "fallback-local"
-                        ? aiResultStatus.warning ||
-                          "Mode AI sedang tidak tersedia — otomatis beralih ke Mode Lokal."
-                        : aiResultStatus.documentLanguage === "en"
-                          ? `Mode AI mendeteksi dokumen berbahasa Inggris penuh — pemiringan kata asing dilewati (melindungi ${aiResultStatus.properNounCount} nama entitas).`
-                          : `AI mendeteksi ${aiResultStatus.italicCount} istilah asing kontekstual & melindungi ${aiResultStatus.properNounCount} nama entitas.`}
-                    </p>
+                    <span
+                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                        aiStatusPill.tone === "ai"
+                          ? "bg-white text-emerald-800 ring-emerald-200"
+                          : "bg-white text-amber-900 ring-amber-300"
+                      }`}
+                    >
+                      {aiStatusPill.label}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setAiResultStatus(null)}
                       aria-label="Tutup status AI"
-                      className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                      className="rounded p-0.5 text-slate-500 hover:bg-white/70 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -767,6 +791,7 @@ export default function HomePage() {
                       fixingLabel={fixingLabel}
                       fixedDone={fixedDone}
                       onAutoFix={handleAutoFix}
+                      aiStatusPill={aiStatusPill}
                       modeLabel={
                         (ruleSourceTab === "template" && templateAnalysis) ||
                         rule.badge === "Dari Template"

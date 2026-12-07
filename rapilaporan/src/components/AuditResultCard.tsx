@@ -18,6 +18,10 @@ interface AuditResultCardProps {
   fixedDone: boolean;
   onAutoFix: () => void;
   modeLabel?: string;
+  aiStatusPill?: {
+    tone: "ai" | "fallback";
+    label: string;
+  } | null;
 }
 
 export function AuditResultCard({
@@ -27,6 +31,7 @@ export function AuditResultCard({
   fixedDone,
   onAutoFix,
   modeLabel,
+  aiStatusPill,
 }: AuditResultCardProps) {
   const scoreColor =
     report.score >= 80
@@ -58,6 +63,18 @@ export function AuditResultCard({
                   }`}
                 >
                   {modeLabel}
+                </span>
+              )}
+              {aiStatusPill && (
+                <span
+                  role="status"
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                    aiStatusPill.tone === "ai"
+                      ? "bg-emerald-50 text-emerald-800 ring-emerald-200"
+                      : "bg-amber-50 text-amber-900 ring-amber-300"
+                  }`}
+                >
+                  {aiStatusPill.label}
                 </span>
               )}
             </div>
