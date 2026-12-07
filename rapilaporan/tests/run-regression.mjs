@@ -7063,6 +7063,136 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           [0, 1, 2, 3, 0, 1],
           `Proactive round-robin must spread Pass 1 + 5 Pass 2 batches cleanly across 4 keys; got ${JSON.stringify(rrKeyHistory)}`
         );
+
+        // 3. Key returning Vertex 403 BILLING_DISABLED (unbilled GCP project with AI Studio free tier active)
+        // must immediately switch to generativelanguage v1beta -> 200 OK; AND 4-key pool seeing 503 on Keys #1..#3
+        // must still test Key #4 on gemini-3.5-flash-lite instead of abandoning after 2 retries into 20-RPD models.
+        process.env.GEMINI_API_KEYS = "AQ.BillingVertexKeyOne11, AQ.BusyKeyTwo22222, AQ.BusyKeyThree333, AQ.HealthyKeyFour444";
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.GEMINI_MODEL;
+
+        const sweepUrls = [];
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const xKey = init?.headers?.["x-goog-api-key"] ?? "";
+          sweepUrls.push({ url: u, xKey });
+          if (u.includes("AQ.BillingVertexKeyOne11")) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 403,
+                  status: "PERMISSION_DENIED",
+                  message: "Billing disabled on project 859884333207",
+                  details: [{ reason: "BILLING_DISABLED", metadata: { service: "aiplatform.googleapis.com" } }],
+                },
+              }),
+              { status: 403 }
+            );
+          }
+          if (xKey === "AQ.BillingVertexKeyOne11" || xKey === "AQ.BusyKeyTwo22222" || xKey === "AQ.BusyKeyThree333") {
+            return new Response(
+              JSON.stringify({ error: { status: "UNAVAILABLE", message: "High demand" } }),
+              { status: 503 }
+            );
+          }
+          if (u.startsWith("https://aiplatform.googleapis.com/")) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 403,
+                  status: "PERMISSION_DENIED",
+                  message: "Agent Platform API has not been used in project",
+                  details: [{ reason: "SERVICE_DISABLED", metadata: { service: "aiplatform.googleapis.com" } }],
+                },
+              }),
+              { status: 403 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }], editorialWarnings: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const resSweepAllKeys = await aiAnalyzePost(
+          new Request("http://localhost/api/ai-analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.21" },
+            body: JSON.stringify({
+              mode: "pass2-audit",
+              paragraphs: [{ index: 0, text: "Uji sweep seluruh 4 key sebelum pindah model.", localRole: "body" }],
+            }),
+          })
+        );
+        assert.equal(resSweepAllKeys.status, 200);
+        const jsonSweep = await resSweepAllKeys.json();
+        assert.equal(jsonSweep.modelUsed, "gemini-3.5-flash-lite");
+        assert.equal(jsonSweep.activeKeyIndex, 3);
+        assert.ok(
+          sweepUrls.some((c) => c.url.startsWith("https://generativelanguage.googleapis.com/") && c.xKey === "AQ.BillingVertexKeyOne11"),
+          `Vertex BILLING_DISABLED AQ key must switch to AI Studio; got ${JSON.stringify(sweepUrls)}`
+        );
+        assert.equal(
+          sweepUrls.every((c) => c.url.includes("gemini-3.5-flash-lite")),
+          true,
+          `Must stay on gemini-3.5-flash-lite across all 4 keys until Key #4 succeeds; got ${JSON.stringify(sweepUrls)}`
+        );
+
+        // 4. Mixed 503 (Key #1, #2) + 429 (Key #3) on gemini-3.5-flash-lite:
+        // must NOT poison exhaustedModels as 429, must skip 429 Key #3 and recover on 503 Key #1/#2 backoff
+        process.env.GEMINI_API_KEYS = "AIzaMix503KeyOne111, AIzaMix503KeyTwo222, AIzaMix429KeyThree33";
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.GEMINI_MODEL;
+
+        const mixCalls = [];
+        globalThis.fetch = async (url, init) => {
+          const xKey = init?.headers?.["x-goog-api-key"] ?? "";
+          mixCalls.push({ url: String(url), xKey });
+          if (xKey === "AIzaMix429KeyThree33") {
+            return new Response(
+              JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota hit on key 3" } }),
+              { status: 429 }
+            );
+          }
+          // Keys #1 and #2 fail once with 503, then succeed on backoff round!
+          const priorForKey = mixCalls.filter((c) => c.xKey === xKey).length;
+          if (priorForKey === 1) {
+            return new Response(
+              JSON.stringify({ error: { status: "UNAVAILABLE", message: "Temporary high demand" } }),
+              { status: 503 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: null, paragraphDecisions: [{ index: 0, role: "body", italicTerms: [] }], editorialWarnings: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const resMixed503429 = await aiAnalyzePost(
+          new Request("http://localhost/api/ai-analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.2.22" },
+            body: JSON.stringify({
+              mode: "pass2-audit",
+              paragraphs: [{ index: 0, text: "Uji campuran 503 dan 429 lintas key.", localRole: "body" }],
+            }),
+          })
+        );
+        assert.equal(resMixed503429.status, 200);
+        const jsonMixed = await resMixed503429.json();
+        assert.equal(jsonMixed.modelUsed, "gemini-3.5-flash-lite");
+        assert.equal(
+          jsonMixed.exhaustedModels.includes("gemini-3.5-flash-lite"),
+          false,
+          `Single-key 429 alongside 503 keys must NOT poison gemini-3.5-flash-lite; got ${JSON.stringify(jsonMixed.exhaustedModels)}`
+        );
+        assert.equal(
+          mixCalls.filter((c) => c.xKey === "AIzaMix429KeyThree33").length,
+          1,
+          "429 Key #3 must not be retried again during 503 backoff round"
+        );
       } finally {
         globalThis.fetch = prevFetchJ;
         if (prevKeyJ === undefined) delete process.env.GEMINI_API_KEY;

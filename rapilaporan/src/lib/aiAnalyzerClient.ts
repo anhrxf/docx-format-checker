@@ -375,16 +375,19 @@ async function extractHttpErrorMeta(res: Response): Promise<{
   isConfigOrAuthError: boolean;
   isQuotaWall: boolean;
   isTransientOverload: boolean;
+  retryAfterMs?: number;
   exhaustedModels: string[];
 }> {
   let serverReason = "";
   let serverErrorCode = "";
+  let retryAfterMs: number | undefined;
   const exhaustedModels: string[] = [];
   try {
     const errPayload = (await res.json()) as {
       reason?: string;
       error?: string;
       status?: number;
+      retryAfterMs?: unknown;
       exhaustedModels?: unknown;
     };
     if (typeof errPayload?.reason === "string" && errPayload.reason.trim()) {
@@ -392,6 +395,13 @@ async function extractHttpErrorMeta(res: Response): Promise<{
     }
     if (typeof errPayload?.error === "string" && errPayload.error.trim()) {
       serverErrorCode = errPayload.error.trim();
+    }
+    if (
+      typeof errPayload?.retryAfterMs === "number" &&
+      Number.isFinite(errPayload.retryAfterMs) &&
+      errPayload.retryAfterMs > 0
+    ) {
+      retryAfterMs = Math.round(errPayload.retryAfterMs);
     }
     if (Array.isArray(errPayload?.exhaustedModels)) {
       for (const m of errPayload.exhaustedModels) {
@@ -433,6 +443,7 @@ async function extractHttpErrorMeta(res: Response): Promise<{
     isConfigOrAuthError,
     isQuotaWall,
     isTransientOverload,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     exhaustedModels,
   };
 }
@@ -955,6 +966,7 @@ export async function analyzeDocumentWithAi(
           isConfigOrAuthError: boolean;
           isQuotaWall: boolean;
           isTransientOverload: boolean;
+          retryAfterMs?: number;
         }
     > => {
       try {
@@ -982,6 +994,9 @@ export async function analyzeDocumentWithAi(
             isConfigOrAuthError: meta.isConfigOrAuthError,
             isQuotaWall: meta.isQuotaWall,
             isTransientOverload: meta.isTransientOverload,
+            ...(meta.retryAfterMs !== undefined
+              ? { retryAfterMs: meta.retryAfterMs }
+              : {}),
           };
         }
         const json = (await res.json()) as Record<string, unknown>;
@@ -1097,6 +1112,9 @@ export async function analyzeDocumentWithAi(
             isConfigOrAuthError: liteRetryResult.isConfigOrAuthError,
             isQuotaWall: liteRetryResult.isQuotaWall,
             isTransientOverload: liteRetryResult.isTransientOverload,
+            ...(liteRetryResult.retryAfterMs !== undefined
+              ? { retryAfterMs: liteRetryResult.retryAfterMs }
+              : {}),
           };
         }
       }
@@ -1104,15 +1122,25 @@ export async function analyzeDocumentWithAi(
       if (!result.ok) {
         if (result.isQuotaWall && quotaCooldownsUsed < MAX_QUOTA_COOLDOWNS) {
           quotaCooldownsUsed++;
+          const waitQuotaMs =
+            options?.cooldownMs !== undefined
+              ? cooldownMs
+              : Math.max(
+                  cooldownMs,
+                  Math.min(result.retryAfterMs ?? 0, 35_000)
+                );
           await waitForQuotaCooldown(
-            cooldownMs,
+            waitQuotaMs,
             idx + 1,
             batches.length,
             onProgress
           );
           exhaustedModels.clear();
           pass2PreferredModel = FAST_FALLBACK_MODEL;
-          preferredKeyIndex = 0;
+          preferredKeyIndex =
+            configuredKeyCount > 1
+              ? ((preferredKeyIndex ?? 0) + 1) % configuredKeyCount
+              : 0;
           justFinishedCooldown = true;
           onProgress?.({
             currentBatch: idx + 1,

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { NextResponse } from "next/server";
 import {
   sanitizeRawAiDocumentMap,
@@ -265,6 +267,7 @@ const FALLBACK_MODEL_CHAIN = [
   "gemini-3.5-flash-lite",
   "gemini-3.7-flash",
   "gemini-3.8-flash",
+  "gemini-3.5-flash",
 ] as const;
 const TOTAL_SERVER_BUDGET_MS = 50_000;
 const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
@@ -312,6 +315,8 @@ function shouldSwitchAqProviderOnError(
     return (
       errorReason === "SERVICE_DISABLED" ||
       errorReason === "API_KEY_SERVICE_BLOCKED" ||
+      (errorReason === "BILLING_DISABLED" &&
+        /aiplatform\.googleapis\.com/i.test(combined)) ||
       /has not been used in project|is disabled|SERVICE_DISABLED|API_KEY_SERVICE_BLOCKED/i.test(
         combined
       )
@@ -325,7 +330,54 @@ function shouldSwitchAqProviderOnError(
   return false;
 }
 
+let lastDevEnvMtimeMs = -1;
+
+function syncParentEnvInDev(): void {
+  if (process.env.NODE_ENV !== "development") return;
+  try {
+    const parentEnv = path.resolve(process.cwd(), "../.env");
+    if (!fs.existsSync(parentEnv)) return;
+    const stat = fs.statSync(parentEnv);
+    if (stat.mtimeMs === lastDevEnvMtimeMs) return;
+    lastDevEnvMtimeMs = stat.mtimeMs;
+    const rawContent = fs
+      .readFileSync(parentEnv, "utf8")
+      .replace(/^\uFEFF/, "");
+    const parsed = new Map<string, string>();
+    for (const rawLine of rawContent.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      let val = line.slice(eq + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (key && val) parsed.set(key, val);
+    }
+    for (const managedKey of [
+      "GEMINI_API_KEYS",
+      "GEMINI_API_KEY",
+      "GEMINI_MODEL",
+    ]) {
+      const nextVal = parsed.get(managedKey);
+      if (nextVal !== undefined) {
+        process.env[managedKey] = nextVal;
+      } else {
+        delete process.env[managedKey];
+      }
+    }
+  } catch {
+    // Abaikan kesalahan I/O pembacaan env dev opsional
+  }
+}
+
 function resolveGeminiApiKeys(): string[] {
+  syncParentEnvInDev();
   const rawSources = [
     process.env.GEMINI_API_KEYS ?? "",
     process.env.GEMINI_API_KEY ?? "",
@@ -461,12 +513,57 @@ function summarizeConciseFallbackReasons(entries: string[], maxEntries = 3): str
 
 function parseDurationMs(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;
-  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s)?$/i);
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);
   if (!match) return undefined;
   const num = Number(match[1]);
   if (!Number.isFinite(num) || num <= 0) return undefined;
   const unit = (match[2] || "s").toLowerCase();
-  return unit === "ms" ? Math.round(num) : Math.round(num * 1000);
+  if (unit === "ms") return Math.round(num);
+  if (unit === "m") return Math.round(num * 60_000);
+  if (unit === "h") return Math.round(num * 3_600_000);
+  return Math.round(num * 1000);
+}
+
+function extractRawRetryDelayMs(
+  res: Response,
+  parsedError?: {
+    message?: unknown;
+    details?: Array<{ retryDelay?: unknown }>;
+  },
+  rawText?: string
+): number | undefined {
+  if (Array.isArray(parsedError?.details)) {
+    for (const detail of parsedError.details) {
+      const fromDetail = parseDurationMs(detail?.retryDelay);
+      if (fromDetail !== undefined) return fromDetail;
+    }
+  }
+
+  const retryAfterHeader = res.headers?.get?.("retry-after")?.trim();
+  if (retryAfterHeader) {
+    const headerSeconds = Number(retryAfterHeader);
+    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+      return Math.round(headerSeconds * 1000);
+    }
+    const headerDateMs = Date.parse(retryAfterHeader);
+    if (Number.isFinite(headerDateMs)) {
+      const deltaMs = headerDateMs - Date.now();
+      if (deltaMs > 0) return Math.round(deltaMs);
+    }
+  }
+
+  const msgSource =
+    typeof parsedError?.message === "string"
+      ? parsedError.message
+      : rawText || "";
+  const msgMatch = msgSource.match(
+    /retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|s|m|h)\b/i
+  );
+  if (msgMatch) {
+    return parseDurationMs(`${msgMatch[1]}${msgMatch[2]}`);
+  }
+
+  return undefined;
 }
 
 function parseRetryDelayMs(
@@ -477,45 +574,31 @@ function parseRetryDelayMs(
   },
   rawText?: string
 ): number | undefined {
-  const clampDelay = (ms: number | undefined): number | undefined => {
-    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
-      return undefined;
-    }
-    return Math.min(5_000, Math.max(500, Math.round(ms)));
-  };
-
-  if (Array.isArray(parsedError?.details)) {
-    for (const detail of parsedError.details) {
-      const fromDetail = clampDelay(parseDurationMs(detail?.retryDelay));
-      if (fromDetail !== undefined) return fromDetail;
-    }
+  const rawMs = extractRawRetryDelayMs(res, parsedError, rawText);
+  if (typeof rawMs !== "number" || !Number.isFinite(rawMs) || rawMs <= 0) {
+    return undefined;
   }
+  return Math.min(5_000, Math.max(500, Math.round(rawMs)));
+}
 
-  const retryAfterHeader = res.headers?.get?.("retry-after")?.trim();
-  if (retryAfterHeader) {
-    const headerSeconds = Number(retryAfterHeader);
-    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
-      return clampDelay(headerSeconds * 1000);
-    }
-    const headerDateMs = Date.parse(retryAfterHeader);
-    if (Number.isFinite(headerDateMs)) {
-      const deltaMs = headerDateMs - Date.now();
-      if (deltaMs > 0) return clampDelay(deltaMs);
-    }
+function parseClientRetryAfterMs(
+  res: Response,
+  parsedError?: {
+    message?: unknown;
+    details?: Array<{ retryDelay?: unknown }>;
+  },
+  rawText?: string
+): number | undefined {
+  const rawMs = extractRawRetryDelayMs(res, parsedError, rawText);
+  if (
+    typeof rawMs !== "number" ||
+    !Number.isFinite(rawMs) ||
+    rawMs <= 0 ||
+    rawMs > 60_000
+  ) {
+    return undefined;
   }
-
-  const msgSource =
-    typeof parsedError?.message === "string"
-      ? parsedError.message
-      : rawText || "";
-  const msgMatch = msgSource.match(
-    /retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i
-  );
-  if (msgMatch) {
-    return clampDelay(parseDurationMs(`${msgMatch[1]}${msgMatch[2]}`));
-  }
-
-  return undefined;
+  return Math.min(45_000, Math.max(1_000, Math.round(rawMs)));
 }
 
 async function parseGeminiErrorBody(
@@ -528,6 +611,7 @@ async function parseGeminiErrorBody(
   errorReason: string;
   errorMetadata: string;
   retryDelayMs?: number;
+  clientRetryAfterMs?: number;
 }> {
   try {
     const rawText = await res.text();
@@ -539,6 +623,7 @@ async function parseGeminiErrorBody(
         errorReason: "",
         errorMetadata: "",
         retryDelayMs: parseRetryDelayMs(res),
+        clientRetryAfterMs: parseClientRetryAfterMs(res),
       };
     }
     try {
@@ -613,6 +698,11 @@ async function parseGeminiErrorBody(
           { message: rawMsg || rawText, details },
           rawText
         ),
+        clientRetryAfterMs: parseClientRetryAfterMs(
+          res,
+          { message: rawMsg || rawText, details },
+          rawText
+        ),
       };
     } catch {
       const cleanFull = redactApiKeys(
@@ -626,6 +716,7 @@ async function parseGeminiErrorBody(
         errorReason: "",
         errorMetadata: "",
         retryDelayMs: parseRetryDelayMs(res, undefined, rawText),
+        clientRetryAfterMs: parseClientRetryAfterMs(res, undefined, rawText),
       };
     }
   } catch {
@@ -1057,6 +1148,7 @@ export async function POST(req: Request) {
   let lastStatus = 502;
   let lastError = "AI_UPSTREAM_ERROR";
   let lastReason = "Koneksi ke Gemini API gagal";
+  let lastClientRetryAfterMs: number | undefined;
   let stopChain = false;
 
   const recordDiagnostic = (entry: string, fullDetail?: string) => {
@@ -1097,6 +1189,8 @@ export async function POST(req: Request) {
     }
 
     const modelFailedKeyIndexes = new Set<number>();
+    const rateLimitedKeyIndexesForModel = new Set<number>();
+    const overloadKeyIndexesForModel = new Set<number>();
 
     const isLiteModel = /-lite(?:-|$)/i.test(model);
     const perModelTimeoutMs = isLiteModel
@@ -1202,6 +1296,7 @@ export async function POST(req: Request) {
             errorReason,
             errorMetadata,
             retryDelayMs,
+            clientRetryAfterMs,
           } = await parseGeminiErrorBody(geminiRes, apiKeys);
           const keyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
           const providerTag = isVertexEndpoint ? "vertex" : "ai-studio";
@@ -1300,7 +1395,10 @@ export async function POST(req: Request) {
 
             modelFailedKeyIndexes.add(currentKeyIdx);
             if (status === 401) invalidKeyIndexes.add(currentKeyIdx);
-            if (status === 429) exhaustedKeyIndexes.add(currentKeyIdx);
+            if (status === 429) {
+              exhaustedKeyIndexes.add(currentKeyIdx);
+              rateLimitedKeyIndexesForModel.add(currentKeyIdx);
+            }
 
             const nextKeyIdx = findNextAvailableKeyIndex(
               new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
@@ -1311,6 +1409,37 @@ export async function POST(req: Request) {
               currentKeyIdx = nextKeyIdx;
               resetPerKeyAttemptState(currentKeyIdx);
               continue;
+            }
+
+            if (
+              status === 429 &&
+              isLiteModel &&
+              overloadKeyIndexesForModel.size > 0 &&
+              lite503Retries < MAX_LITE_503_RETRIES
+            ) {
+              const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
+              if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
+                const blocked = new Set([
+                  ...rateLimitedKeyIndexesForModel,
+                  ...invalidKeyIndexes,
+                ]);
+                const retry503KeyIdx = findNextAvailableKeyIndex(
+                  blocked,
+                  apiKeys.length,
+                  currentKeyIdx
+                );
+                if (retry503KeyIdx !== -1) {
+                  lite503Retries++;
+                  modelFailedKeyIndexes.clear();
+                  for (const idx of rateLimitedKeyIndexesForModel) {
+                    modelFailedKeyIndexes.add(idx);
+                  }
+                  currentKeyIdx = retry503KeyIdx;
+                  resetPerKeyAttemptState(currentKeyIdx);
+                  await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
+                  continue;
+                }
+              }
             }
 
             if (status === 429 && apiKeys.length === 1 && isLiteModel && !retriedLite429) {
@@ -1327,14 +1456,31 @@ export async function POST(req: Request) {
               }
             }
 
-            if (status === 429) {
+            const mostlyOverload =
+              status === 429 &&
+              overloadKeyIndexesForModel.size >=
+                Math.max(1, rateLimitedKeyIndexesForModel.size);
+            if (status === 429 && !mostlyOverload) {
               exhaustedModels.add(modelLower);
+              if (clientRetryAfterMs !== undefined) {
+                lastClientRetryAfterMs = Math.max(
+                  lastClientRetryAfterMs ?? 0,
+                  clientRetryAfterMs
+                );
+              }
             }
+            const reportedStatus = mostlyOverload ? 503 : status;
             attemptErrors.push(
-              formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason)
+              formatConciseAttemptError(
+                model,
+                reportedStatus,
+                errorStatus,
+                errorMessage,
+                errorReason
+              )
             );
             lastError = "AI_UPSTREAM_ERROR";
-            lastStatus = status;
+            lastStatus = reportedStatus;
             lastReason = attemptErrors.join(" | ");
 
             if (status === 401 && invalidKeyIndexes.size >= apiKeys.length) {
@@ -1343,34 +1489,55 @@ export async function POST(req: Request) {
             break;
           }
 
-          // Jika gemini-3.5-flash-lite mengalami 503 sementara, coba ulang hingga 2x (1500ms, 2500ms);
-          // bila ada beberapa API key, putar ke key berikutnya agar tidak menumpuk di satu key/proyek.
-          if (
-            status === 503 &&
-            isLiteModel &&
-            lite503Retries < MAX_LITE_503_RETRIES
-          ) {
-            const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
-            if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
+          // Pada HTTP 503: putar dulu seluruh API key yang belum dicoba untuk model ini (250ms),
+          // baru lakukan backoff temporal (1500ms, 2500ms) pada -lite bila semua key sama-sama padat.
+          if (status === 503) {
+            modelFailedKeyIndexes.add(currentKeyIdx);
+            overloadKeyIndexesForModel.add(currentKeyIdx);
+            const untriedKeyIdx =
+              apiKeys.length > 1
+                ? findNextAvailableKeyIndex(
+                    new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
+                    apiKeys.length,
+                    currentKeyIdx
+                  )
+                : -1;
+            if (untriedKeyIdx !== -1 && deadlineAt - Date.now() > 4_000) {
               flushPendingProviderDiag();
               recordDiagnostic(
                 formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel),
                 serverFullDetail
               );
-              lite503Retries++;
-              if (apiKeys.length > 1) {
-                const nextKeyIdx = findNextAvailableKeyIndex(
-                  invalidKeyIndexes,
+              currentKeyIdx = untriedKeyIdx;
+              resetPerKeyAttemptState(currentKeyIdx);
+              await new Promise((resolve) => setTimeout(resolve, 250));
+              continue;
+            }
+            if (isLiteModel && lite503Retries < MAX_LITE_503_RETRIES) {
+              const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
+              if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
+                flushPendingProviderDiag();
+                recordDiagnostic(
+                  formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel),
+                  serverFullDetail
+                );
+                lite503Retries++;
+                modelFailedKeyIndexes.clear();
+                for (const idx of rateLimitedKeyIndexesForModel) {
+                  modelFailedKeyIndexes.add(idx);
+                }
+                const nextBackoffKeyIdx = findNextAvailableKeyIndex(
+                  new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
                   apiKeys.length,
                   currentKeyIdx
                 );
-                if (nextKeyIdx !== -1 && nextKeyIdx !== currentKeyIdx) {
-                  currentKeyIdx = nextKeyIdx;
+                if (nextBackoffKeyIdx !== -1) {
+                  currentKeyIdx = nextBackoffKeyIdx;
                   resetPerKeyAttemptState(currentKeyIdx);
                 }
+                await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
+                continue;
               }
-              await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
-              continue;
             }
           }
 
@@ -1528,6 +1695,9 @@ export async function POST(req: Request) {
       attemptErrors: safeAttemptErrors,
       batchesCompleted: 0,
       batchesTotal: 1,
+      ...(lastStatus === 429 && lastClientRetryAfterMs !== undefined
+        ? { retryAfterMs: lastClientRetryAfterMs }
+        : {}),
     },
     { status: lastStatus }
   );
