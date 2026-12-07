@@ -2465,7 +2465,8 @@ function buildPageNumberXml(
   font: string,
   sizeHalfPt: number,
   align: "center" | "right",
-  rootTag: "hdr" | "ftr"
+  rootTag: "hdr" | "ftr",
+  options?: { fieldSwitch?: string; cachedText?: string }
 ): Document {
   const rootName = rootTag === "hdr" ? "w:hdr" : "w:ftr";
   const xml = parser.parseFromString(
@@ -2506,7 +2507,7 @@ function buildPageNumberXml(
   appendRun(() => {
     const instr = xml.createElementNS(W_NS, "w:instrText");
     instr.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
-    instr.textContent = " PAGE ";
+    instr.textContent = options?.fieldSwitch ?? " PAGE ";
     return instr;
   });
   appendRun(() => {
@@ -2516,7 +2517,7 @@ function buildPageNumberXml(
   });
   appendRun(() => {
     const t = xml.createElementNS(W_NS, "w:t");
-    t.textContent = "1";
+    t.textContent = options?.cachedText ?? "1";
     return t;
   });
   appendRun(() => {
@@ -2568,7 +2569,8 @@ class OoxmlPartManager {
     kind: "header" | "footer",
     font: string,
     sizeHalfPt: number,
-    align: "center" | "right"
+    align: "center" | "right",
+    options?: { fieldSwitch?: string; cachedText?: string }
   ): string {
     const fileBase =
       kind === "header" ? `header${++this.maxHdrNum}.xml` : `footer${++this.maxFtrNum}.xml`;
@@ -2580,7 +2582,8 @@ class OoxmlPartManager {
       font,
       sizeHalfPt,
       align,
-      kind === "header" ? "hdr" : "ftr"
+      kind === "header" ? "hdr" : "ftr",
+      options
     );
     this.zip.file(partPath, this.serializer.serializeToString(partXml), {
       createFolders: false,
@@ -3276,7 +3279,9 @@ async function setupSectionsAndPageNumbering(
       removeDirectChildren(sectPr, "headerReference");
       removeDirectChildren(sectPr, "footerReference");
       if (isCoverSec) {
-        removeDirectChildren(sectPr, "pgNumType");
+        const coverPnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
+        setWAttr(coverPnt, "fmt", "lowerRoman");
+        setWAttr(coverPnt, "start", "1");
         getOrCreateOrderedChild(doc, sectPr, "titlePg", SECTPR_SEQUENCE);
       } else if (isFrontSec) {
         removeDirectChildren(sectPr, "titlePg");
@@ -3285,7 +3290,11 @@ async function setupSectionsAndPageNumbering(
             "footer",
             rule.fontFamily,
             pnHalfPt,
-            "center"
+            "center",
+            {
+              fieldSwitch: " PAGE \\* roman ",
+              cachedText: hasCoverSection ? "ii" : "i",
+            }
           );
         }
         attachRef("footer", kampusFrontFooterRid);
@@ -3842,6 +3851,120 @@ function applyMechanicalTextDiffToRuns(p: Element, proposedText: string): boolea
   for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
     if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
       tNodes[nIdx].textContent = outBuffers[nIdx];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+const BAB_ROMAN_NUMERALS: ReadonlyArray<[number, string]> = [
+  [10, "X"],
+  [9, "IX"],
+  [5, "V"],
+  [4, "IV"],
+  [1, "I"],
+];
+
+function integerToUpperRoman(num: number): string {
+  if (!Number.isInteger(num) || num < 1 || num > 20) return "";
+  let remaining = num;
+  let out = "";
+  for (const [val, sym] of BAB_ROMAN_NUMERALS) {
+    while (remaining >= val) {
+      out += sym;
+      remaining -= val;
+    }
+  }
+  return out;
+}
+
+const ARABIC_BAB_PREFIX_RE = /^(\s*)(bab)(\s+)(0?[1-9]|1\d|20)\b([\s\S]*)$/i;
+const PROSE_BAB_CONTINUATION_RE =
+  /^\s+(?:ini|tersebut|membahas|menjelaskan|menguraikan|berisi|merupakan|adalah|akan)\b/i;
+
+function normalizeArabicBabToRomanInRuns(
+  p: Element,
+  options?: { allowHyperlink?: boolean; enforceUppercaseBab?: boolean }
+): boolean {
+  const tNodes: Element[] = [];
+  let hitStopMarker = false;
+  for (const r of getParagraphVisibleRuns(p)) {
+    if (hitStopMarker) break;
+    if (!options?.allowHyperlink && isHyperlinkRun(r)) continue;
+    if (
+      findDirectChild(r, "instrText") ||
+      findDirectChild(r, "delInstrText")
+    ) {
+      continue;
+    }
+    for (let i = 0; i < r.childNodes.length; i++) {
+      const child = r.childNodes[i];
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      if (el.namespaceURI !== W_NS) continue;
+      if (el.localName === "tab" || el.localName === "br" || el.localName === "cr") {
+        hitStopMarker = true;
+        break;
+      }
+      if (el.localName === "t") {
+        tNodes.push(el);
+      }
+    }
+  }
+  if (tNodes.length === 0) return false;
+
+  const rawTexts = tNodes.map((t) => t.textContent ?? "");
+  const fullText = rawTexts.join("");
+  const match = ARABIC_BAB_PREFIX_RE.exec(fullText);
+  if (!match) return false;
+
+  const lead = match[1];
+  const babWord = match[2];
+  const gap = match[3];
+  const numStr = match[4];
+  const afterDigits = match[5] ?? "";
+
+  if (/^\.\d/.test(afterDigits)) return false;
+  if (PROSE_BAB_CONTINUATION_RE.test(afterDigits)) return false;
+
+  const roman = integerToUpperRoman(Number(numStr));
+  if (!roman) return false;
+
+  const babStart = lead.length;
+  const babEnd = babStart + babWord.length;
+  const digitStart = babEnd + gap.length;
+  const digitEnd = digitStart + numStr.length;
+
+  const slots: Array<{ nodeIdx: number; ch: string }> = [];
+  for (let nIdx = 0; nIdx < rawTexts.length; nIdx++) {
+    for (const ch of rawTexts[nIdx]) {
+      slots.push({ nodeIdx: nIdx, ch });
+    }
+  }
+  if (slots.length !== fullText.length || digitEnd > slots.length) return false;
+
+  const outBuffers = rawTexts.map(() => "");
+  for (let i = 0; i < slots.length; i++) {
+    if (i === digitStart) {
+      outBuffers[slots[i].nodeIdx] += roman;
+    } else if (i > digitStart && i < digitEnd) {
+      continue;
+    } else if (
+      options?.enforceUppercaseBab &&
+      i >= babStart &&
+      i < babEnd
+    ) {
+      outBuffers[slots[i].nodeIdx] += slots[i].ch.toUpperCase();
+    } else {
+      outBuffers[slots[i].nodeIdx] += slots[i].ch;
+    }
+  }
+
+  let changed = false;
+  for (let nIdx = 0; nIdx < tNodes.length; nIdx++) {
+    if (tNodes[nIdx].textContent !== outBuffers[nIdx]) {
+      tNodes[nIdx].textContent = outBuffers[nIdx];
+      ensureXmlSpacePreserve(tNodes[nIdx]);
       changed = true;
     }
   }
@@ -5889,6 +6012,12 @@ export async function autoFixDocx(
   const numberingMap = parseNumberingMap(numberingDoc);
 
   const isTwoColumn = rule.columns === 2;
+  const pnCfgForDoc = resolvePageNumberingMode(rule);
+  const shouldConvertArabicBabToRoman =
+    autoCorrect &&
+    (pnCfgForDoc.mode === "kampus" ||
+      Boolean(pnCfgForDoc.frontMatterRoman) ||
+      rule.badge === "Kampus");
   const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
   if (!body) throw new Error("Struktur <w:body> tidak ditemukan.");
 
@@ -6571,6 +6700,13 @@ export async function autoFixDocx(
     // D. Daftar Isi (TOC)
     if (blk.role === "toc" || blk.role === "toc-entry") {
       if (!autoCorrect) continue;
+      if (
+        shouldConvertArabicBabToRoman &&
+        normalizeArabicBabToRomanInRuns(el, { allowHyperlink: true }) &&
+        isAiMode
+      ) {
+        aiNumberingFixCount++;
+      }
       const tocLeftTwip = computeTocLeftTwip(rawTxtBeforeTrim, preTrimLeftTwip);
       const tocRightTabTwip =
         sectionPrintableTwip[blk.sectionIndex] ?? getContentWidthTwip(rule);
@@ -6712,6 +6848,15 @@ export async function autoFixDocx(
         prevWasBabOnly = BAB_ONLY_RE.test(txt);
         fixPrevWasHeading = blk.role !== "toc-heading";
         continue;
+      }
+
+      if (
+        blk.role === "h1" &&
+        shouldConvertArabicBabToRoman &&
+        normalizeArabicBabToRomanInRuns(el, { allowHyperlink: true }) &&
+        isAiMode
+      ) {
+        aiNumberingFixCount++;
       }
 
       inCompactFrontMatterSheet =

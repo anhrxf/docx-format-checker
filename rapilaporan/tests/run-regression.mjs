@@ -3766,12 +3766,14 @@ async function verifyHybridAiMode() {
     );
 
     const daftarIsiP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR ISI");
-    const bab1P = fixedLayoutPs.find((p) => getParaText(p) === "BAB 1 PENDAHULUAN");
-    const bab2P = fixedLayoutPs.find((p) => getParaText(p) === "BAB 2");
+    const bab1P = fixedLayoutPs.find((p) => getParaText(p) === "BAB I PENDAHULUAN");
+    const bab2P = fixedLayoutPs.find((p) => getParaText(p) === "BAB II");
+    const tocBab1P = fixedLayoutPs.find((p) => getParaText(p).includes("BAB I PENDAHULUAN") && p !== bab1P);
     const daftarPustakaP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR PUSTAKA");
     const refItemP = fixedLayoutPs.find((p) => getParaText(p).includes("Pressman"));
     const lampiranP = fixedLayoutPs.find((p) => getParaText(p) === "LAMPIRAN");
 
+    assert.ok(tocBab1P, "Static TOC 'BAB 1 PENDAHULUAN' must normalize to 'BAB I PENDAHULUAN'");
     assert.equal(
       directChild(directChild(daftarIsiP, "pPr"), "pageBreakBefore"),
       null,
@@ -3780,11 +3782,11 @@ async function verifyHybridAiMode() {
     assert.equal(
       directChild(directChild(bab1P, "pPr"), "pageBreakBefore"),
       null,
-      "BAB 1 immediately after TOC sectPr must NOT also have pageBreakBefore"
+      "BAB I immediately after TOC sectPr must NOT also have pageBreakBefore"
     );
     assert.ok(
       directChild(directChild(bab2P, "pPr"), "pageBreakBefore"),
-      "BAB 2 not directly after sectPr must keep pageBreakBefore"
+      "BAB II not directly after sectPr must keep pageBreakBefore"
     );
     assert.ok(
       directChild(directChild(daftarPustakaP, "pPr"), "pageBreakBefore"),
@@ -3793,8 +3795,8 @@ async function verifyHybridAiMode() {
 
     for (const [label, pEl] of [
       ["DAFTAR ISI", daftarIsiP],
-      ["BAB 1 PENDAHULUAN", bab1P],
-      ["BAB 2", bab2P],
+      ["BAB I PENDAHULUAN", bab1P],
+      ["BAB II", bab2P],
       ["DAFTAR PUSTAKA", daftarPustakaP],
       ["LAMPIRAN", lampiranP],
     ]) {
@@ -7201,6 +7203,131 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         else process.env.GEMINI_API_KEYS = prevKeysJ;
         if (prevModelJ === undefined) delete process.env.GEMINI_MODEL;
         else process.env.GEMINI_MODEL = prevModelJ;
+      }
+    }
+
+    // Case K: Arabic Chapter Numbering (BAB 1..BAB 20 -> BAB I..BAB XX) + Front-Matter Footer PAGE \* roman (cached ii)
+    {
+      const romanFixZip = new JSZip();
+      romanFixZip.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      romanFixZip.file(
+        "_rels/.rels",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+      );
+      romanFixZip.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+      );
+      romanFixZip.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+          `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>SISTEM INFORMASI AKADEMIK</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Tahun 2025</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>` +
+          `<w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:r><w:t>BAB 1</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>2</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:hyperlink w:anchor="_Toc12"><w:r><w:t>BAB 12 PENUTUP</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>85</w:t></w:r></w:hyperlink></w:p>` +
+          `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7938"/></w:tabs></w:pPr><w:r><w:t>12.3 Evaluasi Akhir</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>86</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>Bab 1 membahas tentang penelitian dan juga merujuk BAB 12 sebagai penutup.</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>-- BAB 1 SQL comment must remain untouched</w:t></w:r></w:p>` +
+          `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>BAB 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BAB 12</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB </w:t></w:r><w:r><w:t>12</w:t></w:r><w:r><w:t> PENUTUP</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>12.3 Evaluasi Akhir</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>Ringkasan akhir.</w:t></w:r></w:p>` +
+          `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>` +
+          `<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="2268" w:right="2268" w:bottom="1701" w:left="1701"/></w:sectPr>` +
+          `</w:body></w:document>`
+      );
+
+      const rfFile = new File([await romanFixZip.generateAsync({ type: "nodebuffer" })], "roman-bab-footer.docx", { type: DOCX_MIME });
+      for (const mode of ["standard", "default", "ai"]) {
+        const fixedRfBlob = await autoFixDocx(
+          rfFile,
+          idSkripsiRule,
+          mode === "default" ? undefined : { mode }
+        );
+        const rfZip = await JSZip.loadAsync(await fixedRfBlob.arrayBuffer());
+        const rfDoc = parser.parseFromString(await rfZip.file("word/document.xml").async("text"), "application/xml");
+        const rfBody = rfDoc.getElementsByTagNameNS(W_NS, "body")[0];
+        const rfPs = directChildren(rfBody, "p").map((p) => getParaText(p));
+
+        // 1. Headings + static TOC BAB 1..12 -> BAB I..XII while sub-chapters, prose, code, and table cells stay untouched
+        assert.ok(rfPs.includes("BAB I PENDAHULUAN"), `${mode}: BAB 1 heading must convert to BAB I PENDAHULUAN`);
+        assert.ok(rfPs.includes("BAB XII PENUTUP"), `${mode}: split-run BAB 12 heading must convert to BAB XII PENUTUP`);
+        assert.ok(rfPs.some((t) => /^BAB I(?:\s+2|\s*)$/.test(t) || t === "BAB I2"), `${mode}: TOC 'BAB 1' + tab + '2' must convert to BAB I without eating page '2': ${JSON.stringify(rfPs)}`);
+        assert.ok(rfPs.some((t) => t.startsWith("BAB XII PENUTUP")), `${mode}: hyperlinked TOC BAB 12 PENUTUP must convert to BAB XII PENUTUP`);
+        assert.ok(rfPs.includes("1.1 Latar Belakang"), `${mode}: sub-chapter 1.1 must stay untouched`);
+        assert.ok(rfPs.includes("12.3 Evaluasi Akhir"), `${mode}: sub-chapter 12.3 must stay untouched`);
+        assert.ok(
+          rfPs.includes("Bab 1 membahas tentang penelitian dan juga merujuk BAB 12 sebagai penutup."),
+          `${mode}: prose references starting with Bab 1 or citing BAB 12 must NEVER be modified`
+        );
+        assert.ok(
+          rfPs.includes("-- BAB 1 SQL comment must remain untouched"),
+          `${mode}: SQL code block must NEVER be modified`
+        );
+        const rfTbl = rfDoc.getElementsByTagNameNS(W_NS, "tbl")[0];
+        const tblCellTexts = Array.from(rfTbl.getElementsByTagNameNS(W_NS, "tc")).map((tc) => getParaText(directChild(tc, "p")));
+        assert.deepEqual(tblCellTexts, ["BAB 1", "BAB 12"], `${mode}: table cells must NEVER be modified`);
+
+        // Verify exact <w:tab/> separation remained intact on TOC BAB I -> page 2
+        const tocBab1Node = directChildren(rfBody, "p").find((p) => {
+          const runs = Array.from(p.getElementsByTagNameNS(W_NS, "r"));
+          return runs.some((r) => getParaText(r).trim() === "BAB I");
+        });
+        assert.ok(tocBab1Node, `${mode}: TOC 'BAB I' run + tab + '2' structure must remain cleanly separated`);
+
+        const rfSectPrs = Array.from(rfDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+        if (mode === "standard") {
+          assert.equal(rfSectPrs.length, 2, "Mode Standar must preserve the input's existing 2 sectPr sections");
+          continue;
+        }
+
+        // 2. Front-matter Roman footer XML + Cover pgNumType (fmt=lowerRoman, start=1, titlePg) + Landscape decimal continuity
+        assert.equal(rfSectPrs.length, 4, `${mode}: Expected 4 sections (Cover, Front, Body portrait, Landscape), got ${rfSectPrs.length}`);
+
+        const coverPnt = directChild(rfSectPrs[0], "pgNumType");
+        assert.ok(directChild(rfSectPrs[0], "titlePg"), `${mode}: Cover must set <w:titlePg/>`);
+        assert.equal(attrW(coverPnt, "fmt"), "lowerRoman", `${mode}: Cover pgNumType must be lowerRoman`);
+        assert.equal(attrW(coverPnt, "start"), "1", `${mode}: Cover pgNumType must have start="1"`);
+        assert.equal(directChildren(rfSectPrs[0], "footerReference").length, 0, `${mode}: Cover must stay unnumbered (no footerReference)`);
+
+        const frontPnt = directChild(rfSectPrs[1], "pgNumType");
+        assert.equal(attrW(frontPnt, "fmt"), "lowerRoman");
+        assert.equal(attrW(frontPnt, "start"), "2");
+
+        const rfRelsXml = parser.parseFromString(await rfZip.file("word/_rels/document.xml.rels").async("text"), "application/xml");
+        const rfRelMap = new Map();
+        for (const r of rfRelsXml.getElementsByTagName("Relationship")) {
+          rfRelMap.set(r.getAttribute("Id"), r.getAttribute("Target"));
+        }
+        const frontFtrRef = directChild(rfSectPrs[1], "footerReference");
+        const frontFtrTarget = rfRelMap.get(frontFtrRef.getAttributeNS(R_NS, "id") ?? frontFtrRef.getAttribute("r:id"));
+        const frontFtrXmlText = await rfZip.file(`word/${frontFtrTarget}`).async("text");
+        const frontFtrDoc = parser.parseFromString(frontFtrXmlText, "application/xml");
+        const instrNodes = Array.from(frontFtrDoc.getElementsByTagNameNS(W_NS, "instrText")).map((n) => n.textContent ?? "");
+        const cachedTNodes = Array.from(frontFtrDoc.getElementsByTagNameNS(W_NS, "t")).map((n) => n.textContent ?? "");
+        assert.ok(
+          instrNodes.some((txt) => /PAGE\s+\\\*\s+roman/i.test(txt)),
+          `${mode}: Front-matter footer instrText must specify PAGE \\* roman; got ${JSON.stringify(instrNodes)}`
+        );
+        assert.ok(
+          cachedTNodes.includes("ii"),
+          `${mode}: Front-matter footer cached <w:t> must be 'ii' matching start='2'; got ${JSON.stringify(cachedTNodes)}`
+        );
+
+        const bodyPnt = directChild(rfSectPrs[2], "pgNumType");
+        assert.equal(attrW(bodyPnt, "fmt"), "decimal");
+        assert.equal(attrW(bodyPnt, "start"), "1");
+
+        const landPnt = directChild(rfSectPrs[3], "pgNumType");
+        assert.equal(attrW(landPnt, "fmt"), "decimal", `${mode}: Landscape section must keep decimal numbering`);
+        assert.equal(attrW(landPnt, "start"), null, `${mode}: Landscape continuation section must remain continuous (no start reset)`);
       }
     }
   }
