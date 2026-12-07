@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   AlignCenter,
@@ -41,6 +41,9 @@ interface DocxPreviewProps {
 }
 
 type ZoomMode = "fit" | 50 | 75 | 100;
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 const PREVIEW_NOTE =
   "Preview menggunakan renderer browser. Untuk akurasi metrik font & update nomor halaman Daftar Isi 100%, buka file .docx di Microsoft Word.";
@@ -160,6 +163,7 @@ export function DocxPreview({
   const [lockNotice, setLockNotice] = useState<string | null>(null);
 
   const renderContainerRef = useRef<HTMLDivElement>(null);
+  const sizerRef = useRef<HTMLDivElement>(null);
   const styleContainerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -205,41 +209,86 @@ export function DocxPreview({
     }
   }
 
-  useEffect(() => {
-    applyScaleRef.current = () => {
-      const viewport = viewportRef.current;
-      const renderHost = renderContainerRef.current?.firstElementChild as HTMLElement | null;
-      const wrapper = renderHost?.querySelector<HTMLElement>(".docx-wrapper");
-      const firstSection = wrapper?.querySelector<HTMLElement>("section");
-      if (!viewport || !renderHost || !wrapper || !firstSection) return;
+  const applyScale = useCallback(() => {
+    const viewport = viewportRef.current;
+    const sizer = sizerRef.current;
+    const scaledHost = renderContainerRef.current;
+    const wrapper = scaledHost?.querySelector<HTMLElement>(".docx-wrapper");
+    if (!viewport || !sizer || !scaledHost || !wrapper) return;
 
-      const naturalWidth = wrapper.offsetWidth;
-      const naturalHeight = wrapper.offsetHeight;
-      if (naturalWidth <= 0 || naturalHeight <= 0) return;
+    // Reset transform & size sementara agar dimensi alami halaman terukur akurat
+    scaledHost.style.transform = "none";
+    scaledHost.style.width = "max-content";
+    scaledHost.style.height = "auto";
 
-      const scale =
-        zoomMode === "fit"
-          ? Math.min(1, Math.max(0.1, (viewport.clientWidth - 32) / firstSection.offsetWidth))
-          : zoomMode / 100;
+    const sections = Array.from(
+      wrapper.querySelectorAll<HTMLElement>(":scope > section.docx, :scope > section")
+    );
+    const wrapperStyle = window.getComputedStyle(wrapper);
+    const padX =
+      (parseFloat(wrapperStyle.paddingLeft) || 0) +
+      (parseFloat(wrapperStyle.paddingRight) || 0);
+    const maxSectionWidth = sections.reduce((max, sec) => {
+      const cssW = parseFloat(window.getComputedStyle(sec).width) || 0;
+      return Math.max(max, sec.offsetWidth, sec.scrollWidth, cssW);
+    }, 0);
 
-      wrapper.style.transform = `scale(${scale})`;
-      wrapper.style.transformOrigin = "top left";
-      renderHost.style.width = `${naturalWidth * scale}px`;
-      renderHost.style.height = `${naturalHeight * scale}px`;
-    };
-    applyScaleRef.current();
-  }, [zoomMode, showOriginal]);
+    const naturalWidth = Math.ceil(
+      Math.max(wrapper.scrollWidth, wrapper.offsetWidth, maxSectionWidth + padX)
+    );
+    const naturalHeight = Math.ceil(
+      Math.max(wrapper.scrollHeight, wrapper.offsetHeight)
+    );
+    if (naturalWidth <= 0 || naturalHeight <= 0) return;
+
+    const availableWidth = Math.max(0, viewport.clientWidth - 24);
+    const fitScale = Math.min(1, Math.max(0.2, availableWidth / naturalWidth));
+    const effectiveScale = zoomMode === "fit" ? fitScale : zoomMode / 100;
+
+    const scaledWidth = Math.round(naturalWidth * effectiveScale * 100) / 100;
+    const scaledHeight = Math.round(naturalHeight * effectiveScale * 100) / 100;
+
+    sizer.style.width = `${scaledWidth}px`;
+    sizer.style.height = `${scaledHeight}px`;
+    sizer.style.margin = "0 auto";
+    sizer.style.position = "relative";
+
+    scaledHost.style.width = `${naturalWidth}px`;
+    scaledHost.style.height = `${naturalHeight}px`;
+    scaledHost.style.transform = `scale(${effectiveScale})`;
+    scaledHost.style.transformOrigin = "top left";
+    scaledHost.style.position = "absolute";
+    scaledHost.style.top = "0";
+    scaledHost.style.left = "0";
+  }, [zoomMode]);
+
+  useIsomorphicLayoutEffect(() => {
+    applyScaleRef.current = applyScale;
+    applyScale();
+    if (zoomMode === "fit" && viewportRef.current) {
+      viewportRef.current.scrollLeft = 0;
+    }
+  }, [applyScale, zoomMode, isFullscreen, showOriginal, renderVersion, isLoading]);
 
   useEffect(() => {
     let cancelled = false;
     let resizeObserver: ResizeObserver | null = null;
+    let rafId = 0;
     const renderContainer = renderContainerRef.current;
+    const sizer = sizerRef.current;
     const styleContainer = styleContainerRef.current;
 
     if (!renderContainer || !styleContainer) return;
 
     renderContainer.innerHTML = "";
     styleContainer.innerHTML = "";
+    if (sizer) {
+      sizer.style.width = "";
+      sizer.style.height = "";
+    }
+    renderContainer.style.width = "";
+    renderContainer.style.height = "";
+    renderContainer.style.transform = "";
     domToMetaRef.current.clear();
     setPageCount(null);
     setError(null);
@@ -278,10 +327,11 @@ export function DocxPreview({
         if (cancelled) return;
 
         const wrapper = renderHost.querySelector<HTMLElement>(".docx-wrapper");
-        const sections = wrapper?.querySelectorAll("section");
-        setPageCount(sections?.length ?? 0);
+        const sections = wrapper
+          ? Array.from(wrapper.querySelectorAll<HTMLElement>(":scope > section"))
+          : [];
+        setPageCount(sections.length);
         setLoading(false);
-        applyScaleRef.current();
         setRenderVersion((v) => v + 1);
 
         if (pendingScrollRestoreRef.current !== null && viewportRef.current) {
@@ -296,10 +346,19 @@ export function DocxPreview({
         }
 
         if (typeof ResizeObserver !== "undefined" && viewportRef.current) {
-          resizeObserver = new ResizeObserver(() => applyScaleRef.current());
+          const scheduleScale = () => {
+            if (rafId) cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(() => {
+              rafId = 0;
+              applyScaleRef.current();
+            });
+          };
+          resizeObserver = new ResizeObserver(scheduleScale);
           resizeObserver.observe(viewportRef.current);
-          const firstSection = wrapper?.querySelector("section");
-          if (firstSection) resizeObserver.observe(firstSection);
+          if (wrapper) resizeObserver.observe(wrapper);
+          for (const sec of sections) {
+            resizeObserver.observe(sec);
+          }
         }
       } catch (renderError) {
         if (!cancelled) {
@@ -318,6 +377,7 @@ export function DocxPreview({
 
     return () => {
       cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       renderHost.remove();
       rendererStyles.remove();
@@ -601,7 +661,7 @@ export function DocxPreview({
 
   return (
     <section
-      className={`flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white ${
+      className={`flex min-h-0 min-w-0 w-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white ${
         isFullscreen ? "h-full" : ""
       }`}
       aria-label="Preview dokumen Word"
@@ -755,9 +815,9 @@ export function DocxPreview({
 
       <div
         ref={viewportRef}
-        className={`docx-preview-canvas min-h-0 flex-1 overflow-auto bg-neutral-100 p-4 ${
+        className={`docx-preview-canvas min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 ${
           isFullscreen ? "h-full" : "max-h-[75vh]"
-        } [&_.docx-wrapper]:!bg-neutral-100 [&_.docx]:!border [&_.docx]:!border-neutral-200 [&_.docx]:!bg-white [&_.docx]:!shadow-sm`}
+        }`}
       >
         {isLoading && (
           <div className="flex min-h-48 items-center justify-center gap-3 text-base font-medium text-slate-700">
@@ -783,12 +843,28 @@ export function DocxPreview({
           </p>
         )}
         <div
-          ref={renderContainerRef}
-          onClick={handleParagraphClick}
-          className={`mx-auto w-fit min-w-0 [&_.docx-wrapper]:!bg-neutral-100 [&_.docx]:!border [&_.docx]:!border-neutral-200 [&_.docx]:!bg-white [&_.docx]:!shadow-sm [&[data-edit-mode='true']_p[data-surgical-editable='true']]:cursor-pointer [&[data-edit-mode='true']_p[data-surgical-editable='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:bg-slate-100/70 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-slate-500 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-locked='true']]:cursor-not-allowed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:bg-amber-50/60 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-amber-600 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-selected='true']]:bg-indigo-50/70 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-indigo-700 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-offset-2 ${
-            isLoading || error || !activeBlob ? "hidden" : ""
-          }`}
-        />
+          ref={sizerRef}
+          style={{ margin: "0 auto", position: "relative" }}
+          className={
+            error || !activeBlob
+              ? "hidden"
+              : isLoading
+                ? "pointer-events-none h-0 overflow-hidden opacity-0"
+                : ""
+          }
+        >
+          <div
+            ref={renderContainerRef}
+            onClick={handleParagraphClick}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              transformOrigin: "top left",
+            }}
+            className="[&[data-edit-mode='true']_p[data-surgical-editable='true']]:cursor-pointer [&[data-edit-mode='true']_p[data-surgical-editable='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:bg-slate-100/70 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-slate-500 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-locked='true']]:cursor-not-allowed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:bg-amber-50/60 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-amber-600 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-selected='true']]:bg-indigo-50/70 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-indigo-700 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-offset-2"
+          />
+        </div>
         <div ref={styleContainerRef} className="hidden" aria-hidden="true" />
       </div>
 

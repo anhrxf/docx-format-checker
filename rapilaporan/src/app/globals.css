@@ -13,3 +13,29 @@ body {
   -webkit-text-size-adjust: 100%;
   touch-action: manipulation;
 }
+
+/* Override docx-preview wrapper defaults to keep true unclipped page width */
+.docx-preview-canvas .docx-wrapper {
+  width: max-content !important;
+  min-width: 100%;
+  padding: 16px !important;
+  box-sizing: border-box;
+  display: flex;
+  flex-flow: column;
+  align-items: center;
+  overflow: visible !important;
+  background-color: #f5f5f5 !important;
+}
+
+.docx-preview-canvas .docx-wrapper > section.docx {
+  flex-shrink: 0;
+  margin-left: auto;
+  margin-right: auto;
+  border: 1px solid #e5e5e5 !important;
+  background-color: #ffffff !important;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05) !important;
+}
+
+.docx-preview-canvas .docx-wrapper > section.docx:last-child {
+  margin-bottom: 0 !important;
+}
