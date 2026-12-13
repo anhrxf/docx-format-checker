@@ -2,10 +2,14 @@ import JSZip from "jszip";
 import type { FormatRule } from "@/types/format";
 import {
   BIB_HEADING_RE,
+  CAPTION_PATTERN_RE,
+  CAPTION_PROSE_VERBS_RE,
   STOP_AFTER_BIB_RE,
+  getParagraphDominantMonospaceFont,
   parseBibliographyEntry,
   type BibEntryParsed,
 } from "./docxClassifier";
+import { ensureSettingsUpdateFields } from "./docx/stylesAndSettings";
 import {
   M_NS,
   PPR_SEQUENCE,
@@ -19,6 +23,7 @@ import {
   getOrCreateFirstChild,
   getOrCreateOrderedChild,
   getWAttr,
+  hasParagraphDrawing,
   parseStylesContext,
   removeDirectChildren,
   resolveStyleProp,
@@ -705,4 +710,882 @@ export async function sortBibliographyAlphabetically(
   });
 
   return { blob: outBlob, movedCount };
+}
+
+export interface DetectedCaptionRecord {
+  paragraphIndex: number;
+  kind: "table" | "figure";
+  rawLabel: string;
+  number: string;
+  title: string;
+  fullText: string;
+  chapterNum: number;
+  position: "above" | "below" | "unpaired";
+  el: Element;
+  numberStartOffset: number;
+  numberEndOffset: number;
+}
+
+const CAPTION_DETAIL_RE =
+  /^(\s*(Tabel|Table|Gambar|Figure|Fig\.?)\s+)([A-Z]\.?\d+|\d+(?:\.\d+)*|[IVX]+)(.*)$/i;
+
+const CAPTION_NON_TITLE_PROSE_RE =
+  /^\s+(?:memiliki|terdiri|berfungsi|digunakan|diperoleh|menghasilkan|mengalami|dapat|bisa|akan|telah|sudah|masih|harus|perlu|tidak|belum|hanya|juga|sebagai|mempunyai)\b/i;
+
+const WORD_LIST_HEADING_RE =
+  /^(?:DAFTAR\s+(?:ISI|TABEL|GAMBAR)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:TABLES|FIGURES))\s*:?\s*$/i;
+
+const CAPTION_FRONT_MATTER_HEADING_RE =
+  /^(?:KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:TABLES|FIGURES)|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?|APPENDIX(?:\s+(?:[A-Z]|\d+))?)\s*:?\s*$/i;
+
+const CAPTION_CHAPTER_HEADING_RE = /^(?:BAB|CHAPTER)\s+([IVXLCDM]+|\d+)\b/i;
+
+const CAPTION_TOC_LEADER_RE = /\.{3,}\s*(?:\d+|[ivxlcdm]+)\s*$/i;
+const CAPTION_TOC_TAB_PAGE_RE = /\t+\s*(?:\d+|[ivxlcdm]+)\s*$/i;
+
+function parseChapterRomanOrArabic(raw: string): number {
+  const upper = raw.trim().toUpperCase();
+  if (/^\d+$/.test(upper)) return Number(upper);
+  const vals: Record<string, number> = { I: 1, V: 5, X: 10, L: 50, C: 100 };
+  let total = 0;
+  for (let i = 0; i < upper.length; i++) {
+    const cur = vals[upper[i]] ?? 0;
+    const nxt = vals[upper[i + 1]] ?? 0;
+    if (!cur) return 0;
+    total += cur < nxt ? -cur : cur;
+  }
+  return total;
+}
+
+function elementHasMediaOrDrawing(el: Element): boolean {
+  return (
+    hasParagraphDrawing(el) ||
+    el.getElementsByTagNameNS(W_NS, "object").length > 0 ||
+    el.getElementsByTagName("v:imagedata").length > 0 ||
+    el.getElementsByTagName("a:blip").length > 0
+  );
+}
+
+function paragraphHasTocField(p: Element): boolean {
+  const fldSimples = p.getElementsByTagNameNS(W_NS, "fldSimple");
+  for (let i = 0; i < fldSimples.length; i++) {
+    const instr = getWAttr(fldSimples[i], "instr") ?? "";
+    if (/\bTOC\b/i.test(instr)) return true;
+  }
+  const instrs = p.getElementsByTagNameNS(W_NS, "instrText");
+  for (let i = 0; i < instrs.length; i++) {
+    if (/\bTOC\b/i.test(instrs[i].textContent ?? "")) return true;
+  }
+  return false;
+}
+
+function isTocLikeLineOrField(p: Element, pStyleVal: string, rawText: string): boolean {
+  if (/^toc\d*$/i.test(pStyleVal) || /daftar\s*isi/i.test(pStyleVal)) return true;
+  if (paragraphHasTocField(p)) return true;
+  const trimmed = rawText.replace(/\t+/g, " ").replace(/\s+/g, " ").trim();
+  if (CAPTION_TOC_LEADER_RE.test(trimmed)) return true;
+  if (rawText.includes("\t") && CAPTION_TOC_TAB_PAGE_RE.test(rawText.trim())) {
+    return true;
+  }
+  return false;
+}
+
+function isLayoutOrCoverTable(tbl: Element, inCoverZone: boolean): boolean {
+  if (inCoverZone) return true;
+  const cells = findDirectChildren(tbl, "tr").flatMap((tr) =>
+    findDirectChildren(tr, "tc")
+  );
+  if (cells.length === 0) return true;
+  const combinedText = cells
+    .map((tc) =>
+      findDirectChildren(tc, "p")
+        .map((p) => extractVisibleEditableText(p))
+        .join(" ")
+    )
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Tabel 1 sel berisi gambar saja diperlakukan sebagai media frame, bukan tabel data
+  if (cells.length <= 2 && elementHasMediaOrDrawing(tbl) && combinedText.length < 40) {
+    return true;
+  }
+
+  const tblPr = findDirectChild(tbl, "tblPr");
+  const tblBorders = tblPr ? findDirectChild(tblPr, "tblBorders") : null;
+  let hasBorder = false;
+  if (tblBorders) {
+    for (const side of ["top", "bottom", "left", "right", "insideH", "insideV"]) {
+      const bEl = findDirectChild(tblBorders, side);
+      const val = (getWAttr(bEl, "val") ?? "").toLowerCase();
+      if (val && val !== "none" && val !== "nil") {
+        hasBorder = true;
+        break;
+      }
+    }
+  }
+  if (
+    !hasBorder &&
+    /\b(?:mengetahui|disetujui|pembimbing|nip|nidn|ketua|dekan|tempat\s*,\s*tanggal)\b/i.test(
+      combinedText
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function tableContainsMediaFrame(tbl: Element): boolean {
+  const cells = findDirectChildren(tbl, "tr").flatMap((tr) =>
+    findDirectChildren(tr, "tc")
+  );
+  return cells.length <= 2 && elementHasMediaOrDrawing(tbl);
+}
+
+interface ScannedBodySlot {
+  kind: "p" | "tbl";
+  el: Element;
+  paragraphIndex?: number;
+  rawText: string;
+  trimmed: string;
+  hasDrawing: boolean;
+  hasSectPr: boolean;
+  isEmptySpacer: boolean;
+  isDataTable?: boolean;
+  isMediaTable?: boolean;
+  isHeading?: boolean;
+  isCaptionCandidate?: boolean;
+}
+
+/**
+ * Memindai seluruh caption Tabel/Gambar di `<w:body>` secara konsisten untuk audit dan renumbering,
+ * sambil mengabaikan TOC, cover, daftar pustaka, blok kode monospace, serta kalimat prosa.
+ */
+export function scanDocumentCaptions(
+  body: Element,
+  styleCtx?: ResolvedStyleContext | null
+): DetectedCaptionRecord[] {
+  const children = Array.from(body.childNodes).filter(
+    (node): node is Element =>
+      node.nodeType === 1 &&
+      (node as Element).namespaceURI === W_NS &&
+      ((node as Element).localName === "p" || (node as Element).localName === "tbl")
+  );
+
+  const slots: ScannedBodySlot[] = [];
+  const rawCandidates: Array<{
+    slotIndex: number;
+    paragraphIndex: number;
+    el: Element;
+    kind: "table" | "figure";
+    rawLabel: string;
+    number: string;
+    title: string;
+    fullText: string;
+    chapterNum: number;
+    numberStartOffset: number;
+    numberEndOffset: number;
+  }> = [];
+
+  let pIdx = 0;
+  let inTocBlock = false;
+  let inBibZone = false;
+  let seenRealContent = false;
+  let activeChapterNum = 0;
+
+  for (const el of children) {
+    if (el.localName === "tbl") {
+      const inCoverZone = !seenRealContent && !inTocBlock;
+      slots.push({
+        kind: "tbl",
+        el,
+        rawText: "",
+        trimmed: "",
+        hasDrawing: elementHasMediaOrDrawing(el),
+        hasSectPr: false,
+        isEmptySpacer: false,
+        isDataTable: !isLayoutOrCoverTable(el, inCoverZone),
+        isMediaTable: tableContainsMediaFrame(el),
+      });
+      continue;
+    }
+
+    const currentPIdx = pIdx++;
+    const pPr = findDirectChild(el, "pPr");
+    const pStyleVal =
+      getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+    const outlineLvl = getWAttr(
+      pPr ? findDirectChild(pPr, "outlineLvl") : null,
+      "val"
+    );
+    const hasSectPr = getParagraphLockFlags(el).hasSectPr;
+    const rawText = extractVisibleEditableText(el);
+    const trimmed = rawText.replace(/\t+/g, " ").replace(/\s+/g, " ").trim();
+    const hasDrawing = elementHasMediaOrDrawing(el);
+    const isEmptySpacer = trimmed.length === 0 && !hasDrawing;
+
+    const tocLike = isTocLikeLineOrField(el, pStyleVal, rawText);
+    const isChapterMatch = CAPTION_CHAPTER_HEADING_RE.exec(trimmed);
+    const isExplicitH1 =
+      /^heading\s*1$/i.test(pStyleVal) || outlineLvl === "0";
+    const isFrontOrListHead =
+      WORD_LIST_HEADING_RE.test(trimmed) ||
+      CAPTION_FRONT_MATTER_HEADING_RE.test(trimmed);
+    const isBibHeading = BIB_HEADING_RE.test(trimmed);
+
+    const isHeading =
+      !tocLike &&
+      (isExplicitH1 ||
+        isFrontOrListHead ||
+        isBibHeading ||
+        (Boolean(isChapterMatch) &&
+          trimmed.length <= 100 &&
+          !/\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
+            trimmed
+          )));
+
+    if (WORD_LIST_HEADING_RE.test(trimmed)) {
+      inTocBlock = true;
+      seenRealContent = true;
+    } else if (inTocBlock && !tocLike && trimmed.length > 0) {
+      if (
+        isHeading ||
+        (trimmed.length > 140 && /[.!?]$/.test(trimmed) && !rawText.includes("\t"))
+      ) {
+        inTocBlock = false;
+      }
+    }
+
+    if (isBibHeading && !tocLike) {
+      inBibZone = true;
+      seenRealContent = true;
+    } else if (inBibZone && STOP_AFTER_BIB_RE.test(trimmed)) {
+      inBibZone = false;
+    }
+
+    if (
+      !inTocBlock &&
+      !tocLike &&
+      !inBibZone &&
+      isChapterMatch &&
+      (isExplicitH1 ||
+        (trimmed.length <= 100 &&
+          !/\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
+            trimmed
+          )))
+    ) {
+      const parsedCh = parseChapterRomanOrArabic(isChapterMatch[1]);
+      if (parsedCh > 0) activeChapterNum = parsedCh;
+      seenRealContent = true;
+    } else if (!isEmptySpacer && (isFrontOrListHead || trimmed.length > 120)) {
+      seenRealContent = true;
+    }
+
+    const slotIdx = slots.length;
+    let isCaptionCandidate = false;
+
+    const isMonoCode =
+      getParagraphDominantMonospaceFont(el, pPr, pStyleVal, styleCtx ?? undefined) !==
+      null;
+    const isExplicitCaptionStyle =
+      /caption|keterangantabel|keterangangambar/i.test(pStyleVal);
+
+    if (
+      !inTocBlock &&
+      !tocLike &&
+      !inBibZone &&
+      !isMonoCode &&
+      trimmed.length > 0 &&
+      (isExplicitCaptionStyle || trimmed.length <= 180)
+    ) {
+      const m = CAPTION_DETAIL_RE.exec(rawText);
+      if (m) {
+        const restAfterNum = m[4] ?? "";
+        const proseVerbBlocked =
+          !isExplicitCaptionStyle &&
+          (CAPTION_PROSE_VERBS_RE.test(trimmed) ||
+            CAPTION_NON_TITLE_PROSE_RE.test(restAfterNum) ||
+            (!CAPTION_PATTERN_RE.test(trimmed) && restAfterNum.trim().length > 0));
+        if (!proseVerbBlocked) {
+          seenRealContent = true;
+          isCaptionCandidate = true;
+          const rawLabel = m[2];
+          const number = m[3];
+          const title = restAfterNum.replace(/^\s*[.:–—-]\s*/, "").trim();
+          const kind: "table" | "figure" = /^(?:tabel|table)$/i.test(rawLabel)
+            ? "table"
+            : "figure";
+          const numberStartOffset = m[1].length;
+          const numberEndOffset = numberStartOffset + number.length;
+          rawCandidates.push({
+            slotIndex: slotIdx,
+            paragraphIndex: currentPIdx,
+            el,
+            kind,
+            rawLabel,
+            number,
+            title,
+            fullText: trimmed,
+            chapterNum: activeChapterNum,
+            numberStartOffset,
+            numberEndOffset,
+          });
+        }
+      }
+    }
+
+    slots.push({
+      kind: "p",
+      el,
+      paragraphIndex: currentPIdx,
+      rawText,
+      trimmed,
+      hasDrawing,
+      hasSectPr,
+      isEmptySpacer,
+      isHeading,
+      isCaptionCandidate,
+    });
+
+    if (hasSectPr) {
+      inTocBlock = false;
+    }
+  }
+
+  const findAdjacentSlot = (
+    fromIdx: number,
+    direction: -1 | 1,
+    allowSingleShortTitleLine: boolean
+  ): ScannedBodySlot | null => {
+    let skippedTitle = false;
+    let idx = fromIdx + direction;
+    while (idx >= 0 && idx < slots.length) {
+      const s = slots[idx];
+      if (s.kind === "p" && s.isEmptySpacer) {
+        if (s.hasSectPr) return null;
+        idx += direction;
+        continue;
+      }
+      if (
+        direction === 1 &&
+        allowSingleShortTitleLine &&
+        !skippedTitle &&
+        s.kind === "p" &&
+        !s.hasDrawing &&
+        !s.isHeading &&
+        !s.isCaptionCandidate &&
+        s.trimmed.length > 0 &&
+        s.trimmed.length <= 140 &&
+        !/[.!?]$/.test(s.trimmed)
+      ) {
+        skippedTitle = true;
+        if (s.hasSectPr) return null;
+        idx += direction;
+        continue;
+      }
+      return s;
+    }
+    return null;
+  };
+
+  return rawCandidates.map((cand) => {
+    const selfSlot = slots[cand.slotIndex];
+    let position: DetectedCaptionRecord["position"] = "unpaired";
+
+    if (cand.kind === "table") {
+      const nextSlot = selfSlot.hasSectPr
+        ? null
+        : findAdjacentSlot(cand.slotIndex, 1, cand.title.length === 0);
+      const prevSlot = findAdjacentSlot(cand.slotIndex, -1, false);
+      if (nextSlot?.kind === "tbl" && nextSlot.isDataTable) {
+        position = "above";
+      } else if (prevSlot?.kind === "tbl" && prevSlot.isDataTable) {
+        position = "below";
+      }
+    } else {
+      const prevSlot = findAdjacentSlot(cand.slotIndex, -1, false);
+      const nextSlot = selfSlot.hasSectPr
+        ? null
+        : findAdjacentSlot(cand.slotIndex, 1, cand.title.length === 0);
+      const prevIsMedia = Boolean(
+        (prevSlot?.kind === "p" && prevSlot.hasDrawing) ||
+          (prevSlot?.kind === "tbl" && prevSlot.isMediaTable)
+      );
+      const nextIsMedia = Boolean(
+        (nextSlot?.kind === "p" && nextSlot.hasDrawing) ||
+          (nextSlot?.kind === "tbl" && nextSlot.isMediaTable)
+      );
+      if (prevIsMedia || selfSlot.hasDrawing) {
+        position = "below";
+      } else if (nextIsMedia) {
+        position = "above";
+      }
+    }
+
+    return {
+      paragraphIndex: cand.paragraphIndex,
+      kind: cand.kind,
+      rawLabel: cand.rawLabel,
+      number: cand.number,
+      title: cand.title,
+      fullText: cand.fullText,
+      chapterNum: cand.chapterNum,
+      position,
+      el: cand.el,
+      numberStartOffset: cand.numberStartOffset,
+      numberEndOffset: cand.numberEndOffset,
+    };
+  });
+}
+
+export async function scanBodyCaptions(
+  docxBlob: Blob
+): Promise<DetectedCaptionRecord[]> {
+  const { body, styleCtx } = await loadDocumentPackage(docxBlob);
+  return scanDocumentCaptions(body, styleCtx);
+}
+
+interface EditableTextNodeSegment {
+  offset: number;
+  length: number;
+  tEl: Element | null;
+}
+
+function collectEditableTextSegments(p: Element): EditableTextNodeSegment[] {
+  const segments: EditableTextNodeSegment[] = [];
+  let cursor = 0;
+
+  const walk = (node: Node) => {
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    const ln = el.localName;
+    if (SKIPPED_TEXT_CONTAINERS.has(ln)) return;
+
+    if (el.namespaceURI === W_NS) {
+      if (ln === "t") {
+        const text = el.textContent ?? "";
+        segments.push({ offset: cursor, length: text.length, tEl: el });
+        cursor += text.length;
+        return;
+      }
+      if (ln === "br" || ln === "cr" || ln === "tab" || ln === "noBreakHyphen") {
+        segments.push({ offset: cursor, length: 1, tEl: null });
+        cursor += 1;
+        return;
+      }
+    }
+
+    for (let i = 0; i < el.childNodes.length; i++) {
+      walk(el.childNodes[i]);
+    }
+  };
+
+  for (let i = 0; i < p.childNodes.length; i++) {
+    walk(p.childNodes[i]);
+  }
+  return segments;
+}
+
+function rewriteNumberSpanInParagraphRuns(
+  p: Element,
+  startOffset: number,
+  endOffset: number,
+  replacement: string
+): boolean {
+  const segments = collectEditableTextSegments(p);
+  const overlapping = segments.filter(
+    (seg) => seg.offset < endOffset && seg.offset + seg.length > startOffset
+  );
+  if (overlapping.length === 0 || overlapping.some((seg) => seg.tEl === null)) {
+    return false;
+  }
+
+  for (let i = 0; i < overlapping.length; i++) {
+    const seg = overlapping[i];
+    const tEl = seg.tEl!;
+    const raw = tEl.textContent ?? "";
+    const localStart = Math.max(0, startOffset - seg.offset);
+    const localEnd = Math.min(seg.length, endOffset - seg.offset);
+    const nextVal =
+      i === 0
+        ? `${raw.slice(0, localStart)}${replacement}${raw.slice(localEnd)}`
+        : `${raw.slice(0, localStart)}${raw.slice(localEnd)}`;
+    tEl.textContent = nextVal;
+    if (/^\s|\s$/.test(nextVal)) {
+      tEl.setAttributeNS(XML_NS, "xml:space", "preserve");
+    }
+  }
+  return true;
+}
+
+/**
+ * Mengurutkan ulang nomor caption Tabel dan Gambar secara otomatis (berurutan 1, 2, 3 atau per-bab 1.1, 2.1)
+ * langsung pada run `<w:t>` caption tanpa mengganggu format bold/italic maupun teks prosa dan TOC.
+ */
+export async function renumberCaptions(
+  docxBlob: Blob,
+  mode: "sequential" | "per-chapter"
+): Promise<{ blob: Blob; updatedCount: number }> {
+  const { zip, doc, body, styleCtx } = await loadDocumentPackage(docxBlob);
+  const captions = scanDocumentCaptions(body, styleCtx);
+  if (captions.length === 0) {
+    return { blob: docxBlob, updatedCount: 0 };
+  }
+
+  let seqTable = 0;
+  let seqFigure = 0;
+  const perChapterCount: Record<"table" | "figure", Map<number, number>> = {
+    table: new Map(),
+    figure: new Map(),
+  };
+
+  let updatedCount = 0;
+
+  for (const cap of captions) {
+    let targetNumber: string;
+    if (mode === "sequential") {
+      if (cap.kind === "table") {
+        targetNumber = String(++seqTable);
+      } else {
+        targetNumber = String(++seqFigure);
+      }
+    } else {
+      const ch = cap.chapterNum > 0 ? cap.chapterNum : 0;
+      const map = perChapterCount[cap.kind];
+      const nextItem = (map.get(ch) ?? 0) + 1;
+      map.set(ch, nextItem);
+      targetNumber = ch > 0 ? `${ch}.${nextItem}` : String(nextItem);
+    }
+
+    if (cap.number !== targetNumber) {
+      const ok = rewriteNumberSpanInParagraphRuns(
+        cap.el,
+        cap.numberStartOffset,
+        cap.numberEndOffset,
+        targetNumber
+      );
+      if (ok) updatedCount++;
+    }
+  }
+
+  if (updatedCount === 0) {
+    return { blob: docxBlob, updatedCount: 0 };
+  }
+
+  const serializer = new XMLSerializer();
+  zip.file("word/document.xml", serializer.serializeToString(doc), {
+    createFolders: false,
+  });
+
+  for (const name of Object.keys(zip.files)) {
+    if (zip.files[name].dir || name.endsWith("/")) {
+      delete zip.files[name];
+    }
+  }
+
+  const outBlob = await zip.generateAsync({
+    type: "blob",
+    mimeType:
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+
+  return { blob: outBlob, updatedCount };
+}
+
+interface WordListSectionCandidate {
+  canonicalName: "DAFTAR ISI" | "DAFTAR TABEL" | "DAFTAR GAMBAR";
+  instr: string;
+  entryParagraphs: Element[];
+  hasExistingField: boolean;
+}
+
+function resolveWordListKind(
+  trimmedHeading: string,
+  preferEnglishTableLabel: boolean,
+  preferEnglishFigureLabel: boolean
+): { canonicalName: WordListSectionCandidate["canonicalName"]; instr: string } | null {
+  if (/^(?:DAFTAR\s+ISI|TABLE\s+OF\s+CONTENTS)\s*:?\s*$/i.test(trimmedHeading)) {
+    return {
+      canonicalName: "DAFTAR ISI",
+      instr: ' TOC \\o "1-3" \\h \\z \\u ',
+    };
+  }
+  if (/^(?:DAFTAR\s+TABEL|LIST\s+OF\s+TABLES)\s*:?\s*$/i.test(trimmedHeading)) {
+    const label =
+      /^LIST\s+OF\s+TABLES/i.test(trimmedHeading) || preferEnglishTableLabel
+        ? "Table"
+        : "Tabel";
+    return {
+      canonicalName: "DAFTAR TABEL",
+      instr: ` TOC \\h \\z \\c "${label}" `,
+    };
+  }
+  if (/^(?:DAFTAR\s+GAMBAR|LIST\s+OF\s+FIGURES)\s*:?\s*$/i.test(trimmedHeading)) {
+    const label =
+      /^LIST\s+OF\s+FIGURES/i.test(trimmedHeading) || preferEnglishFigureLabel
+        ? "Figure"
+        : "Gambar";
+    return {
+      canonicalName: "DAFTAR GAMBAR",
+      instr: ` TOC \\h \\z \\c "${label}" `,
+    };
+  }
+  return null;
+}
+
+function collectWordListSections(
+  body: Element,
+  styleCtx?: ResolvedStyleContext | null
+): WordListSectionCandidate[] {
+  const captions = scanDocumentCaptions(body, styleCtx);
+  let enTableCount = 0;
+  let idTableCount = 0;
+  let enFigureCount = 0;
+  let idFigureCount = 0;
+  for (const cap of captions) {
+    if (cap.kind === "table") {
+      if (/^table$/i.test(cap.rawLabel)) enTableCount++;
+      else idTableCount++;
+    } else if (/^(?:figure|fig\.?)$/i.test(cap.rawLabel)) {
+      enFigureCount++;
+    } else {
+      idFigureCount++;
+    }
+  }
+  const preferEnglishTableLabel = enTableCount > idTableCount;
+  const preferEnglishFigureLabel = enFigureCount > idFigureCount;
+
+  const children = Array.from(body.childNodes).filter(
+    (node): node is Element =>
+      node.nodeType === 1 &&
+      (node as Element).namespaceURI === W_NS &&
+      ((node as Element).localName === "p" || (node as Element).localName === "tbl")
+  );
+
+  const results: WordListSectionCandidate[] = [];
+
+  for (let i = 0; i < children.length; i++) {
+    const el = children[i];
+    if (el.localName !== "p") continue;
+    const rawHeading = extractVisibleEditableText(el);
+    const trimmedHeading = rawHeading.replace(/\t+/g, " ").replace(/\s+/g, " ").trim();
+    const listSpec = resolveWordListKind(
+      trimmedHeading,
+      preferEnglishTableLabel,
+      preferEnglishFigureLabel
+    );
+    if (!listSpec) continue;
+
+    // Jika heading daftar sendiri memiliki <w:sectPr>, isinya bukan berada di section ini
+    if (getParagraphLockFlags(el).hasSectPr) continue;
+
+    const candidateParagraphs: Element[] = [];
+    let hasExistingField = false;
+
+    for (let j = i + 1; j < children.length; j++) {
+      const item = children[j];
+      if (item.localName !== "p") break;
+
+      const pPr = findDirectChild(item, "pPr");
+      const pStyleVal =
+        getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+      const outlineLvl = getWAttr(
+        pPr ? findDirectChild(pPr, "outlineLvl") : null,
+        "val"
+      );
+      const hasSectPr = getParagraphLockFlags(item).hasSectPr;
+      const itemRaw = extractVisibleEditableText(item);
+      const itemTrim = itemRaw.replace(/\t+/g, " ").replace(/\s+/g, " ").trim();
+
+      if (paragraphHasTocField(item)) {
+        hasExistingField = true;
+      }
+
+      const looksLikeEntry =
+        /^toc\d*$/i.test(pStyleVal) ||
+        /daftar\s*isi/i.test(pStyleVal) ||
+        CAPTION_TOC_LEADER_RE.test(itemTrim) ||
+        (itemRaw.includes("\t") && CAPTION_TOC_TAB_PAGE_RE.test(itemRaw.trim()));
+
+      const isSectionBoundaryHeading =
+        !looksLikeEntry &&
+        itemTrim.length > 0 &&
+        (/^heading\s*1$/i.test(pStyleVal) ||
+          outlineLvl === "0" ||
+          WORD_LIST_HEADING_RE.test(itemTrim) ||
+          CAPTION_FRONT_MATTER_HEADING_RE.test(itemTrim) ||
+          BIB_HEADING_RE.test(itemTrim) ||
+          CAPTION_CHAPTER_HEADING_RE.test(itemTrim) ||
+          (itemTrim.length > 140 && /[.!?]$/.test(itemTrim) && !itemRaw.includes("\t")));
+
+      if (isSectionBoundaryHeading) {
+        break;
+      }
+
+      if (itemTrim.length === 0) {
+        if (hasSectPr) break;
+        continue;
+      }
+
+      candidateParagraphs.push(item);
+      if (hasSectPr) break;
+    }
+
+    if (candidateParagraphs.length > 0) {
+      results.push({
+        canonicalName: listSpec.canonicalName,
+        instr: listSpec.instr,
+        entryParagraphs: candidateParagraphs,
+        hasExistingField,
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Mendeteksi bagian Daftar Isi / Daftar Tabel / Daftar Gambar yang masih statis vs sudah berbentuk Word Field.
+ */
+export async function detectStaticWordLists(docxBlob: Blob): Promise<{
+  staticSections: string[];
+  fieldSections: string[];
+}> {
+  const { body, styleCtx } = await loadDocumentPackage(docxBlob);
+  const candidates = collectWordListSections(body, styleCtx);
+  const staticSections: string[] = [];
+  const fieldSections: string[] = [];
+
+  for (const cand of candidates) {
+    if (cand.hasExistingField) {
+      if (!fieldSections.includes(cand.canonicalName)) {
+        fieldSections.push(cand.canonicalName);
+      }
+    } else if (!staticSections.includes(cand.canonicalName)) {
+      staticSections.push(cand.canonicalName);
+    }
+  }
+
+  return { staticSections, fieldSections };
+}
+
+function buildFieldMarkerRun(
+  doc: Document,
+  rPrTemplate: Element | null,
+  childNode: Element
+): Element {
+  const r = doc.createElementNS(W_NS, "w:r");
+  if (rPrTemplate) {
+    r.appendChild(rPrTemplate.cloneNode(true));
+  }
+  r.appendChild(childNode);
+  return r;
+}
+
+/**
+ * Mengonversi entri statis pada DAFTAR ISI (dan opsional DAFTAR TABEL / DAFTAR GAMBAR)
+ * menjadi Word Complex Field (`TOC ...`) lengkap dengan `w:dirty="true"` dan `<w:updateFields w:val="true"/>`,
+ * sambil mempertahankan `<w:sectPr>` serta teks pratinjau di antara `separate` dan `end`.
+ */
+export async function convertStaticListsToWordFields(
+  docxBlob: Blob,
+  options?: { includeTables?: boolean; includeFigures?: boolean }
+): Promise<{ blob: Blob; convertedSections: string[] }> {
+  const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
+  const docFile = zip.file("word/document.xml");
+  if (!docFile) {
+    throw new Error("File .docx tidak valid (word/document.xml tidak ditemukan).");
+  }
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(await docFile.async("text"), "application/xml");
+  if (doc.getElementsByTagName("parsererror").length > 0) {
+    throw new Error("Struktur XML pada word/document.xml rusak atau tidak valid.");
+  }
+
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) {
+    throw new Error("Struktur <w:body> tidak ditemukan pada word/document.xml.");
+  }
+
+  const includeTables = options?.includeTables !== false;
+  const includeFigures = options?.includeFigures !== false;
+
+  const candidates = collectWordListSections(body);
+  const convertedSections: string[] = [];
+
+  for (const cand of candidates) {
+    if (cand.hasExistingField) continue;
+    if (cand.canonicalName === "DAFTAR TABEL" && !includeTables) continue;
+    if (cand.canonicalName === "DAFTAR GAMBAR" && !includeFigures) continue;
+
+    const firstP = cand.entryParagraphs[0];
+    const lastP = cand.entryParagraphs[cand.entryParagraphs.length - 1];
+    const rPrFirst = findFirstVisibleRunRPr(firstP);
+    const rPrLast = findFirstVisibleRunRPr(lastP);
+
+    const beginFc = doc.createElementNS(W_NS, "w:fldChar");
+    setWAttr(beginFc, "fldCharType", "begin");
+    setWAttr(beginFc, "dirty", "true");
+    const beginRun = buildFieldMarkerRun(doc, rPrFirst, beginFc);
+
+    const instrEl = doc.createElementNS(W_NS, "w:instrText");
+    instrEl.setAttributeNS(XML_NS, "xml:space", "preserve");
+    instrEl.textContent = cand.instr;
+    const instrRun = buildFieldMarkerRun(doc, rPrFirst, instrEl);
+
+    const sepFc = doc.createElementNS(W_NS, "w:fldChar");
+    setWAttr(sepFc, "fldCharType", "separate");
+    const sepRun = buildFieldMarkerRun(doc, rPrFirst, sepFc);
+
+    // Sisipkan begin + instrText + separate tepat setelah <w:pPr> pada paragraf entri pertama
+    const firstPPr = findDirectChild(firstP, "pPr");
+    const insertRef = firstPPr ? firstPPr.nextSibling : firstP.firstChild;
+    firstP.insertBefore(beginRun, insertRef);
+    firstP.insertBefore(instrRun, insertRef);
+    firstP.insertBefore(sepRun, insertRef);
+
+    const endFc = doc.createElementNS(W_NS, "w:fldChar");
+    setWAttr(endFc, "fldCharType", "end");
+    const endRun = buildFieldMarkerRun(doc, rPrLast, endFc);
+
+    // Sisipkan end tepat sebelum <w:bookmarkEnd> penutup jika ada (dan setelah semua <w:r> entri terakhir)
+    const trailingBookmarkEnd = findDirectChild(lastP, "bookmarkEnd");
+    if (trailingBookmarkEnd) {
+      lastP.insertBefore(endRun, trailingBookmarkEnd);
+    } else {
+      lastP.appendChild(endRun);
+    }
+
+    convertedSections.push(cand.canonicalName);
+  }
+
+  if (convertedSections.length === 0) {
+    return { blob: docxBlob, convertedSections: [] };
+  }
+
+  const serializer = new XMLSerializer();
+  zip.file("word/document.xml", serializer.serializeToString(doc), {
+    createFolders: false,
+  });
+
+  await ensureSettingsUpdateFields(zip, parser, serializer);
+
+  for (const name of Object.keys(zip.files)) {
+    if (zip.files[name].dir || name.endsWith("/")) {
+      delete zip.files[name];
+    }
+  }
+
+  const outBlob = await zip.generateAsync({
+    type: "blob",
+    mimeType:
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+
+  return { blob: outBlob, convertedSections };
 }

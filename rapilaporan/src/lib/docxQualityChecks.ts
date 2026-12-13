@@ -7,7 +7,11 @@ import {
   parseBibliographyEntry,
   type BibEntryParsed,
 } from "./docxClassifier";
-import { inspectEditableParagraphs } from "./docxSurgicalEditor";
+import {
+  inspectEditableParagraphs,
+  scanBodyCaptions,
+  type DetectedCaptionRecord,
+} from "./docxSurgicalEditor";
 import {
   W_NS,
   findDirectChildren,
@@ -50,6 +54,38 @@ export interface CitationAuditResult {
   missingFromBibliography: MissingCitationItem[];
   uncitedInText: UncitedReferenceItem[];
   alphabeticalIssues: AlphabeticalIssueItem[];
+}
+
+export interface CaptionItem {
+  paragraphIndex: number;
+  rawLabel: string;
+  number: string;
+  title: string;
+  position: "above" | "below" | "unpaired";
+}
+
+export interface CaptionSequenceIssue {
+  kind: "table" | "figure";
+  type: "skipped" | "duplicate";
+  paragraphIndex: number;
+  captionText: string;
+  expectedHint: string;
+}
+
+export interface CaptionPositionIssue {
+  kind: "table" | "figure";
+  paragraphIndex: number;
+  captionText: string;
+  actualPosition: "above" | "below";
+  expectedPosition: "above" | "below";
+  detail: string;
+}
+
+export interface CaptionAuditResult {
+  tables: CaptionItem[];
+  figures: CaptionItem[];
+  sequenceIssues: CaptionSequenceIssue[];
+  positionIssues: CaptionPositionIssue[];
 }
 
 const BRACKET_PLACEHOLDER_PATTERNS: RegExp[] = [
@@ -451,5 +487,213 @@ export async function auditCitationsAndBibliography(
     missingFromBibliography,
     uncitedInText,
     alphabeticalIssues,
+  };
+}
+
+function parseRomanCaptionNumber(raw: string): number {
+  const vals: Record<string, number> = { I: 1, V: 5, X: 10, L: 50, C: 100 };
+  const upper = raw.trim().toUpperCase();
+  let sum = 0;
+  for (let i = 0; i < upper.length; i++) {
+    const cur = vals[upper[i]] ?? 0;
+    const nxt = vals[upper[i + 1]] ?? 0;
+    if (!cur) return 0;
+    sum += cur < nxt ? -cur : cur;
+  }
+  return sum;
+}
+
+type ParsedCaptionNumber =
+  | { scheme: "global"; seq: number }
+  | { scheme: "chapter-dot"; chapter: number; seq: number }
+  | { scheme: "roman"; seq: number }
+  | { scheme: "appendix"; prefix: string; seq: number };
+
+function parseCaptionNumberToken(raw: string): ParsedCaptionNumber | null {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return { scheme: "global", seq: Number(trimmed) };
+  }
+  const chMatch = /^(\d+)\.(\d+)$/.exec(trimmed);
+  if (chMatch) {
+    return {
+      scheme: "chapter-dot",
+      chapter: Number(chMatch[1]),
+      seq: Number(chMatch[2]),
+    };
+  }
+  const appMatch = /^([A-Z])\.?(\d+)$/i.exec(trimmed);
+  if (appMatch) {
+    return {
+      scheme: "appendix",
+      prefix: appMatch[1].toUpperCase(),
+      seq: Number(appMatch[2]),
+    };
+  }
+  if (/^[IVXLCDM]+$/i.test(trimmed)) {
+    const seq = parseRomanCaptionNumber(trimmed);
+    return seq > 0 ? { scheme: "roman", seq } : null;
+  }
+  return null;
+}
+
+function auditSequenceForCaptionKind(
+  records: DetectedCaptionRecord[],
+  kind: "table" | "figure"
+): CaptionSequenceIssue[] {
+  const issues: CaptionSequenceIssue[] = [];
+  const seenNumbers = new Set<string>();
+
+  let prevGlobalSeq = 0;
+  let prevChapterNum = -1;
+  let prevChapterItemSeq = 0;
+  let prevAppendixPrefix = "";
+  let prevAppendixSeq = 0;
+
+  for (const rec of records) {
+    const normNum = rec.number.trim().toUpperCase();
+    const isDup = seenNumbers.has(normNum);
+    seenNumbers.add(normNum);
+
+    const parsed = parseCaptionNumberToken(rec.number);
+    if (!parsed) continue;
+
+    if (isDup) {
+      const nextHint =
+        parsed.scheme === "chapter-dot"
+          ? `${rec.rawLabel} ${parsed.chapter}.${Math.max(1, prevChapterItemSeq + 1)}`
+          : parsed.scheme === "appendix"
+            ? `${rec.rawLabel} ${parsed.prefix}.${prevAppendixSeq + 1}`
+            : `${rec.rawLabel} ${prevGlobalSeq + 1}`;
+      issues.push({
+        kind,
+        type: "duplicate",
+        paragraphIndex: rec.paragraphIndex,
+        captionText: rec.fullText,
+        expectedHint: `Nomor duplikat (seharusnya ${nextHint})`,
+      });
+      if (parsed.scheme === "global" || parsed.scheme === "roman") {
+        prevGlobalSeq = Math.max(prevGlobalSeq + 1, parsed.seq);
+      } else if (parsed.scheme === "chapter-dot") {
+        prevChapterNum = parsed.chapter;
+        prevChapterItemSeq = Math.max(prevChapterItemSeq + 1, parsed.seq);
+      }
+      continue;
+    }
+
+    if (parsed.scheme === "global" || parsed.scheme === "roman") {
+      const expected = prevGlobalSeq + 1;
+      if (parsed.seq !== expected) {
+        issues.push({
+          kind,
+          type: "skipped",
+          paragraphIndex: rec.paragraphIndex,
+          captionText: rec.fullText,
+          expectedHint: `Seharusnya ${rec.rawLabel} ${expected}`,
+        });
+      }
+      prevGlobalSeq = parsed.seq;
+    } else if (parsed.scheme === "chapter-dot") {
+      if (rec.chapterNum > 0 && parsed.chapter !== rec.chapterNum) {
+        issues.push({
+          kind,
+          type: "skipped",
+          paragraphIndex: rec.paragraphIndex,
+          captionText: rec.fullText,
+          expectedHint: `Bab aktif Bab ${rec.chapterNum} (seharusnya diawali ${rec.chapterNum}.1)`,
+        });
+      } else if (parsed.chapter !== prevChapterNum) {
+        if (parsed.seq !== 1) {
+          issues.push({
+            kind,
+            type: "skipped",
+            paragraphIndex: rec.paragraphIndex,
+            captionText: rec.fullText,
+            expectedHint: `Seharusnya ${rec.rawLabel} ${parsed.chapter}.1`,
+          });
+        }
+      } else if (parsed.seq !== prevChapterItemSeq + 1) {
+        issues.push({
+          kind,
+          type: "skipped",
+          paragraphIndex: rec.paragraphIndex,
+          captionText: rec.fullText,
+          expectedHint: `Seharusnya ${rec.rawLabel} ${parsed.chapter}.${prevChapterItemSeq + 1}`,
+        });
+      }
+      prevChapterNum = parsed.chapter;
+      prevChapterItemSeq = parsed.seq;
+    } else if (parsed.scheme === "appendix") {
+      const expected = parsed.prefix !== prevAppendixPrefix ? 1 : prevAppendixSeq + 1;
+      if (parsed.seq !== expected) {
+        issues.push({
+          kind,
+          type: "skipped",
+          paragraphIndex: rec.paragraphIndex,
+          captionText: rec.fullText,
+          expectedHint: `Seharusnya ${rec.rawLabel} ${parsed.prefix}.${expected}`,
+        });
+      }
+      prevAppendixPrefix = parsed.prefix;
+      prevAppendixSeq = parsed.seq;
+    }
+  }
+
+  return issues;
+}
+
+/**
+ * Mengaudit nomor urut (global 1, 2, 3 maupun per-bab 1.1, 2.1) serta posisi relatif
+ * caption Tabel (harus di atas tabel) dan Gambar (harus di bawah gambar).
+ */
+export async function auditCaptions(docxBlob: Blob): Promise<CaptionAuditResult> {
+  const all = await scanBodyCaptions(docxBlob);
+  const tableRecs = all.filter((c) => c.kind === "table");
+  const figureRecs = all.filter((c) => c.kind === "figure");
+
+  const toItem = (rec: DetectedCaptionRecord): CaptionItem => ({
+    paragraphIndex: rec.paragraphIndex,
+    rawLabel: rec.rawLabel,
+    number: rec.number,
+    title: rec.title,
+    position: rec.position,
+  });
+
+  const sequenceIssues: CaptionSequenceIssue[] = [
+    ...auditSequenceForCaptionKind(tableRecs, "table"),
+    ...auditSequenceForCaptionKind(figureRecs, "figure"),
+  ];
+
+  const positionIssues: CaptionPositionIssue[] = [];
+  for (const rec of tableRecs) {
+    if (rec.position === "below") {
+      positionIssues.push({
+        kind: "table",
+        paragraphIndex: rec.paragraphIndex,
+        captionText: rec.fullText,
+        actualPosition: "below",
+        expectedPosition: "above",
+        detail: "Caption tabel terdeteksi di bawah tabel; standar akademik menempatkan judul tabel di atas tabel.",
+      });
+    }
+  }
+  for (const rec of figureRecs) {
+    if (rec.position === "above") {
+      positionIssues.push({
+        kind: "figure",
+        paragraphIndex: rec.paragraphIndex,
+        captionText: rec.fullText,
+        actualPosition: "above",
+        expectedPosition: "below",
+        detail: "Caption gambar terdeteksi di atas gambar; standar akademik menempatkan judul gambar di bawah gambar.",
+      });
+    }
+  }
+
+  return {
+    tables: tableRecs.map(toItem),
+    figures: figureRecs.map(toItem),
+    sequenceIssues,
+    positionIssues,
   };
 }

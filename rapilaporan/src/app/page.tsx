@@ -36,13 +36,18 @@ import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import {
   applySurgicalEdit,
+  convertStaticListsToWordFields,
+  detectStaticWordLists,
   inspectEditableParagraphs,
+  renumberCaptions,
   sortBibliographyAlphabetically,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import {
+  auditCaptions,
   auditCitationsAndBibliography,
   detectTemplatePlaceholders,
+  type CaptionAuditResult,
   type CitationAuditResult,
   type PlaceholderFinding,
 } from "@/lib/docxQualityChecks";
@@ -108,9 +113,14 @@ export default function HomePage() {
   const [afterReport, setAfterReport] = useState<AuditReport | null>(null);
   const [lastAutoFixStats, setLastAutoFixStats] = useState<AutoFixStats | null>(null);
   const [sortingBibliography, setSortingBibliography] = useState(false);
+  const [renumberingCaptions, setRenumberingCaptions] = useState(false);
+  const [convertingTocFields, setConvertingTocFields] = useState(false);
+  const [tocFieldNotice, setTocFieldNotice] = useState<string | null>(null);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [placeholders, setPlaceholders] = useState<PlaceholderFinding[]>([]);
   const [citationAudit, setCitationAudit] = useState<CitationAuditResult | null>(null);
+  const [captionAudit, setCaptionAudit] = useState<CaptionAuditResult | null>(null);
+  const [staticTocSections, setStaticTocSections] = useState<string[]>([]);
   const [qualityLoading, setQualityLoading] = useState(false);
   const [focusParagraphRequest, setFocusParagraphRequest] = useState<{
     paragraphIndex: number;
@@ -168,6 +178,9 @@ export default function HomePage() {
     setAfterReport(null);
     setLastAutoFixStats(null);
     setSortingBibliography(false);
+    setRenumberingCaptions(false);
+    setConvertingTocFields(false);
+    setTocFieldNotice(null);
     setEditHistory([]);
     setRedoHistory([]);
     setFixedDone(false);
@@ -202,13 +215,17 @@ export default function HomePage() {
     const runId = ++qualityRunIdRef.current;
     setQualityLoading(true);
     try {
-      const [ph, ca] = await Promise.all([
+      const [ph, ca, cap, lists] = await Promise.all([
         detectTemplatePlaceholders(targetBlob),
         auditCitationsAndBibliography(targetBlob),
+        auditCaptions(targetBlob),
+        detectStaticWordLists(targetBlob),
       ]);
       if (qualityRunIdRef.current !== runId) return;
       setPlaceholders(ph);
       setCitationAudit(ca);
+      setCaptionAudit(cap);
+      setStaticTocSections(lists.staticSections);
     } catch {
       // Abaikan error analisis kualitas sekunder agar audit utama tetap berjalan
     } finally {
@@ -324,6 +341,17 @@ export default function HomePage() {
     }
   };
 
+  const commitHistoryBlobEdit = (baseBlob: Blob, nextBlob: Blob) => {
+    setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
+    setRedoHistory([]);
+    setFixedBlob(nextBlob);
+    setFixedDone(true);
+    void runQualityChecks(nextBlob);
+    if (file) {
+      void refreshAfterAudit(nextBlob, file);
+    }
+  };
+
   const handleSortBibliography = async () => {
     const baseBlob = fixedBlob ?? file;
     if (!baseBlob || !file || sortingBibliography) return;
@@ -333,12 +361,7 @@ export default function HomePage() {
       const { blob: nextBlob, movedCount } =
         await sortBibliographyAlphabetically(baseBlob);
       if (movedCount > 0) {
-        setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
-        setRedoHistory([]);
-        setFixedBlob(nextBlob);
-        setFixedDone(true);
-        void runQualityChecks(nextBlob);
-        void refreshAfterAudit(nextBlob, file);
+        commitHistoryBlobEdit(baseBlob, nextBlob);
       }
     } catch (err) {
       setError(
@@ -348,6 +371,58 @@ export default function HomePage() {
       );
     } finally {
       setSortingBibliography(false);
+    }
+  };
+
+  const handleRenumberCaptions = async (mode: "sequential" | "per-chapter") => {
+    const baseBlob = fixedBlob ?? file;
+    if (!baseBlob || renumberingCaptions) return;
+    setRenumberingCaptions(true);
+    setError(null);
+    try {
+      const { blob: nextBlob, updatedCount } = await renumberCaptions(
+        baseBlob,
+        mode
+      );
+      if (updatedCount > 0) {
+        commitHistoryBlobEdit(baseBlob, nextBlob);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Gagal mengurutkan ulang nomor caption Tabel/Gambar."
+      );
+    } finally {
+      setRenumberingCaptions(false);
+    }
+  };
+
+  const handleConvertTocFields = async () => {
+    const baseBlob = fixedBlob ?? file;
+    if (!baseBlob || convertingTocFields) return;
+    setConvertingTocFields(true);
+    setError(null);
+    try {
+      const { blob: nextBlob, convertedSections } =
+        await convertStaticListsToWordFields(baseBlob, {
+          includeTables: true,
+          includeFigures: true,
+        });
+      if (convertedSections.length > 0) {
+        commitHistoryBlobEdit(baseBlob, nextBlob);
+        setTocFieldNotice(
+          `${convertedSections.join(", ")} telah diubah menjadi Field Word otomatis.`
+        );
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Gagal mengonversi Daftar Isi ke Word Field otomatis."
+      );
+    } finally {
+      setConvertingTocFields(false);
     }
   };
 
@@ -788,6 +863,9 @@ export default function HomePage() {
     setReport(null);
     setPlaceholders([]);
     setCitationAudit(null);
+    setCaptionAudit(null);
+    setStaticTocSections([]);
+    setTocFieldNotice(null);
     setFeedbackOpen(false);
     setError(null);
     setFixedDone(false);
@@ -1137,10 +1215,13 @@ export default function HomePage() {
                     <QualityDiagnosticsCard
                       placeholders={placeholders}
                       citationAudit={citationAudit}
+                      captionAudit={captionAudit}
                       loading={qualityLoading}
                       onJumpToParagraph={handleJumpToParagraph}
                       onSortBibliography={handleSortBibliography}
                       sortingBibliography={sortingBibliography}
+                      onRenumberCaptions={handleRenumberCaptions}
+                      renumberingCaptions={renumberingCaptions}
                     />
                   </div>
                 ) : (
@@ -1244,6 +1325,11 @@ export default function HomePage() {
                         undoCount={editHistory.length}
                         redoCount={redoHistory.length}
                         focusParagraphRequest={focusParagraphRequest}
+                        staticTocSections={staticTocSections}
+                        onConvertTocFields={handleConvertTocFields}
+                        convertingTocFields={convertingTocFields}
+                        tocFieldNotice={tocFieldNotice}
+                        onDismissTocFieldNotice={() => setTocFieldNotice(null)}
                       />
                     )}
 
@@ -1252,14 +1338,21 @@ export default function HomePage() {
                         citationAudit.missingFromBibliography.length +
                           citationAudit.uncitedInText.length +
                           citationAudit.alphabeticalIssues.length >
+                          0) ||
+                      (captionAudit &&
+                        captionAudit.sequenceIssues.length +
+                          captionAudit.positionIssues.length >
                           0)) && (
                       <QualityDiagnosticsCard
                         placeholders={placeholders}
                         citationAudit={citationAudit}
+                        captionAudit={captionAudit}
                         loading={qualityLoading}
                         onJumpToParagraph={handleJumpToParagraph}
                         onSortBibliography={handleSortBibliography}
                         sortingBibliography={sortingBibliography}
+                        onRenumberCaptions={handleRenumberCaptions}
+                        renumberingCaptions={renumberingCaptions}
                       />
                     )}
                   </div>
@@ -1322,6 +1415,11 @@ export default function HomePage() {
             undoCount={editHistory.length}
             redoCount={redoHistory.length}
             focusParagraphRequest={focusParagraphRequest}
+            staticTocSections={staticTocSections}
+            onConvertTocFields={handleConvertTocFields}
+            convertingTocFields={convertingTocFields}
+            tocFieldNotice={tocFieldNotice}
+            onDismissTocFieldNotice={() => setTocFieldNotice(null)}
           />
         </div>
       )}

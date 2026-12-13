@@ -193,6 +193,13 @@ export function RuleSelector({
     rule.pageNumbering?.position ??
     (rule.columns === 1 && !rule.justifyBody ? "top-right" : "bottom-center");
 
+  const pagePositionSummaryLabel =
+    currentPagePosition === "chapter-bottom-else-top-right"
+      ? "Skripsi Klasik"
+      : currentPagePosition === "top-right"
+        ? "Kanan Atas"
+        : "Tengah Bawah";
+
   const updatePageNumberingPosition = (
     position: NonNullable<FormatRule["pageNumbering"]>["position"]
   ) => {
@@ -483,6 +490,9 @@ export function RuleSelector({
                     Daftar Pustaka
                   </span>
                 )}
+                <span className="rounded-md bg-white px-2 py-0.5 ring-1 ring-slate-200">
+                  Hal: {pagePositionSummaryLabel}
+                </span>
                 <span className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 ring-1 ring-slate-200">
                   {templateAnalysis.summary.sampleTableHeaderFill.toLowerCase() === "none" ? (
                     <>
@@ -672,6 +682,12 @@ export function RuleSelector({
                       </div>
                       <p className="mt-1 whitespace-normal break-words text-xs leading-relaxed text-slate-600">
                         {preset.description}
+                        {active && (
+                          <span className="font-medium text-indigo-700">
+                            {" "}
+                            · Hal: {pagePositionSummaryLabel}
+                          </span>
+                        )}
                       </p>
                     </div>
 
@@ -707,48 +723,14 @@ export function RuleSelector({
           <p className="mt-2.5 text-[11px] leading-relaxed text-slate-500">
             Pilih preset akademis, jurnal, atau umum sesuai panduan; sesuaikan detailnya lewat{" "}
             <strong>Atur Manual</strong> atau <strong>Ikuti Template (.docx)</strong>.
+            {rule.id === "custom" && (
+              <span className="ml-1 font-medium text-indigo-700">
+                (Aktif: Aturan Custom · Hal: {pagePositionSummaryLabel})
+              </span>
+            )}
           </p>
         </>
       )}
-
-      {/* Posisi Nomor Halaman */}
-      <div className="mt-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-        <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <div className="min-w-0">
-            <label
-              htmlFor="page-number-position"
-              className="block text-xs font-semibold text-slate-800"
-            >
-              Posisi Nomor Halaman
-            </label>
-            <p className="text-[11px] text-slate-500">
-              {currentPagePosition === "chapter-bottom-else-top-right"
-                ? processingMode === "standard"
-                  ? "Awal bab di bawah tengah, lanjutan di kanan atas (otomatis dibuat pada Mode AI Pintar di bawah)."
-                  : "Awal bab di bawah tengah, halaman lanjutan bab di kanan atas."
-                : currentPagePosition === "top-right"
-                  ? "Nomor halaman isi diletakkan di sudut kanan atas."
-                  : "Nomor halaman isi diletakkan di bawah tengah halaman."}
-            </p>
-          </div>
-          <select
-            id="page-number-position"
-            value={currentPagePosition}
-            onChange={(e) =>
-              updatePageNumberingPosition(
-                e.target.value as NonNullable<FormatRule["pageNumbering"]>["position"]
-              )
-            }
-            className="w-full shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-indigo-500 focus:outline-none sm:w-auto sm:max-w-[280px]"
-          >
-            <option value="bottom-center">Tengah Bawah</option>
-            <option value="top-right">Kanan Atas</option>
-            <option value="chapter-bottom-else-top-right">
-              Skripsi Klasik (Awal Bab Bawah, Lanjutan Kanan Atas)
-            </option>
-          </select>
-        </div>
-      </div>
 
       {/* Pemilih 2 Mode Pemrosesan: Mode Standar (Non-AI) vs Mode AI Pintar (Siap Jadi) */}
       <div className="mt-3.5 space-y-2">
@@ -1042,6 +1024,40 @@ export function RuleSelector({
                 <option value="left">Rata Kiri</option>
               </select>
             </label>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="page-number-position"
+              className="text-xs font-medium text-slate-600"
+            >
+              Posisi Nomor Halaman
+            </label>
+            <select
+              id="page-number-position"
+              value={currentPagePosition}
+              onChange={(e) =>
+                updatePageNumberingPosition(
+                  e.target.value as NonNullable<FormatRule["pageNumbering"]>["position"]
+                )
+              }
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+            >
+              <option value="bottom-center">Tengah Bawah (Standar)</option>
+              <option value="top-right">Kanan Atas (Internasional)</option>
+              <option value="chapter-bottom-else-top-right">
+                Skripsi Klasik (Awal Bab Bawah, Lanjutan Atas)
+              </option>
+            </select>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              {currentPagePosition === "chapter-bottom-else-top-right"
+                ? processingMode === "standard"
+                  ? "Awal bab di bawah tengah, halaman lanjutan bab di kanan atas. Aktifkan Mode AI Pintar agar section bab dibentuk otomatis."
+                  : "Awal bab di bawah tengah, halaman lanjutan bab di kanan atas."
+                : currentPagePosition === "top-right"
+                  ? "Nomor halaman isi diletakkan di sudut kanan atas pada setiap halaman."
+                  : "Nomor halaman isi diletakkan di bawah tengah pada setiap halaman."}
+            </p>
           </div>
 
           <div className="flex flex-wrap gap-2 pt-0.5 text-xs text-slate-700">

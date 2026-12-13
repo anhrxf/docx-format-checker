@@ -7,6 +7,8 @@ import {
   AlignJustify,
   AlignLeft,
   Check,
+  CheckCircle2,
+  FileText,
   Loader2,
   Lock,
   Maximize2,
@@ -40,6 +42,11 @@ interface DocxPreviewProps {
   undoCount?: number;
   redoCount?: number;
   focusParagraphRequest?: { paragraphIndex: number; nonce: number } | null;
+  staticTocSections?: string[];
+  onConvertTocFields?: () => Promise<void> | void;
+  convertingTocFields?: boolean;
+  tocFieldNotice?: string | null;
+  onDismissTocFieldNotice?: () => void;
 }
 
 type ZoomMode = "fit" | 50 | 75 | 100;
@@ -156,6 +163,11 @@ export function DocxPreview({
   undoCount = 0,
   redoCount = 0,
   focusParagraphRequest = null,
+  staticTocSections = [],
+  onConvertTocFields,
+  convertingTocFields = false,
+  tocFieldNotice = null,
+  onDismissTocFieldNotice,
 }: DocxPreviewProps) {
   const [showOriginal, setShowOriginal] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
@@ -764,6 +776,28 @@ export function DocxPreview({
             </div>
           )}
 
+          {onConvertTocFields &&
+            staticTocSections.length > 0 &&
+            !showOriginal &&
+            fixedBlob && (
+              <button
+                type="button"
+                disabled={convertingTocFields || applying}
+                onClick={onConvertTocFields}
+                title={`Ubah ${staticTocSections.join(", ")} menjadi field TOC otomatis Word`}
+                className={`${buttonClass} gap-1.5 border-indigo-300 bg-indigo-50 px-2.5 text-indigo-900 hover:bg-indigo-100 disabled:cursor-wait disabled:opacity-60`}
+              >
+                {convertingTocFields ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {convertingTocFields
+                  ? "Mengonversi..."
+                  : "Jadikan Daftar Isi Otomatis Word (Field)"}
+              </button>
+            )}
+
           {originalBlob && (
             <div className="flex rounded-lg border border-slate-300 p-0.5">
               {[
@@ -825,6 +859,31 @@ export function DocxPreview({
           )}
         </div>
       </div>
+
+      {tocFieldNotice && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-950"
+        >
+          <div className="flex min-w-0 items-start gap-2">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+            <p className="leading-relaxed">
+              {tocFieldNotice} Buka di Word lalu tekan <strong>Ctrl + A</strong> →{" "}
+              <strong>F9</strong> agar nomor halaman otomatis menyesuaikan.
+            </p>
+          </div>
+          {onDismissTocFieldNotice && (
+            <button
+              type="button"
+              onClick={onDismissTocFieldNotice}
+              aria-label="Tutup pemberitahuan Daftar Isi Field"
+              className="rounded p-0.5 text-emerald-800 hover:bg-emerald-100"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
 
       {effectiveEditMode && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">

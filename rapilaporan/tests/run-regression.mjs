@@ -64,8 +64,8 @@ const {
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
-const { inspectEditableParagraphs, applySurgicalEdit, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
-const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
+const { convertStaticListsToWordFields, detectStaticWordLists, inspectEditableParagraphs, applySurgicalEdit, renumberCaptions, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
 const {
   extractDocxPaginationPlan,
@@ -8351,6 +8351,160 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       directChild(directChild(ovLamp, "pPr"), "pageBreakBefore"),
       "LAMPIRAN A must NOT let AI pageBreakBefore:false suppress mandatory h1PageBreak"
     );
+  }
+
+  console.log("Test 23: Phase 3 — Caption sequence/position audit, 1-click renumber (sequential & per-chapter), & Word TOC/List fields...");
+  {
+    const phase3Zip = new JSZip();
+    phase3Zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+    );
+    phase3Zip.file(
+      "word/_rels/document.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`
+    );
+    phase3Zip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="${W_NS}">
+  <w:body>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>SKRIPSI COVER LAYOUT</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>
+    <w:p><w:r><w:t>KATA PENGANTAR .................................................... ii</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN ............................................... 1</w:t></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/></w:sectPr></w:pPr><w:r><w:t>BAB II METODE PENELITIAN .......................................... 4</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR TABEL</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Tabel 1. Data Siswa ............................................... 2</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Tabel 1.</w:t></w:r><w:r><w:t> Data Siswa </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>Testing</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Isi tabel satu</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Isi tabel salah posisi</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:t>Tabel 3. Hasil Uji Terlewat Nomor</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Tabel 9 menunjukkan penjelasan prosa yang tidak boleh diubah menjadi caption.</w:t></w:r></w:p>
+    <w:p><w:r><w:drawing/></w:r></w:p>
+    <w:p><w:r><w:t>Gambar 1. Arsitektur Sistem</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB II METODE PENELITIAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Tabel 4. Evaluasi Tahap Dua</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Isi tabel bab dua</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:t>Gambar 3. Diagram Blok Salah Posisi</w:t></w:r></w:p>
+    <w:p><w:r><w:drawing/></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr>
+  </w:body>
+</w:document>`
+    );
+
+    const p3Blob = new Blob([await phase3Zip.generateAsync({ type: "nodebuffer" })], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // 1. Audit captions
+    const capAudit = await auditCaptions(p3Blob);
+    assert.equal(capAudit.tables.length, 3, `Expected 3 table captions (skipping TOC & prose), got ${capAudit.tables.length}`);
+    assert.equal(capAudit.figures.length, 2, `Expected 2 figure captions, got ${capAudit.figures.length}`);
+    assert.equal(capAudit.tables[0].position, "above");
+    assert.equal(capAudit.tables[1].position, "below");
+    assert.equal(capAudit.figures[0].position, "below");
+    assert.equal(capAudit.figures[1].position, "above");
+
+    assert.ok(
+      capAudit.sequenceIssues.some((s) => s.kind === "table" && s.type === "skipped" && s.captionText.includes("Tabel 3")),
+      "auditCaptions must detect skipped table number (Tabel 1 -> Tabel 3)"
+    );
+    assert.ok(
+      capAudit.sequenceIssues.some((s) => s.kind === "figure" && s.type === "skipped" && s.captionText.includes("Gambar 3")),
+      "auditCaptions must detect skipped figure number (Gambar 1 -> Gambar 3)"
+    );
+    assert.equal(capAudit.positionIssues.length, 2, `Expected 2 position issues, got ${JSON.stringify(capAudit.positionIssues)}`);
+    assert.equal(capAudit.positionIssues[0].actualPosition, "below");
+    assert.equal(capAudit.positionIssues[0].expectedPosition, "above");
+    assert.equal(capAudit.positionIssues[1].actualPosition, "above");
+    assert.equal(capAudit.positionIssues[1].expectedPosition, "below");
+
+    // 2. Sequential renumber (1, 2, 3) preserving runs & leaving prose/TOC intact
+    const { blob: seqBlob, updatedCount: seqUpdated } = await renumberCaptions(p3Blob, "sequential");
+    assert.equal(seqUpdated, 3, "Expected 3 mismatched numbers (Tabel 3->2, Tabel 4->3, Gambar 3->2) to update");
+    const seqAudit = await auditCaptions(seqBlob);
+    assert.equal(seqAudit.sequenceIssues.length, 0, `Sequential renumber must resolve all sequenceIssues: ${JSON.stringify(seqAudit.sequenceIssues)}`);
+    assert.deepEqual(seqAudit.tables.map((t) => t.number), ["1", "2", "3"]);
+    assert.deepEqual(seqAudit.figures.map((f) => f.number), ["1", "2"]);
+
+    const seqZip = await JSZip.loadAsync(await seqBlob.arrayBuffer());
+    const seqDoc = parser.parseFromString(
+      await seqZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const seqParas = Array.from(seqDoc.getElementsByTagNameNS(W_NS, "p")).map((p) =>
+      Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("")
+    );
+    assert.ok(seqParas.some((t) => t.startsWith("Tabel 9 menunjukkan")), "Prose 'Tabel 9 menunjukkan...' must stay untouched");
+    assert.ok(seqParas.some((t) => t.includes("Tabel 1. Data Siswa ............................................... 2")), "DAFTAR TABEL static line must stay untouched during renumberCaptions");
+
+    // Verify bold/italic run formatting survived on Tabel 1
+    const firstTableCapP = Array.from(seqDoc.getElementsByTagNameNS(W_NS, "p")).find((p) =>
+      Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").includes("Data Siswa Testing")
+    );
+    const firstCapRuns = Array.from(firstTableCapP.getElementsByTagNameNS(W_NS, "r"));
+    assert.ok(directChild(directChild(firstCapRuns[0], "rPr"), "b"), "Bold formatting on 'Tabel 1.' must be preserved");
+    assert.ok(directChild(directChild(firstCapRuns[2], "rPr"), "i"), "Italic formatting on 'Testing' must be preserved");
+
+    // 3. Per-chapter renumber (1.1, 1.2, 2.1) + pre-chapter fallback
+    const { blob: chapBlob, updatedCount: chapUpdated } = await renumberCaptions(seqBlob, "per-chapter");
+    assert.equal(chapUpdated, 5, "All 5 captions should switch to chapter-scoped numbers");
+    const chapAudit = await auditCaptions(chapBlob);
+    assert.equal(chapAudit.sequenceIssues.length, 0, `Per-chapter renumber must produce valid chapter sequence: ${JSON.stringify(chapAudit.sequenceIssues)}`);
+    assert.deepEqual(chapAudit.tables.map((t) => t.number), ["1.1", "1.2", "2.1"]);
+    assert.deepEqual(chapAudit.figures.map((f) => f.number), ["1.1", "2.1"]);
+
+    // 4. Static Word Lists -> Native TOC fields + sectPr & settings.xml preservation
+    const beforeLists = await detectStaticWordLists(chapBlob);
+    assert.deepEqual(beforeLists.staticSections, ["DAFTAR ISI", "DAFTAR TABEL"]);
+    assert.deepEqual(beforeLists.fieldSections, []);
+
+    const { blob: tocFieldBlob, convertedSections } = await convertStaticListsToWordFields(chapBlob);
+    assert.deepEqual(convertedSections, ["DAFTAR ISI", "DAFTAR TABEL"]);
+
+    const tocZip = await JSZip.loadAsync(await tocFieldBlob.arrayBuffer());
+    const tocDoc = parser.parseFromString(
+      await tocZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const tocInstrs = Array.from(tocDoc.getElementsByTagNameNS(W_NS, "instrText")).map(
+      (n) => n.textContent ?? ""
+    );
+    assert.ok(tocInstrs.some((s) => s.includes('TOC \\o "1-3" \\h \\z \\u')), "Expected native Word TOC instruction for DAFTAR ISI");
+    assert.ok(tocInstrs.some((s) => s.includes('TOC \\h \\z \\c "Tabel"')), "Expected native Word List of Tables instruction for DAFTAR TABEL");
+
+    const dirtyBegins = Array.from(tocDoc.getElementsByTagNameNS(W_NS, "fldChar")).filter(
+      (fc) => attrW(fc, "fldCharType") === "begin" && attrW(fc, "dirty") === "true"
+    );
+    assert.equal(dirtyBegins.length, 2, "Both converted TOC fields must carry w:dirty='true'");
+    assert.equal(
+      Array.from(tocDoc.getElementsByTagNameNS(W_NS, "fldChar")).filter((fc) => attrW(fc, "fldCharType") === "end").length,
+      2,
+      "Both converted TOC fields must close cleanly with fldChar end"
+    );
+
+    const tocSectPrs = Array.from(tocDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+    assert.equal(tocSectPrs.length, 2, "Preserved front-matter sectPr + final body sectPr");
+    assert.equal(attrW(directChild(tocSectPrs[0], "pgNumType"), "fmt"), "lowerRoman");
+    assert.equal(attrW(directChild(tocSectPrs[0], "pgNumType"), "start"), "2");
+
+    const settingsXml = await tocZip.file("word/settings.xml")?.async("text");
+    assert.ok(settingsXml && settingsXml.includes("updateFields") && settingsXml.includes('val="true"'), "word/settings.xml must enable <w:updateFields w:val=\"true\"/>");
+
+    // Idempotency after field conversion
+    const afterLists = await detectStaticWordLists(tocFieldBlob);
+    assert.deepEqual(afterLists.staticSections, []);
+    assert.deepEqual(afterLists.fieldSections, ["DAFTAR ISI", "DAFTAR TABEL"]);
+    const secondConvert = await convertStaticListsToWordFields(tocFieldBlob);
+    assert.deepEqual(secondConvert.convertedSections, [], "Already-converted TOC fields must not be double-wrapped");
   }
 }
 

@@ -470,10 +470,10 @@ export function isManualListText(txt: string): boolean {
   return true;
 }
 
-const CAPTION_PROSE_VERBS_RE =
+export const CAPTION_PROSE_VERBS_RE =
   /^(Tabel|Table|Gambar|Figure|Fig\.?)\s+([A-Z]\.?\d+|\d+(?:\.\d+)*|[IVX]+)\s+(menunjukkan|memetakan|merangkum|menjelaskan|menggambarkan|memperlihatkan|menyajikan|berikut|di\s+atas|di\s+bawah|adalah|berisi|memuat|merupakan|tersebut|ini|itu|shows|presents|illustrates|summarizes|depicts|displays|lists|below|above|is|are)\b/i;
 
-const CAPTION_PATTERN_RE =
+export const CAPTION_PATTERN_RE =
   /^(Tabel|Table|Gambar|Figure|Fig\.?)\s+([A-Z]\.?\d+|\d+(?:\.\d+)*|[IVX]+)(?:\s*[.:–—-]\s*\S|\s+[A-Z0-9(\[]\S*|\s*$)/i;
 
 function isRealCaption(pStyleVal: string, txt: string): boolean {
