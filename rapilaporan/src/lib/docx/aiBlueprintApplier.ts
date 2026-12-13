@@ -9,6 +9,7 @@ import {
   FRONT_MATTER_HEADING_RE,
   getOriginalShortHeadingLevel,
   hasTextboxContent,
+  isMandatoryChapterBreakHeading,
   isProtectedTopHeadingText,
   hasPrecedingManualOrSectionBreak,
   type ProcessingMode,
@@ -1265,6 +1266,19 @@ export function verifyAndConstrainAiBlueprint(
           rule.hasCoverPage !== false &&
           isFrontMatterTitle);
 
+      const isMajorChapterOrAppendix =
+        !isBibHeadingParagraph &&
+        !isFrontMatterTitle &&
+        isMandatoryChapterBreakHeading(trimmed);
+      const hasAlreadyBreakForHeading =
+        blk.precededBySectionBreak ||
+        hasPrecedingManualOrSectionBreak(blocks, bIdx, emptyRemovedSet, true);
+      const mandatoryHeadingBreak =
+        (isMajorChapterOrAppendix && Boolean(rule.headings.h1PageBreak)) ||
+        (isFrontMatterTitle &&
+          Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)) ||
+        (isBibHeadingParagraph && Boolean(rule.bibliography?.pageBreakBefore));
+
       if (aiDec) {
         aiDec.role =
           targetRole === "h2"
@@ -1276,7 +1290,9 @@ export function verifyAndConstrainAiBlueprint(
                 : "heading1";
         aiDec.alignment =
           targetRole === "h1" ? (allowFrontCenter ? "center" : "left") : "left";
-        if (
+        if (mandatoryHeadingBreak && !hasAlreadyBreakForHeading && blk.index > 0) {
+          aiDec.pageBreakBefore = true;
+        } else if (
           !rule.headings.h1PageBreak &&
           !rule.pageNumbering?.frontMatterRoman &&
           !(isBibHeadingParagraph && rule.bibliography?.pageBreakBefore)

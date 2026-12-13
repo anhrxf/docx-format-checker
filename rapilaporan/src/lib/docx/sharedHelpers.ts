@@ -795,7 +795,16 @@ export function isAllCapsInstitutionOrTitle(txt: string, hasSoftBreak: boolean):
 }
 
 export function resolvePageNumberingMode(rule: FormatRule): PageNumberMode {
-  if (rule.pageNumbering) return rule.pageNumbering;
+  if (rule.pageNumbering) {
+    if (rule.pageNumbering.position === "chapter-bottom-else-top-right") {
+      return {
+        ...rule.pageNumbering,
+        mode: "kampus",
+        restartBodyAtOne: rule.pageNumbering.restartBodyAtOne ?? true,
+      };
+    }
+    return rule.pageNumbering;
+  }
   if (
     rule.hasCoverPage &&
     rule.columns === 1 &&
@@ -844,3 +853,12 @@ export interface AutoFixStats {
 
 export const COMPACT_SHEET_HEADING_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?)\b/i;
+
+export function isMandatoryChapterBreakHeading(txt: string): boolean {
+  const clean = txt.trim();
+  return (
+    /^BAB\s+[IVXLCDM0-9]+\b/i.test(clean) ||
+    /^CHAPTER\s+(?:[IVXLCDM]+|\d+)\b/i.test(clean) ||
+    /^(?:LAMPIRAN|APPENDIX)\b/i.test(clean)
+  );
+}

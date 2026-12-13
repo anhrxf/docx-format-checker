@@ -316,9 +316,7 @@ export function buildPageNumberXml(
   appendRun(() => {
     const fc = xml.createElementNS(W_NS, "w:fldChar");
     setWAttr(fc, "fldCharType", "begin");
-    if (rootTag === "ftr") {
-      setWAttr(fc, "dirty", "true");
-    }
+    setWAttr(fc, "dirty", "true");
     return fc;
   });
   appendRun(() => {
@@ -343,6 +341,17 @@ export function buildPageNumberXml(
     return fc;
   });
   return xml;
+}
+
+export function buildEmptyHeaderFooterXml(
+  parser: DOMParser,
+  rootTag: "hdr" | "ftr"
+): Document {
+  const rootName = rootTag === "hdr" ? "w:hdr" : "w:ftr";
+  return parser.parseFromString(
+    `<${rootName} xmlns:w="${W_NS}"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:p></${rootName}>`,
+    "application/xml"
+  );
 }
 
 export class OoxmlPartManager {
@@ -382,26 +391,12 @@ export class OoxmlPartManager {
     }
   }
 
-  createPagePart(
-    kind: "header" | "footer",
-    font: string,
-    sizeHalfPt: number,
-    align: "center" | "right",
-    options?: { fieldSwitch?: string; cachedText?: string }
-  ): string {
+  private registerPart(kind: "header" | "footer", partXml: Document): string {
     const fileBase =
       kind === "header" ? `header${++this.maxHdrNum}.xml` : `footer${++this.maxFtrNum}.xml`;
     const partPath = `word/${fileBase}`;
     const rId = `rId${++this.maxRid}`;
 
-    const partXml = buildPageNumberXml(
-      this.parser,
-      font,
-      sizeHalfPt,
-      align,
-      kind === "header" ? "hdr" : "ftr",
-      options
-    );
     this.zip.file(partPath, this.serializer.serializeToString(partXml), {
       createFolders: false,
     });
@@ -439,6 +434,32 @@ export class OoxmlPartManager {
     }
 
     return rId;
+  }
+
+  createPagePart(
+    kind: "header" | "footer",
+    font: string,
+    sizeHalfPt: number,
+    align: "center" | "right",
+    options?: { fieldSwitch?: string; cachedText?: string }
+  ): string {
+    const partXml = buildPageNumberXml(
+      this.parser,
+      font,
+      sizeHalfPt,
+      align,
+      kind === "header" ? "hdr" : "ftr",
+      options
+    );
+    return this.registerPart(kind, partXml);
+  }
+
+  createEmptyPart(kind: "header" | "footer"): string {
+    const partXml = buildEmptyHeaderFooterXml(
+      this.parser,
+      kind === "header" ? "hdr" : "ftr"
+    );
+    return this.registerPart(kind, partXml);
   }
 
   pruneUnusedParts(doc: Document): void {
@@ -556,6 +577,66 @@ export function hasSectPrBetweenElements(
     }
   }
   return false;
+}
+
+function insertSectionBreakBeforeElement(
+  doc: Document,
+  body: Element,
+  targetEl: Element
+): void {
+  const curChildren = getBodyChildren(body);
+  const mIdx = curChildren.indexOf(targetEl);
+  if (mIdx <= 0) return;
+
+  let prevNonEmptyIdx = mIdx - 1;
+  while (
+    prevNonEmptyIdx >= 0 &&
+    curChildren[prevNonEmptyIdx].localName === "p" &&
+    !getParagraphText(curChildren[prevNonEmptyIdx]) &&
+    !hasParagraphDrawing(curChildren[prevNonEmptyIdx]) &&
+    !hasParagraphMath(curChildren[prevNonEmptyIdx])
+  ) {
+    prevNonEmptyIdx--;
+  }
+  const scanStart = Math.max(0, prevNonEmptyIdx);
+  const alreadySplit = hasSectPrBetweenElements(curChildren, scanStart, mIdx);
+  if (!alreadySplit) {
+    const prevDirect = curChildren[mIdx - 1];
+    if (
+      prevDirect &&
+      prevDirect.localName === "p" &&
+      !getParagraphText(prevDirect) &&
+      !hasParagraphDrawing(prevDirect)
+    ) {
+      ensureAttachedSectPr(doc, prevDirect);
+    } else if (prevDirect && prevDirect.localName === "p") {
+      ensureAttachedSectPr(doc, prevDirect);
+    } else {
+      const sectP = doc.createElementNS(W_NS, "w:p");
+      ensureAttachedSectPr(doc, sectP);
+      body.insertBefore(sectP, targetEl);
+    }
+  }
+
+  // Bersihkan page break / spacer kosong di antara sectPr dan targetEl
+  const updatedChildren = getBodyChildren(body);
+  const updatedMIdx = updatedChildren.indexOf(targetEl);
+  for (let k = updatedMIdx - 1; k > scanStart; k--) {
+    const cand = updatedChildren[k];
+    if (!cand || cand.localName !== "p") break;
+    const cPPr = findDirectChild(cand, "pPr");
+    if (cPPr && findDirectChild(cPPr, "sectPr")) break;
+    if (
+      !getParagraphText(cand) &&
+      !hasParagraphDrawing(cand) &&
+      !hasParagraphMath(cand) &&
+      !findDirectChild(cand, "bookmarkStart")
+    ) {
+      body.removeChild(cand);
+    } else {
+      stripPageBreakFromElement(cand);
+    }
+  }
 }
 
 export async function setupSectionsAndPageNumbering(
@@ -892,59 +973,112 @@ export async function setupSectionsAndPageNumbering(
 
   // 2. Pasang section break sebelum BAB I (transisi Romawi -> Arab mulai 1)
   if (mainStartEl) {
-    const curChildren = getBodyChildren(body);
-    const mIdx = curChildren.indexOf(mainStartEl);
-    if (mIdx > 0) {
-      let prevNonEmptyIdx = mIdx - 1;
-      while (
-        prevNonEmptyIdx >= 0 &&
-        curChildren[prevNonEmptyIdx].localName === "p" &&
-        !getParagraphText(curChildren[prevNonEmptyIdx]) &&
-        !hasParagraphDrawing(curChildren[prevNonEmptyIdx]) &&
-        !hasParagraphMath(curChildren[prevNonEmptyIdx])
+    insertSectionBreakBeforeElement(doc, body, mainStartEl);
+  }
+
+  // 2b. Untuk mode Skripsi Klasik (chapter-bottom-else-top-right), pisahkan setiap awal bab isi / daftar pustaka / lampiran ke section baru
+  const isClassicChapterMode =
+    pnCfg.mode === "kampus" && pnCfg.position === "chapter-bottom-else-top-right";
+  const chapterStartEls: Element[] = [];
+  if (isClassicChapterMode) {
+    const aiRoleByIdx = new Map<number, string>();
+    if (aiAnalysis?.source === "ai") {
+      for (const dec of aiAnalysis.paragraphDecisions) {
+        if (dec.role) aiRoleByIdx.set(dec.index, dec.role);
+      }
+    }
+    const startScanIdx = mainStartEl
+      ? Math.max(
+          lastCoverIdx + 1,
+          initialBlocks.findIndex((b) => b.el === mainStartEl)
+        )
+      : lastCoverIdx + 1;
+    let lastMatchedWasAppendix = false;
+    let sawContentSinceLastChapter = true;
+
+    for (let i = Math.max(0, startScanIdx); i < initialBlocks.length; i++) {
+      const b = initialBlocks[i];
+      if (
+        b.role === "empty" ||
+        b.role === "protected-empty" ||
+        b.role === "hidden-anchor"
       ) {
-        prevNonEmptyIdx--;
+        continue;
       }
-      const scanStart = Math.max(0, prevNonEmptyIdx);
-      const alreadySplit = hasSectPrBetweenElements(curChildren, scanStart, mIdx);
-      if (!alreadySplit) {
-        const prevDirect = curChildren[mIdx - 1];
+      if (
+        b.role === "cover" ||
+        b.role === "cover-table" ||
+        b.role === "toc" ||
+        b.role === "toc-heading" ||
+        b.role === "toc-entry" ||
+        b.role === "table" ||
+        b.role === "caption" ||
+        b.role === "code" ||
+        b.role === "equation" ||
+        b.role === "media" ||
+        b.role === "bibliography"
+      ) {
         if (
-          prevDirect &&
-          prevDirect.localName === "p" &&
-          !getParagraphText(prevDirect) &&
-          !hasParagraphDrawing(prevDirect)
+          b.role === "table" ||
+          b.role === "caption" ||
+          b.role === "media" ||
+          b.role === "code" ||
+          b.role === "equation" ||
+          b.role === "bibliography"
         ) {
-          ensureAttachedSectPr(doc, prevDirect);
-        } else if (prevDirect && prevDirect.localName === "p") {
-          ensureAttachedSectPr(doc, prevDirect);
-        } else {
-          const sectP = doc.createElementNS(W_NS, "w:p");
-          ensureAttachedSectPr(doc, sectP);
-          body.insertBefore(sectP, mainStartEl);
+          sawContentSinceLastChapter = true;
         }
+        continue;
       }
-      // Bersihkan page break / spacer kosong di antara sectPr dan mainStartEl
-      const updatedChildren = getBodyChildren(body);
-      const updatedMIdx = updatedChildren.indexOf(mainStartEl);
-      for (let k = updatedMIdx - 1; k > scanStart; k--) {
-        const cand = updatedChildren[k];
-        if (!cand || cand.localName !== "p") break;
-        const cPPr = findDirectChild(cand, "pPr");
-        if (cPPr && findDirectChild(cPPr, "sectPr")) break;
-        if (
-          !getParagraphText(cand) &&
-          !hasParagraphDrawing(cand) &&
-          !hasParagraphMath(cand) &&
-          !findDirectChild(cand, "bookmarkStart")
-        ) {
-          body.removeChild(cand);
-        } else {
-          stripPageBreakFromElement(cand);
+      if (
+        b.el.localName === "p" &&
+        isHiddenTocAnchor(b.el, getParagraphText(b.el))
+      ) {
+        continue;
+      }
+
+      const trimmed = b.text.trim();
+      const paraIndices = origParaIndicesMap?.get(b.el) ?? [];
+      const isAiH1 = paraIndices.some((idx) => aiRoleByIdx.get(idx) === "heading1");
+      const isMainEntry = b.el === mainStartEl || b.el === aiBab1El;
+      const isBabHeading =
+        (b.role === "h1" || isAiH1) &&
+        trimmed.length <= 100 &&
+        !/^bab\s+[ivxlcdm0-9]+\s+(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
+          trimmed
+        ) &&
+        (/^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+          /^CHAPTER\s+(?:[IVXLCDM]+|\d+)\b/i.test(trimmed));
+      const isBibChapter = (b.role === "h1" || isAiH1) && BIB_HEADING_RE.test(trimmed);
+      const isAppendixChapter =
+        (b.role === "h1" || isAiH1) &&
+        trimmed.length <= 100 &&
+        !/^(?:lampiran|appendix)\s+(?:ini|tersebut|yang|berikut|di\s+atas|di\s+bawah)\b/i.test(
+          trimmed
+        ) &&
+        /^(?:LAMPIRAN|APPENDIX)(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?(?:\s*[:.\-–—]\s*\S.*)?\s*:?\s*$/i.test(
+          trimmed
+        );
+
+      const isChapterStart =
+        isMainEntry ||
+        isBabHeading ||
+        isBibChapter ||
+        (isAppendixChapter && (!lastMatchedWasAppendix || sawContentSinceLastChapter));
+
+      if (isChapterStart) {
+        chapterStartEls.push(b.el);
+        lastMatchedWasAppendix = isAppendixChapter && !isBabHeading && !isBibChapter;
+        sawContentSinceLastChapter = false;
+        if (b.el !== mainStartEl) {
+          insertSectionBreakBeforeElement(doc, body, b.el);
         }
+      } else {
+        sawContentSinceLastChapter = true;
       }
     }
   }
+  const chapterStartElSet = new Set<Element>(chapterStartEls);
 
   // 3. Pasang Section Break sebelum isi 2-kolom (IEEE / ACM / Sinta) — continuous dipindah ke Section 1
   if (twoColFrontEndEl) {
@@ -1004,6 +1138,10 @@ export async function setupSectionsAndPageNumbering(
   const pnHalfPt = Math.round(rule.fontSizePt * 2);
   let kampusFrontFooterRid: string | null = null;
   let kampusBodyFooterRid: string | null = null;
+  let kampusChapterFirstFooterRid: string | null = null;
+  let kampusContHeaderRid: string | null = null;
+  let emptyHeaderRid: string | null = null;
+  let emptyFooterRid: string | null = null;
   let intlHeaderRid: string | null = null;
   let stdFooterRid: string | null = null;
 
@@ -1082,12 +1220,16 @@ export async function setupSectionsAndPageNumbering(
     sectionPrintableTwip.push(colPrintableTwip);
     sectionMaxWidthEmu.push(colPrintableTwip * 635);
 
-    const attachRef = (kind: "header" | "footer", rId: string) => {
+    const attachRef = (
+      kind: "header" | "footer",
+      rId: string,
+      refType: "default" | "first" | "even" = "default"
+    ) => {
       const ref = doc.createElementNS(
         W_NS,
         kind === "header" ? "w:headerReference" : "w:footerReference"
       );
-      setWAttr(ref, "type", "default");
+      setWAttr(ref, "type", refType);
       ref.setAttributeNS(R_NS, "r:id", rId);
       sectPr.appendChild(ref);
     };
@@ -1114,12 +1256,97 @@ export async function setupSectionsAndPageNumbering(
             }
           );
         }
-        attachRef("footer", kampusFrontFooterRid);
+        attachRef("footer", kampusFrontFooterRid, "default");
+        if (
+          pnCfg.position === "chapter-bottom-else-top-right" ||
+          pnCfg.position === "top-right"
+        ) {
+          if (!emptyHeaderRid) {
+            emptyHeaderRid = partMgr.createEmptyPart("header");
+          }
+          attachRef("header", emptyHeaderRid, "default");
+        }
         const pnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
         setWAttr(pnt, "fmt", "lowerRoman");
         if (!seenFrontMatterSection) {
           setWAttr(pnt, "start", hasCoverSection ? "2" : "1");
           seenFrontMatterSection = true;
+        } else {
+          removeWAttr(pnt, "start");
+        }
+      } else if (pnCfg.position === "chapter-bottom-else-top-right") {
+        const isChapterSec =
+          secBlocks.some((b) => chapterStartElSet.has(b.el)) || !seenMainBodySection;
+
+        if (!kampusContHeaderRid) {
+          kampusContHeaderRid = partMgr.createPagePart(
+            "header",
+            rule.fontFamily,
+            pnHalfPt,
+            "right"
+          );
+        }
+        if (!emptyFooterRid) {
+          emptyFooterRid = partMgr.createEmptyPart("footer");
+        }
+
+        if (isChapterSec) {
+          getOrCreateOrderedChild(doc, sectPr, "titlePg", SECTPR_SEQUENCE);
+          if (!kampusChapterFirstFooterRid) {
+            kampusChapterFirstFooterRid = partMgr.createPagePart(
+              "footer",
+              rule.fontFamily,
+              pnHalfPt,
+              "center"
+            );
+          }
+          if (!emptyHeaderRid) {
+            emptyHeaderRid = partMgr.createEmptyPart("header");
+          }
+          attachRef("footer", kampusChapterFirstFooterRid, "first");
+          attachRef("header", emptyHeaderRid, "first");
+          attachRef("header", kampusContHeaderRid, "default");
+          attachRef("footer", emptyFooterRid, "default");
+          if (!(prevWasContinuous1Col && targetCols === 2)) {
+            const tp = getOrCreateOrderedChild(doc, sectPr, "type", SECTPR_SEQUENCE);
+            setWAttr(tp, "val", "nextPage");
+          }
+        } else {
+          // Section non-bab (misalnya lampiran/diagram landscape dan portrait kembali di dalam bab yang sama):
+          // tanpa titlePg, lanjutkan header kanan atas dan footer default kosong agar tidak mewarisi footer sebelumnya.
+          removeDirectChildren(sectPr, "titlePg");
+          attachRef("header", kampusContHeaderRid, "default");
+          attachRef("footer", emptyFooterRid, "default");
+        }
+
+        const pnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
+        setWAttr(pnt, "fmt", "decimal");
+        if (!seenMainBodySection) {
+          setWAttr(pnt, "start", "1");
+          seenMainBodySection = true;
+        } else {
+          removeWAttr(pnt, "start");
+        }
+      } else if (pnCfg.position === "top-right") {
+        removeDirectChildren(sectPr, "titlePg");
+        if (!kampusContHeaderRid) {
+          kampusContHeaderRid = partMgr.createPagePart(
+            "header",
+            rule.fontFamily,
+            pnHalfPt,
+            "right"
+          );
+        }
+        if (!emptyFooterRid) {
+          emptyFooterRid = partMgr.createEmptyPart("footer");
+        }
+        attachRef("header", kampusContHeaderRid, "default");
+        attachRef("footer", emptyFooterRid, "default");
+        const pnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
+        setWAttr(pnt, "fmt", "decimal");
+        if (!seenMainBodySection) {
+          setWAttr(pnt, "start", "1");
+          seenMainBodySection = true;
         } else {
           removeWAttr(pnt, "start");
         }

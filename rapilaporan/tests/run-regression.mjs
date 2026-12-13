@@ -8066,6 +8066,292 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     );
     assert.equal(typeof cleanCopyPasteArtifacts, "function");
   }
+
+  console.log("Test 22: Phase 2 — Classic Skripsi chapter-bottom-else-top-right numbering, Preview placement & AI pageBreakBefore override guard...");
+  {
+    const baseSkripsi = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    assert.ok(baseSkripsi, "Preset skripsi-4433 must exist");
+    const classicRule = {
+      ...baseSkripsi,
+      pageNumbering: {
+        ...baseSkripsi.pageNumbering,
+        mode: "kampus",
+        position: "chapter-bottom-else-top-right",
+        suppressCover: true,
+        frontMatterRoman: true,
+        restartBodyAtOne: true,
+      },
+    };
+
+    const classicZip = new JSZip();
+    classicZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+    );
+    classicZip.file(
+      "word/_rels/document.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`
+    );
+    classicZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="${W_NS}">
+  <w:body>
+    <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>SKRIPSI KLASIK PENGUJIAN</w:t></w:r></w:p>
+    <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Oleh Andi Pratama</w:t></w:r></w:p>
+    <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>PROGRAM STUDI INFORMATIKA</w:t></w:r></w:p>
+    <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Tahun 2026</w:t></w:r></w:p>
+    <w:p><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Puji syukur penulis panjatkan.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN ..................................................... 1</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB II TINJAUAN PUSTAKA ............................................. 3</w:t></w:r></w:p>
+    <w:p><w:r><w:t>DAFTAR PUSTAKA ....................................................... 9</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB 1</w:t></w:r></w:p>
+    <w:p><w:r><w:t>PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Paragraf pembuka penelitian pada bab pertama membahas konteks permasalahan secara mendalam.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB 2</w:t></w:r></w:p>
+    <w:p><w:r><w:t>TINJAUAN PUSTAKA</w:t></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>Landasan teori dibahas sebelum diagram arsitektur landscape pada bab kedua.</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Diagram Arsitektur Enterprise Landscape</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:pPr><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr></w:pPr><w:r><w:t>Diagram landscape bagian bab dua.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Penjelasan lanjutan bab kedua setelah halaman landscape tetap menjadi halaman lanjutan.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB 3 METODE PENELITIAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Metodologi eksperimen dijelaskan terstruktur pada bab ketiga.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Kadir, A. (2014). Pengenalan Sistem Informasi. Yogyakarta: Andi.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>LAMPIRAN A</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Lampiran berisi instrumen kuesioner penelitian.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>
+  </w:body>
+</w:document>`
+    );
+    const classicBuf = await classicZip.generateAsync({ type: "nodebuffer" });
+    const classicFile = new File([classicBuf], "skripsi-klasik.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const fixedClassicBlob = await autoFixDocx(classicFile, classicRule);
+    const outZip = await JSZip.loadAsync(await fixedClassicBlob.arrayBuffer());
+    const outDoc = parser.parseFromString(
+      await outZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const outRels = parser.parseFromString(
+      await outZip.file("word/_rels/document.xml.rels").async("text"),
+      "application/xml"
+    );
+    const outCt = parser.parseFromString(
+      await outZip.file("[Content_Types].xml").async("text"),
+      "application/xml"
+    );
+    await checkNoOrphanHeaderFooterParts(outZip, outDoc, outRels, outCt, "classic-skripsi");
+
+    const plan = await extractDocxPaginationPlan(fixedClassicBlob);
+    // Sections:
+    // 0: Cover | 1: Kata Pengantar+Daftar Isi | 2: BAB I | 3: BAB II portrait | 4: Landscape diagram | 5: BAB II return portrait | 6: BAB III | 7: Daftar Pustaka | 8: Lampiran A
+    assert.equal(plan.sections.length, 9, `Expected 9 OOXML sections, got ${plan.sections.length}: ${JSON.stringify(plan.sections.map((s) => ({ idx: s.index, fmt: s.pgNumFmt, start: s.pgNumStart, titlePg: s.titlePg, orient: s.orientation })))}`);
+
+    // 0: Cover
+    assert.equal(plan.sections[0].titlePg, true);
+    assert.equal(plan.sections[0].pgNumFmt, "lowerRoman");
+    assert.equal(plan.sections[0].pgNumStart, 1);
+    assert.equal(plan.sections[0].firstFooter, null);
+    assert.equal(plan.sections[0].defaultFooter, null);
+
+    // 1: Front-Matter Roman (no titlePg, default footer center, explicit blank defaultHeader)
+    assert.equal(plan.sections[1].titlePg, false);
+    assert.equal(plan.sections[1].pgNumFmt, "lowerRoman");
+    assert.equal(plan.sections[1].pgNumStart, 2);
+    assert.equal(plan.sections[1].defaultFooter?.hasPageField, true);
+    assert.equal(plan.sections[1].defaultFooter?.align, "center");
+    assert.equal(plan.sections[1].defaultHeader?.hasPageField, false);
+
+    // 2: BAB I (titlePg, decimal start=1, firstFooter center, defaultHeader right, blank firstHeader & defaultFooter)
+    assert.equal(plan.sections[2].titlePg, true);
+    assert.equal(plan.sections[2].pgNumFmt, "decimal");
+    assert.equal(plan.sections[2].pgNumStart, 1);
+    assert.equal(plan.sections[2].firstFooter?.hasPageField, true);
+    assert.equal(plan.sections[2].firstFooter?.align, "center");
+    assert.equal(plan.sections[2].defaultHeader?.hasPageField, true);
+    assert.equal(plan.sections[2].defaultHeader?.align, "right");
+    assert.equal(plan.sections[2].firstHeader?.hasPageField, false, "Chapter firstHeader must be explicit blank part");
+    assert.equal(plan.sections[2].defaultFooter?.hasPageField, false, "Chapter defaultFooter must be explicit blank part");
+
+    // 3: BAB II portrait (titlePg, decimal continuous NO start)
+    assert.equal(plan.sections[3].titlePg, true);
+    assert.equal(plan.sections[3].pgNumFmt, "decimal");
+    assert.equal(plan.sections[3].pgNumStart, null, "BAB II must NOT reset pgNumStart");
+    assert.equal(plan.sections[3].firstFooter?.hasPageField, true);
+    assert.equal(plan.sections[3].defaultHeader?.hasPageField, true);
+
+    // 4 & 5: Intermediate Landscape & return portrait inside BAB II (NO titlePg, defaultHeader right, blank defaultFooter, continuous)
+    assert.equal(plan.sections[4].orientation, "landscape");
+    assert.equal(plan.sections[4].titlePg, false, "Intermediate landscape section must NOT have titlePg");
+    assert.equal(plan.sections[4].pgNumFmt, "decimal");
+    assert.equal(plan.sections[4].pgNumStart, null);
+    assert.equal(plan.sections[4].defaultHeader?.hasPageField, true);
+    assert.equal(plan.sections[4].defaultFooter?.hasPageField, false);
+    assert.equal(plan.sections[5].orientation, "portrait");
+    assert.equal(plan.sections[5].titlePg, false, "Continuation portrait inside BAB II must NOT have titlePg");
+    assert.equal(plan.sections[5].defaultHeader?.hasPageField, true);
+
+    // 6, 7, 8: BAB III, DAFTAR PUSTAKA, LAMPIRAN A (each titlePg, decimal continuous NO start)
+    for (const chSecIdx of [6, 7, 8]) {
+      const sec = plan.sections[chSecIdx];
+      assert.equal(sec.titlePg, true, `Section ${chSecIdx} must set titlePg`);
+      assert.equal(sec.pgNumFmt, "decimal");
+      assert.equal(sec.pgNumStart, null, `Section ${chSecIdx} must continue page numbering`);
+      assert.equal(sec.firstFooter?.hasPageField, true);
+      assert.equal(sec.firstFooter?.align, "center");
+      assert.equal(sec.defaultHeader?.hasPageField, true);
+      assert.equal(sec.defaultHeader?.align, "right");
+      assert.equal(sec.firstHeader?.hasPageField, false);
+      assert.equal(sec.defaultFooter?.hasPageField, false);
+    }
+
+    // Verify w:dirty="true" on generated PAGE fields in header & footer XMLs
+    for (const fname of Object.keys(outZip.files).filter((n) => /^word\/(?:header|footer)\d+\.xml$/i.test(n))) {
+      const fXml = await outZip.file(fname).async("text");
+      if (/\bPAGE\b/.test(fXml)) {
+        assert.ok(fXml.includes('dirty="true"'), `${fname} PAGE field must carry w:dirty="true"`);
+      }
+    }
+
+    // Verify computePageNumberPlacements produces exact footer/center on page 1 and header/right on continuation pages
+    const simPages = [
+      { sectionIndex: 0, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // Cover -> none
+      { sectionIndex: 1, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // ii footer/center
+      { sectionIndex: 1, isContinuationOfPreviousPage: true, hasBodyChapterStart: false },  // iii footer/center
+      { sectionIndex: 2, isContinuationOfPreviousPage: false, hasBodyChapterStart: true },  // BAB I p1 -> 1 footer/center
+      { sectionIndex: 2, isContinuationOfPreviousPage: true, hasBodyChapterStart: false },  // BAB I p2 -> 2 header/right
+      { sectionIndex: 3, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // BAB II p1 -> 3 footer/center
+      { sectionIndex: 3, isContinuationOfPreviousPage: true, hasBodyChapterStart: false },  // BAB II p2 -> 4 header/right
+      { sectionIndex: 4, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // Landscape -> 5 header/right
+      { sectionIndex: 5, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // Return portrait -> 6 header/right
+      { sectionIndex: 6, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // BAB III p1 -> 7 footer/center
+      { sectionIndex: 6, isContinuationOfPreviousPage: true, hasBodyChapterStart: false },  // BAB III p2 -> 8 header/right
+      { sectionIndex: 7, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // Daftar Pustaka -> 9 footer/center
+      { sectionIndex: 8, isContinuationOfPreviousPage: false, hasBodyChapterStart: false }, // Lampiran -> 10 footer/center
+    ];
+    const placements = computePageNumberPlacements(plan, simPages, classicRule);
+    assert.deepEqual(
+      placements.map((p) => `${p.label || "-"}:${p.placement}/${p.align}`),
+      [
+        "-:none/center",
+        "ii:footer/center",
+        "iii:footer/center",
+        "1:footer/center",
+        "2:header/right",
+        "3:footer/center",
+        "4:header/right",
+        "5:header/right",
+        "6:header/right",
+        "7:footer/center",
+        "8:header/right",
+        "9:footer/center",
+        "10:footer/center",
+      ]
+    );
+
+    // Template extractor round-trip must detect chapter-bottom-else-top-right
+    const roundTripFile = new File([await fixedClassicBlob.arrayBuffer()], "classic-out.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const extractedClassic = await extractRuleFromTemplate(roundTripFile);
+    assert.equal(
+      extractedClassic.rule.pageNumbering?.position,
+      "chapter-bottom-else-top-right",
+      "Template extractor must auto-detect chapter-bottom-else-top-right"
+    );
+
+    // 2. Verify AI pageBreakBefore: false NEVER overrides mandatory preset breaks (BAB II, DAFTAR PUSTAKA, LAMPIRAN)
+    const overrideZip = new JSZip();
+    overrideZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="${W_NS}">
+  <w:body>
+    <w:p><w:r><w:t>SKRIPSI PENGUJIAN OVERRIDE</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Tahun 2026</w:t></w:r></w:p>
+    <w:p><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN ............................................ 1</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Isi bab pertama.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB II METODE PENELITIAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Isi bab kedua.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Laudon, K. C. (2018). Management Information Systems. New York: Pearson.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>LAMPIRAN A</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Data lampiran pengujian.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+    );
+    const overrideFile = new File([await overrideZip.generateAsync({ type: "nodebuffer" })], "override-pbb.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const fixedOverrideBlob = await autoFixDocx(overrideFile, baseSkripsi, {
+      mode: "ai",
+      aiAnalysis: {
+        source: "ai",
+        documentLanguage: "id",
+        detectedProperNouns: [],
+        bab1StartIndex: 4,
+        paragraphDecisions: [
+          { index: 4, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] },
+          { index: 6, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] },
+          { index: 8, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] },
+          { index: 10, role: "heading1", pageBreakBefore: false, alignment: "center", italicTerms: [] },
+        ],
+        roleSuggestions: [],
+        editorialWarnings: [],
+      },
+    });
+    const ovZip = await JSZip.loadAsync(await fixedOverrideBlob.arrayBuffer());
+    const ovDoc = parser.parseFromString(
+      await ovZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const ovParas = Array.from(ovDoc.getElementsByTagNameNS(W_NS, "p"));
+    const findParaByText = (needle) =>
+      ovParas.find((p) =>
+        Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").trim().startsWith(needle)
+      );
+
+    const ovBab1 = ovParas.find(
+      (p) =>
+        Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").trim() === "BAB I PENDAHULUAN" &&
+        !Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").includes("..")
+    );
+    const ovBab2 = findParaByText("BAB II METODE");
+    const ovBib = findParaByText("DAFTAR PUSTAKA");
+    const ovLamp = findParaByText("LAMPIRAN A");
+    assert.ok(ovBab1 && ovBab2 && ovBib && ovLamp, "All headings must exist in override test output");
+    assert.equal(
+      directChild(directChild(ovBab1, "pPr"), "pageBreakBefore"),
+      null,
+      "BAB I immediately after sectPr must NOT get duplicate pageBreakBefore"
+    );
+    assert.ok(
+      directChild(directChild(ovBab2, "pPr"), "pageBreakBefore"),
+      "BAB II must NOT let AI pageBreakBefore:false suppress mandatory h1PageBreak"
+    );
+    assert.ok(
+      directChild(directChild(ovBib, "pPr"), "pageBreakBefore"),
+      "DAFTAR PUSTAKA must NOT let AI pageBreakBefore:false suppress bibliography.pageBreakBefore"
+    );
+    assert.ok(
+      directChild(directChild(ovLamp, "pPr"), "pageBreakBefore"),
+      "LAMPIRAN A must NOT let AI pageBreakBefore:false suppress mandatory h1PageBreak"
+    );
+  }
 }
 
 main().catch((err) => {

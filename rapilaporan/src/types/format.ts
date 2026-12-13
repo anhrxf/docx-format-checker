@@ -73,7 +73,7 @@ export interface FormatRule {
   };
   pageNumbering?: {
     mode: "kampus" | "international" | "standard";
-    position: "bottom-center" | "top-right";
+    position: "bottom-center" | "top-right" | "chapter-bottom-else-top-right";
     suppressCover?: boolean;
     frontMatterRoman?: boolean;
     restartBodyAtOne?: boolean;

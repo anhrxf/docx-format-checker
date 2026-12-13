@@ -291,7 +291,7 @@ export async function autoFixDocx(
             hfDoc,
             font,
             pnHalfPt,
-            /^word\/footer\d*\.xml$/i.test(name)
+            true
           );
           zip.file(name, serializer.serializeToString(hfDoc), {
             createFolders: false,

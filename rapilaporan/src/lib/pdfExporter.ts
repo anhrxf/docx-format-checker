@@ -614,11 +614,23 @@ export function applyResolvedPageNumbersToDom(
         if (footer.style) footer.style.visibility = "";
         patchPageNumberTokenInContainer(footer, place.label);
       }
+      for (const header of Array.from(sec.getElementsByTagName("header") as HTMLCollectionOf<HTMLElement>)) {
+        if (isPageNumberOnlyContainer(header)) {
+          patchPageNumberTokenInContainer(header, "");
+          if (header.style) header.style.visibility = "hidden";
+        }
+      }
     } else if (place.placement === "header") {
       const headers = Array.from(sec.getElementsByTagName("header") as HTMLCollectionOf<HTMLElement>);
       for (const header of headers) {
         if (header.style) header.style.visibility = "";
         patchPageNumberTokenInContainer(header, place.label);
+      }
+      for (const footer of Array.from(sec.getElementsByTagName("footer") as HTMLCollectionOf<HTMLElement>)) {
+        if (isPageNumberOnlyContainer(footer)) {
+          patchPageNumberTokenInContainer(footer, "");
+          if (footer.style) footer.style.visibility = "hidden";
+        }
       }
     }
   }
@@ -1177,7 +1189,10 @@ function computePageMetaFromPlacementHint(
     if (fallbackRule.pageNumbering.suppressCover && secIdx === 0 && isFirstInSection) {
       return "none";
     }
-    return fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+    return fallbackRule.pageNumbering.mode === "international" ||
+      fallbackRule.pageNumbering.position === "top-right"
+      ? "header"
+      : "footer";
   }
   if (plan.hasAnyPageNumbering) {
     if (secRule.titlePg && isFirstInSection) {
@@ -1193,7 +1208,10 @@ function computePageMetaFromPlacementHint(
     if (fallbackRule.pageNumbering.suppressCover && secIdx === 0 && isFirstInSection) {
       return "none";
     }
-    return fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+    return fallbackRule.pageNumbering.mode === "international" ||
+      fallbackRule.pageNumbering.position === "top-right"
+      ? "header"
+      : "footer";
   }
   return "none";
 }
@@ -1205,10 +1223,15 @@ function createFooterOrHeaderClone(
   geom: SectionPageGeometry,
   placeMeta?: DocxPaginationPlan["sections"][number]["defaultFooter"]
 ): HTMLElement {
-  const clone = sourceEl
-    ? (sourceEl.cloneNode(true) as HTMLElement)
+  const sourceHasContent = Boolean(
+    sourceEl &&
+      ((sourceEl.textContent ?? "").trim().length > 0 ||
+        sourceEl.querySelector("img, svg, canvas") !== null)
+  );
+  const clone = sourceHasContent
+    ? (sourceEl!.cloneNode(true) as HTMLElement)
     : doc.createElement(tagName);
-  if (!sourceEl) {
+  if (!sourceHasContent) {
     clone.setAttribute("data-paginated-generated", "true");
     const p = doc.createElement("p");
     p.style.margin = "0";
@@ -1281,10 +1304,22 @@ function createFixedPageSectionShell(
     background: "#ffffff",
   });
 
-  if (sourceHeader || placementHint === "header") {
-    const hdrMeta = isContinuation ? secRule?.defaultHeader : secRule?.firstHeader ?? secRule?.defaultHeader;
+  const hdrMeta = isContinuation ? secRule?.defaultHeader : secRule?.firstHeader ?? secRule?.defaultHeader;
+  const ftrMeta = isContinuation ? secRule?.defaultFooter : secRule?.firstFooter ?? secRule?.defaultFooter;
+  const hasCustomNonPageHeader = Boolean(
+    hdrMeta?.hasNonPageText || (sourceHeader && !isPageNumberOnlyContainer(sourceHeader))
+  );
+  const hasCustomNonPageFooter = Boolean(
+    ftrMeta?.hasNonPageText || (sourceFooter && !isPageNumberOnlyContainer(sourceFooter))
+  );
+
+  if (placementHint === "header" || hasCustomNonPageHeader) {
+    const usableHdrSource =
+      placementHint === "header" && isContinuation && secRule?.titlePg && !hdrMeta?.hasNonPageText
+        ? null
+        : sourceHeader;
     pageSection.appendChild(
-      createFooterOrHeaderClone(doc, sourceHeader, "header", geom, hdrMeta)
+      createFooterOrHeaderClone(doc, usableHdrSource, "header", geom, hdrMeta)
     );
   }
 
@@ -1297,10 +1332,17 @@ function createFixedPageSectionShell(
   });
   pageSection.appendChild(pageArticle);
 
-  if (sourceFooter || placementHint === "footer") {
-    const ftrMeta = isContinuation ? secRule?.defaultFooter : secRule?.firstFooter ?? secRule?.defaultFooter;
+  if (placementHint === "footer" || hasCustomNonPageFooter) {
+    const usableFtrSource =
+      placementHint === "footer" && !isContinuation && secRule?.titlePg && !ftrMeta?.hasNonPageText
+        ? sourceFooter && !isPageNumberOnlyContainer(sourceFooter)
+          ? sourceFooter
+          : secRule.firstFooter?.hasPageField
+            ? sourceFooter
+            : null
+        : sourceFooter;
     pageSection.appendChild(
-      createFooterOrHeaderClone(doc, sourceFooter, "footer", geom, ftrMeta)
+      createFooterOrHeaderClone(doc, usableFtrSource, "footer", geom, ftrMeta)
     );
   }
 

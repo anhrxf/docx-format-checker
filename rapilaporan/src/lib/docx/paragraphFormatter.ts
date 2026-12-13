@@ -7,6 +7,7 @@ import {
   BIB_HEADING_RE,
   FRONT_MATTER_HEADING_RE,
   isBibCategorySubLabel,
+  isMandatoryChapterBreakHeading,
   isProtectedTopHeadingText,
   stripLeadingPageBreakRuns,
   hasPrecedingManualOrSectionBreak,
@@ -867,10 +868,17 @@ export function formatParagraphBlocksPass(
       }
 
       const isBibHeading = BIB_HEADING_RE.test(txt);
+      const isMandatoryChapterBreak =
+        !isFrontMatterTitle && isMandatoryChapterBreakHeading(txt);
+      const mandatoryPresetBreak =
+        (isBibHeading && Boolean(rule.bibliography?.pageBreakBefore)) ||
+        (isMandatoryChapterBreak && Boolean(rule.headings.h1PageBreak)) ||
+        (isFrontMatterTitle &&
+          Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak));
       const wantsPageBreak = isStandardMode
         ? false
         : isAiMode && aiDec?.pageBreakBefore !== undefined
-          ? aiDec.pageBreakBefore
+          ? aiDec.pageBreakBefore || mandatoryPresetBreak
           : isFrontMatterTitle
             ? Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)
             : isBibHeading

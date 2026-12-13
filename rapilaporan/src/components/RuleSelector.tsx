@@ -189,6 +189,49 @@ export function RuleSelector({
     });
   };
 
+  const currentPagePosition: NonNullable<FormatRule["pageNumbering"]>["position"] =
+    rule.pageNumbering?.position ??
+    (rule.columns === 1 && !rule.justifyBody ? "top-right" : "bottom-center");
+
+  const updatePageNumberingPosition = (
+    position: NonNullable<FormatRule["pageNumbering"]>["position"]
+  ) => {
+    const basePn = rule.pageNumbering ?? {
+      mode:
+        position === "chapter-bottom-else-top-right"
+          ? "kampus"
+          : rule.hasCoverPage && rule.columns === 1 && rule.justifyBody
+            ? "kampus"
+            : "standard",
+      position,
+      ...(rule.hasCoverPage ? { suppressCover: true } : {}),
+    };
+    const nextMode: NonNullable<FormatRule["pageNumbering"]>["mode"] =
+      position === "chapter-bottom-else-top-right"
+        ? "kampus"
+        : basePn.mode === "international" && position === "bottom-center"
+          ? "standard"
+          : basePn.mode === "standard" && position === "top-right"
+            ? "international"
+            : basePn.mode;
+    onChange({
+      ...rule,
+      pageNumbering: {
+        ...basePn,
+        mode: nextMode,
+        position,
+        ...(position === "chapter-bottom-else-top-right"
+          ? {
+              suppressCover: rule.hasCoverPage !== false,
+              frontMatterRoman:
+                basePn.frontMatterRoman ?? rule.hasCoverPage !== false,
+              restartBodyAtOne: true,
+            }
+          : {}),
+      },
+    });
+  };
+
   const handleSaveCustom = (overrideName?: string) => {
     const name = (overrideName ?? customName).trim();
     if (!name) return;
@@ -667,6 +710,45 @@ export function RuleSelector({
           </p>
         </>
       )}
+
+      {/* Posisi Nomor Halaman */}
+      <div className="mt-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+        <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+          <div className="min-w-0">
+            <label
+              htmlFor="page-number-position"
+              className="block text-xs font-semibold text-slate-800"
+            >
+              Posisi Nomor Halaman
+            </label>
+            <p className="text-[11px] text-slate-500">
+              {currentPagePosition === "chapter-bottom-else-top-right"
+                ? processingMode === "standard"
+                  ? "Awal bab di bawah tengah, lanjutan di kanan atas (otomatis dibuat pada Mode AI Pintar di bawah)."
+                  : "Awal bab di bawah tengah, halaman lanjutan bab di kanan atas."
+                : currentPagePosition === "top-right"
+                  ? "Nomor halaman isi diletakkan di sudut kanan atas."
+                  : "Nomor halaman isi diletakkan di bawah tengah halaman."}
+            </p>
+          </div>
+          <select
+            id="page-number-position"
+            value={currentPagePosition}
+            onChange={(e) =>
+              updatePageNumberingPosition(
+                e.target.value as NonNullable<FormatRule["pageNumbering"]>["position"]
+              )
+            }
+            className="w-full shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-indigo-500 focus:outline-none sm:w-auto sm:max-w-[280px]"
+          >
+            <option value="bottom-center">Tengah Bawah</option>
+            <option value="top-right">Kanan Atas</option>
+            <option value="chapter-bottom-else-top-right">
+              Skripsi Klasik (Awal Bab Bawah, Lanjutan Kanan Atas)
+            </option>
+          </select>
+        </div>
+      </div>
 
       {/* Pemilih 2 Mode Pemrosesan: Mode Standar (Non-AI) vs Mode AI Pintar (Siap Jadi) */}
       <div className="mt-3.5 space-y-2">

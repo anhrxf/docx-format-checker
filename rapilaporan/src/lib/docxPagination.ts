@@ -768,6 +768,20 @@ export async function extractDocxPaginationPlan(
  * Computes exact rendered page labels (`""`, `"ii"`, `"1"`, `"2"`, ...) and typography/margin placements
  * from parsed OOXML `<w:sectPr>` / `<w:pgNumType>` metadata.
  */
+function resolveFallbackPageNumberPlacement(
+  pn: NonNullable<FormatRule["pageNumbering"]>,
+  activeFmt: string,
+  hasBodyChapterStart?: boolean
+): "footer" | "header" {
+  if (pn.mode === "international" || pn.position === "top-right") {
+    return "header";
+  }
+  if (pn.position === "chapter-bottom-else-top-right") {
+    return activeFmt === "lowerRoman" || hasBodyChapterStart ? "footer" : "header";
+  }
+  return "footer";
+}
+
 export function computePageNumberPlacements(
   plan: DocxPaginationPlan,
   pages: RenderedPageDescriptor[],
@@ -844,8 +858,11 @@ export function computePageNumberPlacements(
       const isSuppressFirst = fallbackRule.pageNumbering.suppressCover && idx === 0;
       const fallbackFmt =
         fallbackRule.pageNumbering.mode === "kampus" ? activeFmt : "decimal";
-      const placement =
-        fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+      const placement = resolveFallbackPageNumberPlacement(
+        fallbackRule.pageNumbering,
+        fallbackFmt,
+        page.hasBodyChapterStart
+      );
       return {
         label: isSuppressFirst ? "" : formatDocxPageNumber(pageCounter, fallbackFmt),
         sectionIndex: secIdx,
@@ -883,8 +900,11 @@ export function computePageNumberPlacements(
       const suppressThis =
         Boolean(fallbackRule.pageNumbering.suppressCover) && secIdx === 0 && isFirstInSection;
       if (!suppressThis) {
-        placement =
-          fallbackRule.pageNumbering.mode === "international" ? "header" : "footer";
+        placement = resolveFallbackPageNumberPlacement(
+          fallbackRule.pageNumbering,
+          activeFmt,
+          page.hasBodyChapterStart
+        );
       }
     }
 

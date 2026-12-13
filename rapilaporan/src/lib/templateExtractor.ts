@@ -1316,16 +1316,35 @@ export async function extractRuleFromTemplate(
         (!firstSec.defaultFooter?.hasPageField &&
           !firstSec.defaultHeader?.hasPageField))
   );
+  const hasClassicChapterSplit = paginationPlan.sections.some(
+    (s, idx) =>
+      idx > 0 &&
+      s.pgNumFmt === "decimal" &&
+      s.titlePg &&
+      Boolean(s.firstFooter?.hasPageField) &&
+      Boolean(s.defaultHeader?.hasPageField) &&
+      !s.defaultFooter?.hasPageField
+  );
   const extractedPageNumbering: FormatRule["pageNumbering"] | undefined =
     hasRomanFrontMatter && hasDecimalBody
       ? {
           mode: "kampus",
-          position: "bottom-center",
+          position: hasClassicChapterSplit
+            ? "chapter-bottom-else-top-right"
+            : "bottom-center",
           suppressCover: hasCoverPage,
           frontMatterRoman: true,
           restartBodyAtOne: true,
         }
-      : hasHeaderPageNum && !hasFooterPageNum
+      : hasClassicChapterSplit
+        ? {
+            mode: "kampus",
+            position: "chapter-bottom-else-top-right",
+            suppressCover: hasCoverPage,
+            frontMatterRoman: hasRomanFrontMatter,
+            restartBodyAtOne: true,
+          }
+        : hasHeaderPageNum && !hasFooterPageNum
         ? {
             mode: "international",
             position: "top-right",
