@@ -30,6 +30,7 @@ import {
 import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
 import {
   buildAiStatusPillSummary,
+  type AiDocumentAnalysis,
   type AiEditorialWarning,
 } from "@/lib/aiAnalyzerTypes";
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
@@ -144,6 +145,7 @@ export default function HomePage() {
   const qualityRunIdRef = useRef(0);
   const templateRunIdRef = useRef(0);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const lastAiAnalysisRef = useRef<AiDocumentAnalysis | undefined>(undefined);
 
   const cancelPendingOperations = () => {
     aiAbortRef.current?.abort();
@@ -202,6 +204,7 @@ export default function HomePage() {
   }, [previewFullscreen, feedbackOpen]);
 
   const clearFixedPreview = () => {
+    lastAiAnalysisRef.current = undefined;
     setFixedBlob(null);
     setAfterReport(null);
     setLastAutoFixStats(null);
@@ -231,6 +234,9 @@ export default function HomePage() {
       });
       const nextAfter = await auditDocx(auditedFile, rule, {
         mode: processingMode,
+        ...(lastAiAnalysisRef.current
+          ? { aiAnalysis: lastAiAnalysisRef.current }
+          : {}),
       });
       if (afterAuditRunIdRef.current !== runId) return;
       setAfterReport(nextAfter);
@@ -720,6 +726,7 @@ export default function HomePage() {
 
       let resultBlob: Blob;
       let capturedStats: AutoFixStats | null = null;
+      let resolvedAiAnalysis: AiDocumentAnalysis | undefined = undefined;
       if (processingMode === "ai") {
         setFixingLabel("Menyiapkan teks untuk analisis AI...");
         const blocks = await classifyDocxBlocksForAnalysis(file, rule);
@@ -756,6 +763,8 @@ export default function HomePage() {
         }
 
         if (aiAnalysis.source === "ai") {
+          resolvedAiAnalysis = aiAnalysis;
+          lastAiAnalysisRef.current = aiAnalysis;
           setFixingLabel("Menerapkan blueprint AI ke OOXML...");
           let measuredStats: AutoFixStats = {
             mode: "ai",
@@ -854,6 +863,7 @@ export default function HomePage() {
         });
         const audited = await auditDocx(afterFile, rule, {
           mode: processingMode,
+          ...(resolvedAiAnalysis ? { aiAnalysis: resolvedAiAnalysis } : {}),
         });
         if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
           return;

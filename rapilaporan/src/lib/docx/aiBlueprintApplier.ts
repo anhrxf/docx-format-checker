@@ -1348,10 +1348,14 @@ export function buildHybridForeignFinder(
       ? aiItalicTerms.filter((term) => isLatinAcademicTermForEnglishDoc(term))
       : aiItalicTerms;
 
-  // Pada paragraf caption (Gambar/Tabel), hindari heuristik klausa lokal yang terlalu agresif
-  // kecuali istilah teknis asing eksplisit memang diberikan AI.
+  // Pada paragraf caption (Gambar/Tabel) atau dokumen Inggris, AI bersifat otoritatif penuh.
+  // Pada paragraf isi berbahasa Indonesia, lengkapi dengan kamus istilah asing baku yang tidak
+  // diblokir aiProperNouns/aiExcludeTerms agar istilah umum seperti "use case", "website",
+  // "database", "real-time", "query", atau "usability" tidak terlewat saat re-audit lokal.
+  const supplementCuratedTerms = dominantLanguage !== "en" && !isCaption;
   const opts: HybridForeignOptions = {
     aiAuthoritative: dominantLanguage === "en" || hasExplicitDecision || isCaption,
+    supplementCuratedTerms,
     aiProperNouns: aiAnalysis.detectedProperNouns,
     aiItalicTerms: effectiveItalicTerms,
     aiExcludeTerms: dominantLanguage === "en" ? [] : aiExcludeTerms,

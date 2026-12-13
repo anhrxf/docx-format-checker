@@ -53,7 +53,7 @@ const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts")
 const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, cleanCopyPasteArtifacts, verifyAndConstrainAiBlueprint, verifyAndHealDocxXml } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
-const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
+const { findForeignSpans, isIndonesianText, isValidAiItalicCandidate } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
 const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
 const {
   buildAiStatusPillSummary,
@@ -3422,7 +3422,8 @@ async function verifyHybridAiMode() {
             {
               index: 12,
               role: "body",
-              italicTerms: [], // AI chose no italics here -> AI must be authoritative!
+              italicTerms: [],
+              excludeTerms: ["workflow"],
             },
             {
               index: 13,
@@ -3528,10 +3529,18 @@ async function verifyHybridAiMode() {
     assert.equal(getParaText(bodyPara).includes(". ."), false, "Mode AI must clean stray '. .' into single period");
 
     const aiPara12 = fixedPs.find((p) => getParaText(p).includes("alur workflow dan database"));
+    const aiPara12Italics = collectItalicRunsText(aiPara12)
+      .filter((rs) => rs.italic)
+      .map((rs) => rs.text.trim().toLowerCase());
     assert.equal(
-      collectItalicRunsText(aiPara12).some((rs) => rs.italic),
+      aiPara12Italics.includes("workflow"),
       false,
-      "Mode AI ON must be authoritative (must NOT union with Local Mode 'workflow'/'database' when AI returned italicTerms: [])"
+      "AI excludeTerms must block 'workflow' from curated supplementation"
+    );
+    assert.equal(
+      aiPara12Italics.includes("database"),
+      true,
+      "Omitted curated foreign term 'database' must be supplemented on Indonesian body paragraphs"
     );
 
     const mottoBody = fixedPs.find((p) => getParaText(p).includes("Motto kami membantu pelanggan"));
@@ -8688,6 +8697,207 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.ok(aInstrs.some((s) => s.includes('TOC \\o "1-3" \\h \\z \\u')));
     const aSectPrs = Array.from(aDoc.getElementsByTagNameNS(W_NS, "sectPr"));
     assert.equal(aSectPrs.length, 2, "Preserved front-matter sectPr on TOC field");
+  }
+
+  console.log("Test 25: KBBI safelist expansion, 2-letter block & 10/10 AI + fresh re-audit foreign-italic consistency...");
+  {
+    for (const kbbiWord of [
+      "Prototipe",
+      "autentikasi",
+      "otorisasi",
+      "antarmuka",
+      "kardinalitas",
+      "peladen",
+      "pemasok",
+      "diagram",
+      "diagram konteks",
+    ]) {
+      assert.equal(
+        isValidAiItalicCandidate(kbbiWord),
+        false,
+        `KBBI word '${kbbiWord}' must never be accepted as AI italic candidate`
+      );
+    }
+    for (const shortToken of ["id", "ui", "ux", "no", "di", "ke"]) {
+      assert.equal(
+        isValidAiItalicCandidate(shortToken),
+        false,
+        `2-letter token '${shortToken}' must be rejected as bare AI italic candidate`
+      );
+    }
+    for (const allowed of ["et al.", "in vitro", "use case", "real-time", "usability"]) {
+      assert.equal(
+        isValidAiItalicCandidate(allowed),
+        true,
+        `Valid foreign/Latin term '${allowed}' should remain accepted`
+      );
+    }
+
+    // Direct findForeignSpans(aiAuthoritative: true) callers retain strict AI-only behavior
+    assert.deepEqual(
+      findForeignSpans("Pengujian workflow dan database terpisah.", {
+        aiAuthoritative: true,
+        aiItalicTerms: [],
+      }),
+      [],
+      "Direct findForeignSpans({ aiAuthoritative: true }) without supplementCuratedTerms must remain unchanged"
+    );
+
+    const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    assert.ok(skripsiRule, "skripsi-4433 preset must exist");
+
+    const z = new JSZip();
+    z.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    z.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    z.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+    );
+    z.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>ANALISIS SISTEM INFORMASI KAMPUS</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>BAB I PENDAHULUAN ................................................ 1</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Prototipe sistem autentikasi dibangun untuk mengelola id pengguna dan data transaksi secara aman pada jaringan komputer kampus dalam penelitian ini.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Pengembangan sistem menerapkan skenario use case, website layanan, database terpusat, optimasi query, evaluasi usability, dan pemantauan real-time oleh tim pengembang.</w:t></w:r></w:p>` +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="2268" w:left="2268"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+
+    const inBuf = await z.generateAsync({ type: "nodebuffer" });
+    const inFile = new File([inBuf], "skripsi-kbbi.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const mockAi = {
+      source: "ai",
+      model: "gemini-3.5-flash-lite",
+      documentLanguage: "id",
+      detectedProperNouns: [],
+      bab1StartIndex: 4,
+      paragraphDecisions: [
+        {
+          index: 6,
+          role: "body",
+          italicTerms: ["Prototipe", "autentikasi", "id"],
+        },
+        {
+          index: 7,
+          role: "body",
+          italicTerms: [], // Simulate AI omitting common foreign terms
+        },
+      ],
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+
+    const auditBefore = await auditDocx(inFile, skripsiRule, { mode: "ai", aiAnalysis: mockAi });
+    assert.ok(
+      auditBefore.issues.some((i) => i.id === "foreign-italic"),
+      "Audit before auto-fix must catch omitted unitalicized foreign terms"
+    );
+    assert.ok(auditBefore.score < 100, `Expected score < 100 before fix, got ${auditBefore.score}`);
+
+    const fixedBlob = await autoFixDocx(inFile, skripsiRule, {
+      mode: "ai",
+      aiAnalysis: mockAi,
+      italicizeForeignTerms: true,
+    });
+    const fixedBuf = Buffer.from(await fixedBlob.arrayBuffer());
+    const fixedFile = new File([fixedBuf], "skripsi-kbbi_rapi.docx", {
+      type: fixedBlob.type,
+    });
+
+    const fixedZip = await JSZip.loadAsync(fixedBuf);
+    const fixedDoc = parser.parseFromString(
+      await fixedZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixedPs = directChildren(fixedDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    const getParaTextLocal = (p) =>
+      Array.from(p.getElementsByTagNameNS(W_NS, "t"))
+        .map((n) => n.textContent ?? "")
+        .join("");
+    const collectItalicLocal = (p) =>
+      directChildren(p, "r").map((r) => {
+        const rPr = directChild(r, "rPr");
+        const iEl = directChild(rPr, "i");
+        const val = iEl ? attrW(iEl, "val") : null;
+        return {
+          text: Array.from(r.getElementsByTagNameNS(W_NS, "t"))
+            .map((t) => t.textContent ?? "")
+            .join(""),
+          italic: Boolean(iEl && val !== "0" && val !== "false"),
+        };
+      });
+
+    const paraPrototipe = fixedPs.find((p) => getParaTextLocal(p).includes("Prototipe sistem autentikasi"));
+    assert.ok(paraPrototipe, "Expected paragraph with Prototipe & autentikasi");
+    const protoItalics = collectItalicLocal(paraPrototipe).filter((r) => r.italic);
+    assert.equal(
+      protoItalics.length,
+      0,
+      `Prototipe, autentikasi, and id must stay plain upright, got ${JSON.stringify(protoItalics)}`
+    );
+
+    const paraTerms = fixedPs.find((p) => getParaTextLocal(p).includes("use case"));
+    assert.ok(paraTerms, "Expected paragraph with curated foreign terms");
+    const termRuns = collectItalicLocal(paraTerms);
+    for (const expectedTerm of ["use case", "website", "database", "query", "usability", "real-time"]) {
+      assert.ok(
+        termRuns.some(
+          (r) => r.italic && r.text.toLowerCase().includes(expectedTerm.toLowerCase())
+        ),
+        `Foreign term '${expectedTerm}' must be italicized cleanly, got ${JSON.stringify(termRuns)}`
+      );
+    }
+
+    const auditAfterWithAi = await auditDocx(fixedFile, skripsiRule, {
+      mode: "ai",
+      aiAnalysis: mockAi,
+    });
+    assert.equal(
+      auditAfterWithAi.issues.some((i) => i.id === "foreign-italic"),
+      false,
+      `After-audit with AI context must clear foreign-italic, got ${JSON.stringify(auditAfterWithAi.issues)}`
+    );
+    assert.equal(
+      auditAfterWithAi.score,
+      100,
+      `After-audit with AI context must reach 100%, got ${auditAfterWithAi.score} (${JSON.stringify(auditAfterWithAi.issues)})`
+    );
+    assert.equal(
+      auditAfterWithAi.passedChecks,
+      auditAfterWithAi.totalChecks,
+      `After-audit must pass all checks (${auditAfterWithAi.passedChecks}/${auditAfterWithAi.totalChecks})`
+    );
+
+    const freshAuditNoAi = await auditDocx(fixedFile, skripsiRule);
+    assert.equal(
+      freshAuditNoAi.issues.some((i) => i.id === "foreign-italic"),
+      false,
+      `Fresh re-upload audit without aiAnalysis must clear foreign-italic, got ${JSON.stringify(freshAuditNoAi.issues)}`
+    );
+    assert.equal(
+      freshAuditNoAi.score,
+      100,
+      `Fresh re-upload audit must reach 100%, got ${freshAuditNoAi.score} (${JSON.stringify(freshAuditNoAi.issues)})`
+    );
+    assert.equal(
+      freshAuditNoAi.passedChecks,
+      freshAuditNoAi.totalChecks,
+      `Fresh re-upload must pass all checks (${freshAuditNoAi.passedChecks}/${freshAuditNoAi.totalChecks})`
+    );
   }
 }
 

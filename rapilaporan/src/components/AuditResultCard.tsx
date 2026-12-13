@@ -168,6 +168,28 @@ export function BeforeAfterSummaryBanner({
             )}
           </div>
 
+          {afterReport.issues.length > 0 && (
+            <div>
+              <p className="font-semibold text-amber-900">
+                Masih Perlu Perhatian ({afterReport.issues.length})
+              </p>
+              <ul className="mt-1 space-y-1">
+                {afterReport.issues.map((issue) => (
+                  <li
+                    key={issue.id}
+                    className="flex items-start gap-1.5 text-[11px] text-amber-800"
+                  >
+                    <span
+                      className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                      aria-hidden="true"
+                    />
+                    <span>{issue.title}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {appliedChanges.length > 0 && (
             <div>
               <p className="font-semibold text-slate-900">Perubahan Terapan</p>

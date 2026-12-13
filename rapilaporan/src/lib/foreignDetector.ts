@@ -9,6 +9,7 @@ export interface ForeignSpan {
 
 export interface HybridForeignOptions {
   aiAuthoritative?: boolean;
+  supplementCuratedTerms?: boolean;
   aiProperNouns?: string[];
   aiItalicTerms?: string[];
   aiExcludeTerms?: string[];
@@ -215,6 +216,11 @@ const ID_ONLY_WORDS = new Set([
   "pelanggan", "anggaran", "tunggal", "massal", "daring", "saling",
   "kluster", "ritel", "promosi", "normalisasi", "stok", "desain",
   "tanggal", "motto", "pendamping",
+  "prototipe", "autentikasi", "otorisasi", "antarmuka", "navigasi",
+  "spesifikasi", "rekapitulasi", "kardinalitas", "entitas", "atribut",
+  "relasi", "skenario", "notasi", "diagram", "usabilitas", "dasbor",
+  "tautan", "peramban", "peladen", "galat", "kueri", "gawai", "luring",
+  "unduh", "unggah", "situs", "beranda", "pemasok", "opname",
 ]);
 
 // Kata serapan baku KBBI yang ejaannya sama persis dengan bahasa Inggris
@@ -244,6 +250,12 @@ const HARD_KBBI_TRAP_WORDS = new Set([
   "audit", "algoritma", "implementasi", "evaluasi", "validasi",
   "normalisasi", "aplikasi", "web", "admin", "stok", "desain",
   "modal", "tanggal", "motto", "pendamping",
+  "prototipe", "autentikasi", "otorisasi", "antarmuka", "navigasi",
+  "spesifikasi", "rekapitulasi", "kardinalitas", "entitas", "atribut",
+  "relasi", "skenario", "aktor", "notasi", "diagram", "usabilitas",
+  "dasbor", "tautan", "peramban", "peladen", "galat", "kueri", "gawai",
+  "luring", "unduh", "unggah", "situs", "beranda", "pemasok", "opname",
+  "staf",
 ]);
 
 // Frasa / ungkapan asing multikata & singkatan Latin ilmiah (match case-insensitive)
@@ -715,6 +727,7 @@ export function isValidAiItalicCandidate(term: string): boolean {
   if (words.length === 1) {
     const w = words[0];
     if (
+      w.length <= 2 ||
       HARD_KBBI_TRAP_WORDS.has(w) ||
       INDONESIAN_ALL_KNOWN.has(w) ||
       PROPER_NOUNS_AND_BRANDS.has(w) ||
@@ -939,12 +952,15 @@ export function findForeignSpans(
   ];
   const rawSpans: ForeignSpan[] = [...aiSpans];
 
-  // Saat Mode AI aktif (aiAuthoritative), keputusan AI yang sudah lolos guard keras menjadi otoritas utama
-  // dan TIDAK digabung secara membabi-buta dengan heuristik regex lokal.
+  // Saat Mode AI aktif (aiAuthoritative), hindari deteksi klausa bebas lokal secara sepihak.
+  // Namun bila supplementCuratedTerms aktif (dokumen Indonesia non-caption), lengkapi
+  // dengan kamus frasa & kata asing baku yang tidak diblokir proper noun / excludeTerms / KBBI.
   if (!hybridOpts?.aiAuthoritative) {
     // 1. Deteksi kalimat atau kutipan berbahasa asing penuh
     rawSpans.push(...detectForeignClauseSpans(text, protectedRanges));
+  }
 
+  if (!hybridOpts?.aiAuthoritative || hybridOpts?.supplementCuratedTerms) {
     // 2. Deteksi frasa multikata & ungkapan Latin baku
     for (const re of FOREIGN_PHRASE_RES) {
       re.lastIndex = 0;
@@ -954,6 +970,7 @@ export function findForeignSpans(
         const end = start + m[0].length;
         if (overlapsProtected(start, end, protectedRanges)) continue;
         if (isCitationAuthorContext(text, start, end, m[0])) continue;
+        if (rawSpans.some((s) => start < s.end && end > s.start)) continue;
         rawSpans.push({
           start,
           end,
@@ -972,7 +989,7 @@ export function findForeignSpans(
       const end = start + raw.length;
       if (overlapsProtected(start, end, protectedRanges)) continue;
       if (isCitationAuthorContext(text, start, end, raw)) continue;
-      if (rawSpans.some((s) => start >= s.start && end <= s.end)) continue;
+      if (rawSpans.some((s) => start < s.end && end > s.start)) continue;
 
       // Tentukan apakah berada di awal kalimat/klausa
       const beforeCtx = text.slice(Math.max(0, start - 3), start);
@@ -1030,6 +1047,15 @@ export function findForeignSpans(
         ) {
           rawSpans.push({ start, end, term: raw, kind: "word" });
         }
+        continue;
+      }
+
+      // Lindungi kata pengantar umum Indonesia/serapan di depan akronim kapital penuh (mis. "file PDF", "format CDR")
+      const lowerSingle = raw.toLowerCase();
+      if (
+        KBBI_WRAPPER_WITH_ACRONYM_WORDS.has(lowerSingle) &&
+        /^\s+[A-Z0-9]{2,}(?![a-z])/.test(text.slice(end))
+      ) {
         continue;
       }
 
