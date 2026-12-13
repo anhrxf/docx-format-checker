@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import {
+  recordRateLimitAttempt,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
   type AiActiveRulesSummary,
@@ -18,6 +19,7 @@ const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 45;
+const MAX_TRACKED_IPS = 2_000;
 
 const ipRequestLog = new Map<string, number[]>();
 
@@ -740,23 +742,14 @@ function getClientIp(req: Request): string {
 }
 
 function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
-  const now = Date.now();
-  const cutoff = now - RATE_LIMIT_WINDOW_MS;
-  const history = (ipRequestLog.get(ip) ?? []).filter((ts) => ts > cutoff);
-
-  if (history.length >= RATE_LIMIT_MAX_REQUESTS) {
-    const oldest = history[0] ?? now;
-    const retryAfterSec = Math.max(
-      1,
-      Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000)
-    );
-    ipRequestLog.set(ip, history);
-    return { allowed: false, retryAfterSec };
-  }
-
-  history.push(now);
-  ipRequestLog.set(ip, history);
-  return { allowed: true };
+  return recordRateLimitAttempt(
+    ipRequestLog,
+    ip,
+    Date.now(),
+    RATE_LIMIT_WINDOW_MS,
+    RATE_LIMIT_MAX_REQUESTS,
+    MAX_TRACKED_IPS
+  );
 }
 
 function sanitizeActiveRules(raw: unknown): AiActiveRulesSummary | undefined {

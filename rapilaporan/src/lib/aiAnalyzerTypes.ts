@@ -890,3 +890,50 @@ export function sanitizeRawAiResponse(
     ...(editorialWarnings.length > 0 ? { editorialWarnings } : {}),
   };
 }
+
+/**
+ * Prunes expired per-IP request logs, enforces an upper tracked-IP cap (evicting oldest entries),
+ * and checks/records a single sliding-window rate-limit attempt.
+ */
+export function recordRateLimitAttempt(
+  ipLog: Map<string, number[]>,
+  ip: string,
+  now: number,
+  windowMs: number,
+  maxRequests: number,
+  maxTrackedIps = 2_000
+): { allowed: boolean; retryAfterSec?: number } {
+  const cutoff = now - windowMs;
+  for (const [trackedIp, timestamps] of ipLog) {
+    if (timestamps.every((ts) => ts <= cutoff)) {
+      ipLog.delete(trackedIp);
+    }
+  }
+
+  const history = (ipLog.get(ip) ?? []).filter((ts) => ts > cutoff);
+  if (history.length >= maxRequests) {
+    const oldest = history[0] ?? now;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldest + windowMs - now) / 1000)
+    );
+    ipLog.delete(ip);
+    ipLog.set(ip, history);
+    while (ipLog.size > maxTrackedIps) {
+      const oldestKey = ipLog.keys().next().value;
+      if (oldestKey === undefined) break;
+      ipLog.delete(oldestKey);
+    }
+    return { allowed: false, retryAfterSec };
+  }
+
+  history.push(now);
+  ipLog.delete(ip);
+  ipLog.set(ip, history);
+  while (ipLog.size > maxTrackedIps) {
+    const oldestKey = ipLog.keys().next().value;
+    if (oldestKey === undefined) break;
+    ipLog.delete(oldestKey);
+  }
+  return { allowed: true };
+}

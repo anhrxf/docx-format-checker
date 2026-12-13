@@ -24,10 +24,12 @@ import {
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import { fixDocxPreviewCounters } from "@/lib/pdfExporter";
+import type { FormatRule } from "@/types/format";
 
 interface DocxPreviewProps {
   fixedBlob: Blob | null;
   originalBlob?: Blob | null;
+  rule?: FormatRule;
   fileName?: string;
   onOpenFullscreen?: () => void;
   isFullscreen?: boolean;
@@ -119,12 +121,18 @@ function mapDomParagraphsToMeta(
       domToMeta.set(domParagraphs[matchedIndex], meta);
       let nextCursor = matchedIndex + 1;
 
-      if (isSplitMatch && nextCursor < domParagraphs.length) {
+      while (nextCursor < domParagraphs.length) {
         const nextDom = domParagraphs[nextCursor];
+        const isSplitAttr = nextDom.getAttribute("data-docx-split-part") === "true";
         const nextNorm = normalizeMatchText(nextDom.textContent ?? "");
-        if (nextNorm.length >= 4 && targetNorm.endsWith(nextNorm)) {
+        if (
+          isSplitAttr ||
+          (isSplitMatch && nextNorm.length >= 4 && targetNorm.endsWith(nextNorm))
+        ) {
           domToMeta.set(nextDom, meta);
           nextCursor++;
+        } else {
+          break;
         }
       }
       domCursor = nextCursor;
@@ -137,6 +145,7 @@ function mapDomParagraphsToMeta(
 export function DocxPreview({
   fixedBlob,
   originalBlob = null,
+  rule,
   fileName,
   onOpenFullscreen,
   isFullscreen = false,
@@ -301,7 +310,7 @@ export function DocxPreview({
       sizer.style.width = "";
       sizer.style.height = "";
     }
-    renderContainer.style.width = "";
+    renderContainer.style.width = "max-content";
     renderContainer.style.height = "";
     renderContainer.style.transform = "";
     domToMetaRef.current.clear();
@@ -337,7 +346,7 @@ export function DocxPreview({
 
         if (cancelled) return;
         if (viewportRef.current) {
-          await fixDocxPreviewCounters(viewportRef.current, activeBlob);
+          await fixDocxPreviewCounters(viewportRef.current, activeBlob, rule);
         }
         if (cancelled) return;
 
@@ -397,7 +406,7 @@ export function DocxPreview({
       renderHost.remove();
       rendererStyles.remove();
     };
-  }, [activeBlob]);
+  }, [activeBlob, rule]);
 
   // Pasang metadata edit ke DOM <p> saat Edit Cepat aktif (tanpa merender ulang dokumen)
   useEffect(() => {

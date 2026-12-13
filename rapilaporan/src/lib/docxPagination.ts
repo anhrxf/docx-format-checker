@@ -11,6 +11,8 @@ import {
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const TWIP_TO_MM = 25.4 / 1440;
 const DEFAULT_FOOTER_DISTANCE_MM = 720 * TWIP_TO_MM; // 12.7 mm (0.5 in)
+const A4_PORTRAIT_WIDTH_MM = 210;
+const A4_PORTRAIT_HEIGHT_MM = 297;
 
 export interface DocxHeaderFooterStyleMeta {
   hasPageField: boolean;
@@ -23,11 +25,16 @@ export interface DocxHeaderFooterStyleMeta {
 export interface DocxSectionPaginationRule {
   sectionIndex: number;
   sectionBreakType: string;
+  orientation: "portrait" | "landscape";
+  pageWidthMm: number;
+  pageHeightMm: number;
   titlePg: boolean;
   pgNumFmt: string | null;
   pgNumStart: number | null;
   footerDistanceMm: number;
   headerDistanceMm: number;
+  topMarginMm: number;
+  bottomMarginMm: number;
   leftMarginMm: number;
   rightMarginMm: number;
   defaultFooter: DocxHeaderFooterStyleMeta | null;
@@ -42,6 +49,27 @@ export interface DocxParagraphSectionAnchor {
   isTocEntry?: boolean;
   isChapterOneHeading?: boolean;
   kind?: "p" | "tbl";
+  headerRowCount?: number;
+  keepNext?: boolean;
+  pageBreakBefore?: boolean;
+}
+
+export interface SectionPageGeometry {
+  orientation: "portrait" | "landscape";
+  pageWidthMm: number;
+  pageHeightMm: number;
+  topMarginMm: number;
+  bottomMarginMm: number;
+  effectiveTopMarginMm: number;
+  effectiveBottomMarginMm: number;
+  leftMarginMm: number;
+  rightMarginMm: number;
+  contentWidthMm: number;
+  contentHeightMm: number;
+  footerDistanceMm: number;
+  headerDistanceMm: number;
+  footerBottomOffsetMm: number;
+  headerTopOffsetMm: number;
 }
 
 export interface DocxTocTabSpec {
@@ -362,8 +390,29 @@ const TOC_SECTION_HEADING_RE =
   /^(?:DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:FIGURES|TABLES))\b/i;
 export const BODY_CHAPTER_ONE_HEADING_RE = /^\s*BAB\s+(?:I|1)\b/i;
 const BODY_CHAPTER_ANY_HEADING_RE = /^\s*BAB\s+(?:[IVXLCDM]+|[1-9]\d*)\b/i;
-const TRAILING_PAGE_TOKEN_RE = /\s+(?:\d+|[ivxlcdm]+)\s*$/i;
+export const TRAILING_PAGE_TOKEN_RE = /\s+(?:\d+|[ivxlcdm]+)\s*$/i;
 const DOT_LEADER_PAGE_RE = /\.{3,}\s*(?:\d+|[ivxlcdm]+)\s*$/i;
+const MAJOR_CHAPTER_TITLE_RE =
+  /^(?:DAFTAR\s+PUSTAKA|LAMPIRAN(?:\s+[A-Z0-9]+)?|REFERENCES|BIBLIOGRAPHY|WORKS\s+CITED|BAB\s+(?:\d+|[IVXLCDM]+)(?:\s+.{1,45})?)$/i;
+const MONOSPACE_FONT_RE =
+  /consolas|courier|lucida\s*console|monaco|menlo|fira\s*code|jetbrains|source\s*code|monospace/i;
+
+export function isMonospaceFontFamily(fontFamily: string | null | undefined): boolean {
+  return Boolean(fontFamily && MONOSPACE_FONT_RE.test(fontFamily));
+}
+
+export function isMajorTitleText(textNorm: string): boolean {
+  const clean = normalizeTextForMatch(textNorm);
+  if (!clean || clean.length > 65) return false;
+  if (TRAILING_PAGE_TOKEN_RE.test(clean) && !/^(?:BAB|LAMPIRAN)\s+(?:\d+|[IVX]+)$/i.test(clean)) {
+    return false;
+  }
+  return MAJOR_CHAPTER_TITLE_RE.test(clean);
+}
+
+export function isTocZoneHeadingText(textNorm: string): boolean {
+  return TOC_SECTION_HEADING_RE.test(normalizeTextForMatch(textNorm));
+}
 
 function compactTextForMatch(raw: string): string {
   return raw.replace(/\s+/g, "").trim();
@@ -460,9 +509,29 @@ export async function extractDocxPaginationPlan(
     const pgNumStart =
       Number.isFinite(startParsed) && startParsed >= 0 ? Math.trunc(startParsed) : null;
 
+    const pgSz = findDirectChild(sectPr, "pgSz");
+    const rawWTips = Number(getWAttr(pgSz, "w") ?? NaN);
+    const rawHTips = Number(getWAttr(pgSz, "h") ?? NaN);
+    const orientAttr = (getWAttr(pgSz, "orient") ?? "").toLowerCase();
+    const hasValidW = Number.isFinite(rawWTips) && rawWTips > 0;
+    const hasValidH = Number.isFinite(rawHTips) && rawHTips > 0;
+    let pageWidthMm = hasValidW ? rawWTips * TWIP_TO_MM : A4_PORTRAIT_WIDTH_MM;
+    let pageHeightMm = hasValidH ? rawHTips * TWIP_TO_MM : A4_PORTRAIT_HEIGHT_MM;
+    const orientation: "portrait" | "landscape" =
+      orientAttr === "landscape" || pageWidthMm > pageHeightMm * 1.05
+        ? "landscape"
+        : "portrait";
+    if (orientation === "landscape" && pageWidthMm < pageHeightMm) {
+      const swap = pageWidthMm;
+      pageWidthMm = pageHeightMm;
+      pageHeightMm = swap;
+    }
+
     const pgMar = findDirectChild(sectPr, "pgMar");
     const footerTwips = Number(getWAttr(pgMar, "footer") ?? 720);
     const headerTwips = Number(getWAttr(pgMar, "header") ?? 720);
+    const topTwips = Number(getWAttr(pgMar, "top") ?? 1701);
+    const bottomTwips = Number(getWAttr(pgMar, "bottom") ?? 1701);
     const leftTwips = Number(getWAttr(pgMar, "left") ?? 1701);
     const rightTwips = Number(getWAttr(pgMar, "right") ?? 1701);
 
@@ -490,6 +559,9 @@ export async function extractDocxPaginationPlan(
     return {
       sectionIndex,
       sectionBreakType,
+      orientation,
+      pageWidthMm: Math.round(pageWidthMm * 100) / 100,
+      pageHeightMm: Math.round(pageHeightMm * 100) / 100,
       titlePg,
       pgNumFmt,
       pgNumStart,
@@ -501,6 +573,10 @@ export async function extractDocxPaginationPlan(
         Number.isFinite(headerTwips) && headerTwips > 0
           ? headerTwips * TWIP_TO_MM
           : DEFAULT_FOOTER_DISTANCE_MM,
+      topMarginMm:
+        Number.isFinite(topTwips) && topTwips > 0 ? topTwips * TWIP_TO_MM : 30,
+      bottomMarginMm:
+        Number.isFinite(bottomTwips) && bottomTwips > 0 ? bottomTwips * TWIP_TO_MM : 30,
       leftMarginMm:
         Number.isFinite(leftTwips) && leftTwips > 0 ? leftTwips * TWIP_TO_MM : 30,
       rightMarginMm:
@@ -574,9 +650,16 @@ export async function extractDocxPaginationPlan(
               /[A-Za-z].*\s+(?:\d+|[ivxlcdm]+)\s*$/i.test(textNorm));
 
           const isChapterOneHeading =
+            !inTocZone &&
             !hasTocFormatting &&
             !isTocHeading &&
             BODY_CHAPTER_ONE_HEADING_RE.test(textNorm);
+          const keepNext = pPr !== null && findDirectChild(pPr, "keepNext") !== null;
+          const pageBreakBefore =
+            !inTocZone &&
+            !hasTocFormatting &&
+            pPr !== null &&
+            findDirectChild(pPr, "pageBreakBefore") !== null;
 
           paragraphAnchors.push({
             textNorm,
@@ -584,6 +667,8 @@ export async function extractDocxPaginationPlan(
             isTocEntry: hasTocFormatting,
             isChapterOneHeading,
             kind: "p",
+            keepNext,
+            pageBreakBefore,
           });
 
           if (hasTab) {
@@ -603,12 +688,23 @@ export async function extractDocxPaginationPlan(
         }
       } else if (el.localName === "tbl") {
         const tblText = collectTableText(el);
-        if (tblText) {
+        const rows = findDirectChildren(el, "tr");
+        let headerRowCount = 0;
+        for (const tr of rows) {
+          const trPr = findDirectChild(tr, "trPr");
+          if (trPr && findDirectChild(trPr, "tblHeader") !== null) {
+            headerRowCount++;
+          } else {
+            break;
+          }
+        }
+        if (tblText || headerRowCount > 0) {
           paragraphAnchors.push({
-            textNorm: tblText,
+            textNorm: tblText || "TABLE",
             sectionIndex: currSect,
             isTocEntry: inTocZone,
             kind: "tbl",
+            headerRowCount,
           });
         }
       } else if (el.localName === "sdt") {
@@ -625,6 +721,31 @@ export async function extractDocxPaginationPlan(
   const finalSectPr = findDirectChild(body, "sectPr");
   if (finalSectPr) {
     sections.push(await parseSectPrRule(finalSectPr, currSect));
+  }
+
+  // Pastikan anchor di dalam section front-matter / lowerRoman tidak pernah ditandai sebagai BAB I body
+  let sawRomanTmp = false;
+  let firstBodyDecTmp = -1;
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    if (s.pgNumFmt === "lowerRoman" || s.pgNumFmt === "upperRoman") {
+      sawRomanTmp = true;
+    } else if (s.pgNumFmt === "decimal" && (sawRomanTmp || s.pgNumStart === 1)) {
+      firstBodyDecTmp = i;
+      break;
+    }
+  }
+  if (firstBodyDecTmp >= 0) {
+    for (const anchor of paragraphAnchors) {
+      const secFmt = sections[anchor.sectionIndex]?.pgNumFmt;
+      if (
+        anchor.sectionIndex < firstBodyDecTmp ||
+        secFmt === "lowerRoman" ||
+        secFmt === "upperRoman"
+      ) {
+        anchor.isChapterOneHeading = false;
+      }
+    }
   }
 
   const hasAnyPageNumbering = sections.some(
@@ -1114,4 +1235,395 @@ export function mapRenderedSectionsToOoxmlIndex(
     }
     return lastSectionIdx;
   });
+}
+
+function getFallbackPaperSizeMm(rule?: FormatRule): { width: number; height: number } {
+  if (rule?.customPaperTwip) {
+    return {
+      width: (rule.customPaperTwip.w / 1440) * 25.4,
+      height: (rule.customPaperTwip.h / 1440) * 25.4,
+    };
+  }
+  return rule?.paper === "Letter"
+    ? { width: 215.9, height: 279.4 }
+    : { width: A4_PORTRAIT_WIDTH_MM, height: A4_PORTRAIT_HEIGHT_MM };
+}
+
+function clampMarginMm(val: number, fallback: number): number {
+  if (!Number.isFinite(val) || val <= 0) return fallback;
+  return Math.round(Math.min(55, Math.max(10, val)) * 100) / 100;
+}
+
+/**
+ * Resolves exact symmetric page dimensions and margins for a section, guaranteeing
+ * 100% content width and consistent top/bottom/left/right margins across all pages.
+ */
+export function resolveSectionPageGeometry(
+  secRule: DocxSectionPaginationRule | null | undefined,
+  fallbackRule?: FormatRule,
+  placement: "footer" | "header" | "none" = "footer",
+  fallbackLandscape = false
+): SectionPageGeometry {
+  const orientation: "portrait" | "landscape" =
+    secRule?.orientation ?? (fallbackLandscape ? "landscape" : "portrait");
+  const basePaper = getFallbackPaperSizeMm(fallbackRule);
+  const rawW =
+    secRule && secRule.pageWidthMm > 0
+      ? secRule.pageWidthMm
+      : orientation === "landscape"
+        ? Math.max(basePaper.width, basePaper.height)
+        : Math.min(basePaper.width, basePaper.height);
+  const rawH =
+    secRule && secRule.pageHeightMm > 0
+      ? secRule.pageHeightMm
+      : orientation === "landscape"
+        ? Math.min(basePaper.width, basePaper.height)
+        : Math.max(basePaper.width, basePaper.height);
+
+  const pageWidthMm =
+    orientation === "landscape" ? Math.max(rawW, rawH) : Math.min(rawW, rawH);
+  const pageHeightMm =
+    orientation === "landscape" ? Math.min(rawW, rawH) : Math.max(rawW, rawH);
+
+  const defaultPortraitMargin = (fallbackRule?.marginsCm.top ?? 3) * 10;
+  const fallbackSide = (fallbackRule?.marginsCm.left ?? 3) * 10;
+  const fallbackRight = (fallbackRule?.marginsCm.right ?? 3) * 10;
+  const fallbackBottom = (fallbackRule?.marginsCm.bottom ?? 3) * 10;
+
+  const topMarginMm = clampMarginMm(secRule?.topMarginMm ?? defaultPortraitMargin, 30);
+  const bottomMarginMm = clampMarginMm(secRule?.bottomMarginMm ?? fallbackBottom, 30);
+  const leftMarginMm = clampMarginMm(secRule?.leftMarginMm ?? fallbackSide, 30);
+  const rightMarginMm = clampMarginMm(secRule?.rightMarginMm ?? fallbackRight, 30);
+
+  const footerDistanceMm =
+    secRule && secRule.footerDistanceMm > 0
+      ? Math.min(25, Math.max(7, secRule.footerDistanceMm))
+      : DEFAULT_FOOTER_DISTANCE_MM;
+  const headerDistanceMm =
+    secRule && secRule.headerDistanceMm > 0
+      ? Math.min(25, Math.max(7, secRule.headerDistanceMm))
+      : DEFAULT_FOOTER_DISTANCE_MM;
+
+  const effectiveBottomMarginMm =
+    placement === "footer"
+      ? Math.max(bottomMarginMm, footerDistanceMm + 8.5)
+      : bottomMarginMm;
+  const effectiveTopMarginMm =
+    placement === "header"
+      ? Math.max(topMarginMm, headerDistanceMm + 7.5)
+      : topMarginMm;
+
+  const footerBottomOffsetMm = Math.max(
+    5,
+    Math.min(footerDistanceMm, Math.max(5, effectiveBottomMarginMm - 7))
+  );
+  const headerTopOffsetMm = Math.max(
+    5,
+    Math.min(headerDistanceMm, Math.max(5, effectiveTopMarginMm - 7))
+  );
+
+  return {
+    orientation,
+    pageWidthMm: Math.round(pageWidthMm * 100) / 100,
+    pageHeightMm: Math.round(pageHeightMm * 100) / 100,
+    topMarginMm,
+    bottomMarginMm,
+    effectiveTopMarginMm: Math.round(effectiveTopMarginMm * 100) / 100,
+    effectiveBottomMarginMm: Math.round(effectiveBottomMarginMm * 100) / 100,
+    leftMarginMm,
+    rightMarginMm,
+    contentWidthMm: Math.round((pageWidthMm - leftMarginMm - rightMarginMm) * 100) / 100,
+    contentHeightMm:
+      Math.round((pageHeightMm - effectiveTopMarginMm - effectiveBottomMarginMm) * 100) / 100,
+    footerDistanceMm,
+    headerDistanceMm,
+    footerBottomOffsetMm: Math.round(footerBottomOffsetMm * 100) / 100,
+    headerTopOffsetMm: Math.round(headerTopOffsetMm * 100) / 100,
+  };
+}
+
+/**
+ * Returns true if `sectionIndex` belongs to front-matter (Cover / Roman sections prior to BAB I body).
+ */
+export function isFrontMatterSectionIndex(
+  plan: DocxPaginationPlan,
+  sectionIndex: number
+): boolean {
+  const sec = plan.sections[sectionIndex];
+  if (sec && (sec.pgNumFmt === "lowerRoman" || sec.pgNumFmt === "upperRoman")) {
+    return true;
+  }
+  const firstBodyIdx = findFirstBodyDecimalSectionIndex(plan);
+  if (firstBodyIdx > 0 && sectionIndex < firstBodyIdx) {
+    return true;
+  }
+  if (plan.sections.length > 1 && sectionIndex === 0 && sec?.titlePg) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a rendered DOM heading/block should force a page break before itself,
+ * strictly blocking false chapter breaks inside front-matter sections and static/linked TOC zones.
+ */
+export function shouldForcePageBreakBeforeHeading(options: {
+  textNorm: string;
+  isTocOrLink: boolean;
+  inFrontMatterSection: boolean;
+  inTocZone: boolean;
+  isHeadingOrBold: boolean;
+  isCodeBlock?: boolean;
+  fixedNum?: string;
+  explicitBreakBefore?: boolean;
+}): boolean {
+  const {
+    textNorm,
+    isTocOrLink,
+    inFrontMatterSection,
+    inTocZone,
+    isHeadingOrBold,
+    isCodeBlock,
+    fixedNum,
+    explicitBreakBefore,
+  } = options;
+
+  if (isCodeBlock || isTocOrLink || inTocZone) return false;
+
+  const clean = normalizeTextForMatch(textNorm);
+  if (clean && TRAILING_PAGE_TOKEN_RE.test(clean) && !/^(?:BAB|LAMPIRAN)\s+(?:\d+|[IVX]+)$/i.test(clean)) {
+    return false;
+  }
+  if (explicitBreakBefore) return true;
+  if (inFrontMatterSection) return false;
+  if (!isHeadingOrBold) return false;
+  if (/^\d+\.$/.test((fixedNum ?? "").trim())) return false;
+
+  return isMajorTitleText(clean);
+}
+
+export interface PaginatableBlockInput {
+  kind: "paragraph" | "heading" | "table" | "figure" | "caption" | "code" | "break";
+  heightPx: number;
+  marginTopPx: number;
+  marginBottomPx: number;
+  explicitBreakBefore?: boolean;
+  keepNext?: boolean;
+  keepWithPrevious?: boolean;
+  tableHeaderHeightPx?: number;
+  tableRowHeightsPx?: number[];
+}
+
+export interface PlannedPageItem {
+  blockIndex: number;
+  rowRange?: [number, number];
+  includeTableHeader?: boolean;
+}
+
+export interface PlannedPageSlice {
+  items: PlannedPageItem[];
+}
+
+/**
+ * Pure block-aware pagination planner that packs whole blocks and table row ranges
+ * into fixed-height content pages without shrinking content width or leaving orphaned headings.
+ */
+export function planPaginatedBlockGroups(
+  blocks: PaginatableBlockInput[],
+  maxContentHeightPx: number
+): PlannedPageSlice[] {
+  const safeMaxH = Math.max(40, maxContentHeightPx);
+  const pages: PlannedPageSlice[] = [];
+  let currentItems: PlannedPageItem[] = [];
+  let usedHeight = 0;
+  let prevMarginBottom = 0;
+
+  const commitPage = () => {
+    if (currentItems.length > 0) {
+      pages.push({ items: currentItems });
+      currentItems = [];
+      usedHeight = 0;
+      prevMarginBottom = 0;
+    }
+  };
+
+  const collapsedGap = (topMargin: number): number =>
+    currentItems.length === 0 ? 0 : Math.max(prevMarginBottom, topMargin);
+
+  const measureTailHeight = (itemIdx: number, prevBottomBeforeTail: number): number => {
+    const b = blocks[itemIdx];
+    const gap = Math.max(prevBottomBeforeTail, b.marginTopPx);
+    return gap + Math.max(0, b.heightPx);
+  };
+
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i];
+    if (blk.kind === "break") {
+      commitPage();
+      continue;
+    }
+
+    if (blk.explicitBreakBefore && currentItems.length > 0) {
+      commitPage();
+    }
+
+    // Handle keepNext chains (headings attached to following heading / paragraph / table row 0)
+    if (blk.keepNext && currentItems.length > 0) {
+      let chainEnd = i;
+      let chainHeight = measureTailHeight(i, prevMarginBottom);
+      let chainBottom = blk.marginBottomPx;
+      while (
+        chainEnd + 1 < blocks.length &&
+        blocks[chainEnd].keepNext &&
+        !blocks[chainEnd + 1].explicitBreakBefore &&
+        blocks[chainEnd + 1].kind !== "break"
+      ) {
+        const nextBlk = blocks[chainEnd + 1];
+        if (!nextBlk.keepNext) break;
+        chainHeight += measureTailHeight(chainEnd + 1, chainBottom);
+        chainBottom = nextBlk.marginBottomPx;
+        chainEnd++;
+      }
+
+      const followerIdx = chainEnd + 1;
+      let minFollowerNeed = 0;
+      if (followerIdx < blocks.length && blocks[followerIdx].kind !== "break") {
+        const follower = blocks[followerIdx];
+        const gap = Math.max(chainBottom, follower.marginTopPx);
+        if (follower.kind === "table" && follower.tableRowHeightsPx?.length) {
+          minFollowerNeed =
+            gap + (follower.tableHeaderHeightPx ?? 0) + follower.tableRowHeightsPx[0];
+        } else {
+          minFollowerNeed =
+            gap + (follower.heightPx > safeMaxH ? Math.min(44, follower.heightPx) : follower.heightPx);
+        }
+      }
+
+      const totalKeepNeeded = chainHeight + minFollowerNeed;
+      if (
+        usedHeight + totalKeepNeeded > safeMaxH + 0.5 &&
+        totalKeepNeeded <= safeMaxH + 0.5
+      ) {
+        commitPage();
+      }
+    }
+
+    // Handle keepWithPrevious (e.g., figure caption staying attached to immediately preceding figure)
+    if (blk.keepWithPrevious && currentItems.length > 0) {
+      const gap = collapsedGap(blk.marginTopPx);
+      if (usedHeight + gap + blk.heightPx > safeMaxH + 0.5) {
+        // Pull the immediately preceding figure (and any keepNext headings directly above it) if page wasn't ONLY that figure
+        let pullFrom = currentItems.length - 1;
+        while (
+          pullFrom > 0 &&
+          blocks[currentItems[pullFrom - 1].blockIndex]?.keepNext
+        ) {
+          pullFrom--;
+        }
+        if (pullFrom > 0) {
+          const pulled = currentItems.splice(pullFrom);
+          commitPage();
+          for (const item of pulled) {
+            const pb = blocks[item.blockIndex];
+            const g = collapsedGap(pb.marginTopPx);
+            usedHeight += g + Math.max(0, pb.heightPx);
+            prevMarginBottom = pb.marginBottomPx;
+            currentItems.push(item);
+          }
+        } else {
+          commitPage();
+        }
+      }
+    }
+
+    if (blk.kind === "table" && blk.tableRowHeightsPx && blk.tableRowHeightsPx.length > 0) {
+      const rowHeights = blk.tableRowHeightsPx;
+      const headerH = Math.max(0, blk.tableHeaderHeightPx ?? 0);
+      const totalTableRowsH = rowHeights.reduce((a, b) => a + Math.max(0, b), 0);
+      const gapBeforeTable = collapsedGap(blk.marginTopPx);
+      const fullTableH = headerH + totalTableRowsH;
+
+      if (usedHeight + gapBeforeTable + fullTableH <= safeMaxH + 0.5) {
+        currentItems.push({
+          blockIndex: i,
+          rowRange: [0, rowHeights.length],
+          includeTableHeader: headerH > 0,
+        });
+        usedHeight += gapBeforeTable + fullTableH;
+        prevMarginBottom = blk.marginBottomPx;
+        continue;
+      }
+
+      const minFirstTableH = headerH + Math.max(0, rowHeights[0]);
+      if (currentItems.length > 0 && usedHeight + gapBeforeTable + minFirstTableH > safeMaxH + 0.5) {
+        // If preceded by non-heading blocks plus keepNext headings, move the heading group together
+        let pullFrom = currentItems.length;
+        while (
+          pullFrom > 0 &&
+          blocks[currentItems[pullFrom - 1].blockIndex]?.keepNext
+        ) {
+          pullFrom--;
+        }
+        if (pullFrom > 0) {
+          const pulledHeadings =
+            pullFrom < currentItems.length ? currentItems.splice(pullFrom) : [];
+          commitPage();
+          for (const ph of pulledHeadings) {
+            const pb = blocks[ph.blockIndex];
+            const g = collapsedGap(pb.marginTopPx);
+            usedHeight += g + Math.max(0, pb.heightPx);
+            prevMarginBottom = pb.marginBottomPx;
+            currentItems.push(ph);
+          }
+        }
+      }
+
+      let rowCursor = 0;
+      while (rowCursor < rowHeights.length) {
+        const startGap = currentItems.length === 0 ? 0 : collapsedGap(blk.marginTopPx);
+        const availH = safeMaxH - usedHeight - startGap;
+        if (currentItems.length > 0 && headerH + rowHeights[rowCursor] > availH + 0.5) {
+          commitPage();
+          continue;
+        }
+        const sliceAvail = currentItems.length === 0 ? safeMaxH : availH;
+        let accumulated = headerH;
+        let endCursor = rowCursor;
+        while (endCursor < rowHeights.length) {
+          const rh = Math.max(0, rowHeights[endCursor]);
+          if (endCursor > rowCursor && accumulated + rh > sliceAvail + 0.5) {
+            break;
+          }
+          accumulated += rh;
+          endCursor++;
+        }
+        currentItems.push({
+          blockIndex: i,
+          rowRange: [rowCursor, endCursor],
+          includeTableHeader: headerH > 0,
+        });
+        usedHeight += startGap + accumulated;
+        prevMarginBottom = endCursor === rowHeights.length ? blk.marginBottomPx : 0;
+        rowCursor = endCursor;
+        if (rowCursor < rowHeights.length) {
+          commitPage();
+        }
+      }
+      continue;
+    }
+
+    const gap = collapsedGap(blk.marginTopPx);
+    const blockH = Math.max(0, blk.heightPx);
+    if (currentItems.length > 0 && usedHeight + gap + blockH > safeMaxH + 0.5) {
+      commitPage();
+    }
+
+    const placeGap = collapsedGap(blk.marginTopPx);
+    currentItems.push({ blockIndex: i });
+    usedHeight += placeGap + blockH;
+    prevMarginBottom = blk.marginBottomPx;
+  }
+
+  commitPage();
+  return pages;
 }

@@ -59,6 +59,7 @@ const {
   buildAiStatusPillSummary,
   dedupeEditorialWarnings,
   isSafeTextPatch,
+  recordRateLimitAttempt,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
@@ -70,9 +71,14 @@ const {
   extractDocxPaginationPlan,
   computePageNumberPlacements,
   formatDocxPageNumber,
+  isFrontMatterSectionIndex,
+  isMonospaceFontFamily,
   mapDocxFontToJsPdf,
   mapRenderedSectionsToOoxmlIndex,
+  planPaginatedBlockGroups,
   renderedSectionHasBodyChapterOne,
+  resolveSectionPageGeometry,
+  shouldForcePageBreakBeforeHeading,
 } = require(path.join(PROJECT_ROOT, "src/lib/docxPagination.ts"));
 const { applyResolvedPageNumbersToDom } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
@@ -7594,6 +7600,323 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(renderedSectionHasBodyChapterOne(fbSecs[0]), false, "TOC entries under DAFTAR ISI (BAB 1 / linked BAB I) must NOT trigger Chapter 1 body detection");
       assert.equal(renderedSectionHasBodyChapterOne(fbSecs[1]), true, "Standalone Arabic 'BAB 1 PENDAHULUAN' must trigger Chapter 1 body detection");
       assert.equal(renderedSectionHasBodyChapterOne(fbSecs[2]), true, "Standalone Roman 'BAB I PENDAHULUAN' must trigger Chapter 1 body detection");
+    }
+  }
+
+  console.log("Test 19: Shared OOXML section geometry, TOC break suppression, & block-aware pagination planner...");
+  {
+    const zip = new JSZip();
+    const tocBodyParas = [
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+      ...Array.from({ length: 12 }, (_u, idx) => {
+        const roman = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"][idx];
+        const pg = idx * 6 + 1;
+        return `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8505"/></w:tabs></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>BAB ${roman} TOPIK ${roman}</w:t><w:tab/><w:t>${pg}</w:t></w:r></w:p>`;
+      }),
+      `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>BAB I</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>LAMPIRAN C</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>79</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="1701" w:header="720" w:footer="720"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/><w:footerReference w:type="default" r:id="rIdF2"/></w:sectPr></w:pPr><w:r><w:t>DAFTAR TABEL ................................................................. iv</w:t></w:r></w:p>`,
+    ].join("");
+
+    const bodyDocXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>HALAMAN JUDUL SKRIPSI</w:t></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="1701"/><w:titlePg/><w:pgNumType w:fmt="lowerRoman" w:start="1"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr><w:r><w:t>Tahun 2026</w:t></w:r></w:p>
+    ${tocBodyParas}
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:pageBreakBefore/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Isi bab pertama.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Kolom</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Baris 1</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Baris 2</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="1701"/><w:pgNumType w:fmt="decimal" w:start="1"/><w:footerReference w:type="default" r:id="rIdF3"/></w:sectPr></w:pPr><w:r><w:t>Akhir bab kedua sebelum landscape.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>LAMPIRAN DIAGRAM LANDSCAPE</w:t></w:r></w:p>
+    <w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850" w:footer="567"/><w:pgNumType w:fmt="decimal"/><w:footerReference w:type="default" r:id="rIdF4"/></w:sectPr>
+  </w:body>
+</w:document>`;
+
+    zip.file("word/document.xml", bodyDocXml);
+    zip.file(
+      "word/_rels/document.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+  <Relationship Id="rIdF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>
+  <Relationship Id="rIdF3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer3.xml"/>
+  <Relationship Id="rIdF4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer4.xml"/>
+</Relationships>`
+    );
+    const makeFooterXml = (fmt, txt) =>
+      `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE ${fmt} "><w:r><w:t>${txt}</w:t></w:r></w:fldSimple></w:p></w:ftr>`;
+    zip.file("word/footer1.xml", makeFooterXml("\\* roman", "i"));
+    zip.file("word/footer2.xml", makeFooterXml("\\* roman", "ii"));
+    zip.file("word/footer3.xml", makeFooterXml("", "1"));
+    zip.file("word/footer4.xml", makeFooterXml("", "3"));
+
+    const planBuf = await zip.generateAsync({ type: "nodebuffer" });
+    const plan19 = await extractDocxPaginationPlan(planBuf);
+
+    // 1. OOXML orientation & margins metadata check
+    assert.equal(plan19.sections.length, 4);
+    assert.equal(plan19.sections[0].orientation, "portrait");
+    assert.equal(plan19.sections[2].orientation, "portrait");
+    assert.equal(plan19.sections[3].orientation, "landscape");
+    assert.ok(plan19.sections[3].pageWidthMm > 296 && plan19.sections[3].pageHeightMm < 211);
+    assert.ok(Math.abs(plan19.sections[3].topMarginMm - 15) < 0.5);
+    assert.ok(Math.abs(plan19.sections[3].leftMarginMm - 15) < 0.5);
+
+    // 2. Front-matter guard & bold TOC BAB I exclusion
+    assert.equal(isFrontMatterSectionIndex(plan19, 0), true);
+    assert.equal(isFrontMatterSectionIndex(plan19, 1), true);
+    assert.equal(isFrontMatterSectionIndex(plan19, 2), false);
+    assert.equal(isFrontMatterSectionIndex(plan19, 3), false);
+
+    const sec1Anchors = plan19.paragraphAnchors.filter((a) => a.sectionIndex === 1);
+    assert.ok(
+      sec1Anchors.every((a) => a.isChapterOneHeading !== true),
+      "No paragraph inside lowerRoman DAFTAR ISI (even bold 'BAB I') may mark isChapterOneHeading"
+    );
+    const tblAnchor = plan19.paragraphAnchors.find((a) => a.kind === "tbl");
+    assert.equal(tblAnchor?.headerRowCount, 1, "Table header row <w:tblHeader/> must be extracted");
+    const bab1Anchor = plan19.paragraphAnchors.find(
+      (a) => a.textNorm === "BAB I PENDAHULUAN" && a.sectionIndex === 2
+    );
+    assert.equal(bab1Anchor?.keepNext, true);
+    assert.equal(bab1Anchor?.pageBreakBefore, true);
+
+    // 3. Multi-page sequential front-matter & continuous landscape page numbers
+    const multiPagePlacements = computePageNumberPlacements(plan19, [
+      { sectionIndex: 0, isContinuationOfPreviousPage: false },
+      { sectionIndex: 1, isContinuationOfPreviousPage: false },
+      { sectionIndex: 1, isContinuationOfPreviousPage: true },
+      { sectionIndex: 1, isContinuationOfPreviousPage: true },
+      { sectionIndex: 2, isContinuationOfPreviousPage: false, hasBodyChapterStart: true },
+      { sectionIndex: 2, isContinuationOfPreviousPage: true },
+      { sectionIndex: 3, isContinuationOfPreviousPage: false },
+      { sectionIndex: 3, isContinuationOfPreviousPage: true },
+    ]);
+    assert.deepEqual(
+      multiPagePlacements.map((p) => p.label),
+      ["", "ii", "iii", "iv", "1", "2", "3", "4"],
+      "Front-matter must stay Roman (ii, iii, iv), reset to 1 at BAB I, and continue Arabic across BAB II & Landscape"
+    );
+
+    // 4. Symmetric geometry, full content width (no horizontal shrink), and footer safety margin
+    const portGeom1 = resolveSectionPageGeometry(plan19.sections[2], undefined, "footer");
+    const portGeomCont = resolveSectionPageGeometry(plan19.sections[2], undefined, "footer");
+    assert.deepEqual(portGeom1, portGeomCont, "First and continuation page margins/widths in section must match identically");
+    assert.ok(Math.abs(portGeom1.contentWidthMm - 150) < 0.2, "A4 portrait 3cm margins must keep full 150mm width");
+    assert.ok(portGeom1.effectiveBottomMarginMm - portGeom1.footerBottomOffsetMm >= 7);
+
+    const landGeom = resolveSectionPageGeometry(plan19.sections[3], undefined, "footer");
+    assert.equal(landGeom.orientation, "landscape");
+    assert.ok(Math.abs(landGeom.contentWidthMm - 267) < 0.5, "Landscape 1.5cm margins must keep full ~267mm content width");
+    assert.ok(landGeom.effectiveBottomMarginMm >= landGeom.footerDistanceMm + 8);
+
+    // 5. False chapter break suppression inside front-matter / TOC / SQL blocks
+    assert.equal(
+      shouldForcePageBreakBeforeHeading({
+        textNorm: "BAB I PENDAHULUAN 1",
+        isTocOrLink: true,
+        inFrontMatterSection: true,
+        inTocZone: true,
+        isHeadingOrBold: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldForcePageBreakBeforeHeading({
+        textNorm: "BAB XII PENUTUP",
+        isTocOrLink: false,
+        inFrontMatterSection: true,
+        inTocZone: true,
+        isHeadingOrBold: true,
+      }),
+      false,
+      "Bold TOC BAB heading without link inside DAFTAR ISI must NOT force page break"
+    );
+    assert.equal(
+      shouldForcePageBreakBeforeHeading({
+        textNorm: "BAB II TINJAUAN PUSTAKA",
+        isTocOrLink: false,
+        inFrontMatterSection: false,
+        inTocZone: false,
+        isHeadingOrBold: true,
+      }),
+      true
+    );
+    assert.equal(isMonospaceFontFamily("Consolas, 'Courier New', monospace"), true);
+    assert.equal(isMonospaceFontFamily("Times New Roman"), false);
+
+    // 6. Block-aware pagination: heading keepNext, table row split with repeated thead, figure+caption, continuous TOC flow
+    const packedHeadingWithTable = planPaginatedBlockGroups(
+      [
+        { kind: "paragraph", heightPx: 300, marginTopPx: 0, marginBottomPx: 8 },
+        { kind: "heading", heightPx: 28, marginTopPx: 10, marginBottomPx: 6, keepNext: true },
+        { kind: "heading", heightPx: 24, marginTopPx: 6, marginBottomPx: 6, keepNext: true },
+        {
+          kind: "table",
+          heightPx: 270,
+          marginTopPx: 6,
+          marginBottomPx: 8,
+          tableHeaderHeightPx: 30,
+          tableRowHeightsPx: [40, 40, 40, 40, 40, 40],
+        },
+      ],
+      370
+    );
+    assert.equal(packedHeadingWithTable.length, 2);
+    assert.deepEqual(packedHeadingWithTable[0].items.map((it) => it.blockIndex), [0]);
+    assert.deepEqual(
+      packedHeadingWithTable[1].items.map((it) => it.blockIndex),
+      [1, 2, 3],
+      "Chained H2+H3 headings must move onto page 2 together with table header+rows"
+    );
+
+    const packedSplitTable = planPaginatedBlockGroups(
+      [
+        {
+          kind: "table",
+          heightPx: 270,
+          marginTopPx: 0,
+          marginBottomPx: 0,
+          tableHeaderHeightPx: 30,
+          tableRowHeightsPx: [40, 40, 40, 40, 40, 40],
+        },
+      ],
+      150
+    );
+    assert.equal(packedSplitTable.length, 2, "6-row table must split cleanly across 2 pages by whole row");
+    assert.deepEqual(packedSplitTable[0].items[0], {
+      blockIndex: 0,
+      rowRange: [0, 3],
+      includeTableHeader: true,
+    });
+    assert.deepEqual(packedSplitTable[1].items[0], {
+      blockIndex: 0,
+      rowRange: [3, 6],
+      includeTableHeader: true,
+    });
+
+    const packedFigureCaption = planPaginatedBlockGroups(
+      [
+        { kind: "paragraph", heightPx: 250, marginTopPx: 0, marginBottomPx: 8 },
+        { kind: "figure", heightPx: 120, marginTopPx: 8, marginBottomPx: 6 },
+        { kind: "caption", heightPx: 30, marginTopPx: 4, marginBottomPx: 8, keepWithPrevious: true },
+      ],
+      390
+    );
+    assert.equal(packedFigureCaption.length, 2);
+    assert.deepEqual(packedFigureCaption[0].items.map((it) => it.blockIndex), [0]);
+    assert.deepEqual(
+      packedFigureCaption[1].items.map((it) => it.blockIndex),
+      [1, 2],
+      "Figure and its Gambar caption must move together when caption overflows bottom margin"
+    );
+
+    const tocBlocks = Array.from({ length: 50 }, () => ({
+      kind: "paragraph",
+      heightPx: 18,
+      marginTopPx: 0,
+      marginBottomPx: 0,
+    }));
+    const packedToc = planPaginatedBlockGroups(tocBlocks, 400);
+    assert.equal(packedToc.length, 3, "50 static TOC rows must flow continuously across 3 full pages instead of tiny fragment pages");
+    assert.equal(packedToc[0].items.length, 22);
+    assert.equal(packedToc[1].items.length, 22);
+    assert.equal(packedToc[2].items.length, 6);
+  }
+
+  console.log("Test 20: Rate-limit IP log pruning/cap & AI client AbortSignal guards...");
+  {
+    // 1. ipRequestLog pruning of stale timestamps + 2000-IP hard cap + 45 req/min limit
+    const rateMap = new Map();
+    const t0 = 1_000_000;
+    for (let i = 0; i < 2050; i++) {
+      const res = recordRateLimitAttempt(rateMap, `10.0.${Math.floor(i / 256)}.${i % 256}`, t0 + i, 60_000, 45, 2_000);
+      assert.equal(res.allowed, true);
+    }
+    assert.equal(rateMap.size, 2000, "Tracked IP map must stay capped at MAX_TRACKED_IPS=2000");
+    assert.equal(rateMap.has("10.0.0.0"), false, "Oldest IPs must be evicted when cap is exceeded");
+    assert.equal(rateMap.has("10.0.8.1"), true, "Newest IPs must remain tracked");
+
+    // Advance past 60s window so expired entries are pruned automatically
+    const tAfterWindow = t0 + 120_000;
+    const prunedRes = recordRateLimitAttempt(rateMap, "192.168.1.50", tAfterWindow, 60_000, 45, 2_000);
+    assert.equal(prunedRes.allowed, true);
+    assert.equal(rateMap.size, 1, "All stale IP entries older than windowMs must be pruned cleanly");
+
+    for (let k = 1; k < 45; k++) {
+      assert.equal(recordRateLimitAttempt(rateMap, "192.168.1.50", tAfterWindow + k, 60_000, 45, 2_000).allowed, true);
+    }
+    const blocked = recordRateLimitAttempt(rateMap, "192.168.1.50", tAfterWindow + 45, 60_000, 45, 2_000);
+    assert.equal(blocked.allowed, false, "46th request inside window must be rate-limited");
+    assert.ok(blocked.retryAfterSec >= 1);
+
+    // 2. analyzeDocumentWithAi must exit immediately with zero fetch calls on pre-aborted AbortSignal
+    const abortTestZip = new JSZip();
+    abortTestZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Penelitian ini menguji pembatalan otomatis analisis AI secara deterministik pada browser pengguna.</w:t></w:r></w:p></w:body></w:document>`
+    );
+    const abortBuf = await abortTestZip.generateAsync({ type: "nodebuffer" });
+    const abortBlob = new Blob([abortBuf], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const abortBlocks = await classifyDocxBlocksForAnalysis(abortBlob, FORMAT_PRESETS[0]);
+    assert.ok(abortBlocks.length >= 1);
+
+    const prevFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    let observedSignal = null;
+    try {
+      globalThis.fetch = async (_url, init) => {
+        fetchCalls++;
+        observedSignal = init?.signal ?? null;
+        throw new Error("Should not call fetch when signal is already aborted");
+      };
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preAbortedResult = await analyzeDocumentWithAi(
+        abortBlob,
+        abortBlocks,
+        undefined,
+        undefined,
+        { signal: preAborted.signal }
+      );
+      assert.equal(fetchCalls, 0, "Pre-aborted AbortSignal must not initiate any fetch calls");
+      assert.equal(preAbortedResult.source, "fallback-local");
+
+      // Also verify mid-cooldown abort rejects timer immediately and forwards AbortSignal to fetch
+      const midController = new AbortController();
+      fetchCalls = 0;
+      observedSignal = null;
+      globalThis.fetch = async (_url, init) => {
+        fetchCalls++;
+        observedSignal = init?.signal ?? null;
+        setTimeout(() => midController.abort(), 25);
+        return new Response(
+          JSON.stringify({ error: "Rate limited", isQuotaWall: true }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const startMs = Date.now();
+      const midAbortedResult = await analyzeDocumentWithAi(
+        abortBlob,
+        abortBlocks,
+        undefined,
+        undefined,
+        { signal: midController.signal, cooldownMs: 10_000 }
+      );
+      const elapsedMs = Date.now() - startMs;
+      assert.ok(fetchCalls >= 1, "Expected at least one fetch call before mid-cooldown abort");
+      assert.ok(observedSignal === midController.signal, "fetch must receive the AbortSignal");
+      assert.ok(elapsedMs < 3000, `Mid-cooldown abort must cancel cooldown timer quickly (took ${elapsedMs}ms)`);
+      assert.equal(midAbortedResult.source, "fallback-local");
+    } finally {
+      globalThis.fetch = prevFetch;
     }
   }
 }

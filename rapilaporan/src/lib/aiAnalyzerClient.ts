@@ -531,16 +531,51 @@ async function classifyTransientResponseRetry(
   }
 }
 
+function createAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    throwIfAborted(signal);
+    return Promise.resolve();
+  }
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function postAiAnalyzeWithRetry(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<Response> {
+  throwIfAborted(signal);
   let res = await fetch("/api/ai-analyze", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   let retryAttempt = 0;
   while (retryAttempt < CLIENT_OVERLOAD_RETRY_DELAYS_MS.length) {
+    throwIfAborted(signal);
     const { retryable, isOverload } = await classifyTransientResponseRetry(res);
     if (!retryable) break;
     if (!isOverload && retryAttempt >= 1) break;
@@ -548,11 +583,13 @@ async function postAiAnalyzeWithRetry(
       ? CLIENT_OVERLOAD_RETRY_DELAYS_MS[retryAttempt]
       : CLIENT_TRANSIENT_RETRY_DELAY_MS;
     retryAttempt++;
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    await sleepAbortable(waitMs, signal);
+    throwIfAborted(signal);
     res = await fetch("/api/ai-analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
   return res;
@@ -574,8 +611,10 @@ async function waitForQuotaCooldown(
     phase?: "mapping" | "auditing" | "cooldown";
     message?: string;
   }) => void,
-  customMessagePrefix?: string
+  customMessagePrefix?: string,
+  signal?: AbortSignal
 ): Promise<void> {
+  throwIfAborted(signal);
   const totalSec = Math.max(1, Math.round(cooldownMs / 1000));
   const formatMsg = (sec: number) =>
     customMessagePrefix
@@ -590,13 +629,14 @@ async function waitForQuotaCooldown(
       message: formatMsg(totalSec),
     });
     if (cooldownMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, cooldownMs));
+      await sleepAbortable(cooldownMs, signal);
     }
     return;
   }
 
   const deadline = Date.now() + cooldownMs;
   for (let rem = totalSec; rem > 0; rem--) {
+    throwIfAborted(signal);
     onProgress?.({
       currentBatch,
       totalBatches,
@@ -605,12 +645,12 @@ async function waitForQuotaCooldown(
     });
     const waitSlice = Math.min(1_000, Math.max(0, deadline - Date.now()));
     if (waitSlice > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitSlice));
+      await sleepAbortable(waitSlice, signal);
     }
   }
   const leftover = deadline - Date.now();
   if (leftover > 0) {
-    await new Promise((resolve) => setTimeout(resolve, leftover));
+    await sleepAbortable(leftover, signal);
   }
 }
 
@@ -624,8 +664,12 @@ export async function analyzeDocumentWithAi(
     message?: string;
   }) => void,
   rule?: FormatRule,
-  options?: { cooldownMs?: number }
+  options?: { cooldownMs?: number; signal?: AbortSignal }
 ): Promise<AiDocumentAnalysis> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return makeFallbackAnalysis("Analisis AI dibatalkan", 0, 0);
+  }
   try {
     let bodyEl = classifiedBlocks.find(
       (b) => b.el.localName === "p" && b.el.parentNode
@@ -815,14 +859,23 @@ export async function analyzeDocumentWithAi(
 
         let pass1Res: Response | undefined;
         for (let p1Try = 0; p1Try < 3; p1Try++) {
+          if (signal?.aborted) {
+            return makeFallbackAnalysis("Analisis AI dibatalkan", 0, estimatedLiteBatches);
+          }
           try {
-            pass1Res = await postAiAnalyzeWithRetry({
-              mode: "pass1-map",
-              outline: outlineInputs,
-              ...(activeRules ? { activeRules } : {}),
-              totalParagraphCount: totalDirectParagraphs,
-            });
+            pass1Res = await postAiAnalyzeWithRetry(
+              {
+                mode: "pass1-map",
+                outline: outlineInputs,
+                ...(activeRules ? { activeRules } : {}),
+                totalParagraphCount: totalDirectParagraphs,
+              },
+              signal
+            );
           } catch (err) {
+            if (signal?.aborted) {
+              return makeFallbackAnalysis("Analisis AI dibatalkan", 0, estimatedLiteBatches);
+            }
             const netReason =
               err instanceof Error &&
               (err.name === "TimeoutError" || err.name === "AbortError")
@@ -842,7 +895,8 @@ export async function analyzeDocumentWithAi(
               0,
               estimatedLiteBatches,
               onProgress,
-              "Menunggu jeda kuota AI"
+              "Menunggu jeda kuota AI",
+              signal
             );
             onProgress?.({
               currentBatch: 0,
@@ -860,7 +914,8 @@ export async function analyzeDocumentWithAi(
                 0,
                 estimatedLiteBatches,
                 onProgress,
-                "Server AI padat — menunggu jeda singkat"
+                "Server AI padat — menunggu jeda singkat",
+                signal
               );
               onProgress?.({
                 currentBatch: 0,
@@ -970,21 +1025,24 @@ export async function analyzeDocumentWithAi(
         }
     > => {
       try {
-        const res = await postAiAnalyzeWithRetry({
-          mode: "pass2-audit",
-          paragraphs: batch,
-          ...(documentMap ? { documentMap } : {}),
-          ...(activeRules ? { activeRules } : {}),
-          ...(preferredModelPref && !exhaustedModels.has(preferredModelPref.toLowerCase())
-            ? { preferredModel: preferredModelPref }
-            : {}),
-          ...(typeof preferredKeyIndex === "number"
-            ? { preferredKeyIndex }
-            : {}),
-          ...(exhaustedModels.size > 0
-            ? { exhaustedModels: Array.from(exhaustedModels) }
-            : {}),
-        });
+        const res = await postAiAnalyzeWithRetry(
+          {
+            mode: "pass2-audit",
+            paragraphs: batch,
+            ...(documentMap ? { documentMap } : {}),
+            ...(activeRules ? { activeRules } : {}),
+            ...(preferredModelPref && !exhaustedModels.has(preferredModelPref.toLowerCase())
+              ? { preferredModel: preferredModelPref }
+              : {}),
+            ...(typeof preferredKeyIndex === "number"
+              ? { preferredKeyIndex }
+              : {}),
+            ...(exhaustedModels.size > 0
+              ? { exhaustedModels: Array.from(exhaustedModels) }
+              : {}),
+          },
+          signal
+        );
         if (!res.ok) {
           const meta = await extractHttpErrorMeta(res);
           mergeExhaustedModels(exhaustedModels, meta.exhaustedModels);
@@ -1003,6 +1061,9 @@ export async function analyzeDocumentWithAi(
         mergeExhaustedModels(exhaustedModels, json?.exhaustedModels);
         return { ok: true, json };
       } catch (err) {
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
         const isTimeout =
           err instanceof Error &&
           (err.name === "TimeoutError" || err.name === "AbortError");
@@ -1060,14 +1121,16 @@ export async function analyzeDocumentWithAi(
 
     for (
       let idx = 0;
-      idx < batches.length && !stopRemainingBatches && PASS2_CONCURRENCY >= 1;
+      idx < batches.length &&
+      !stopRemainingBatches &&
+      !signal?.aborted &&
+      PASS2_CONCURRENCY >= 1;
       idx++
     ) {
       if (idx > 0 && !justFinishedCooldown) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, getInterBatchGapMs())
-        );
+        await sleepAbortable(getInterBatchGapMs(), signal);
       }
+      if (signal?.aborted) break;
       justFinishedCooldown = false;
 
       if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
@@ -1133,7 +1196,9 @@ export async function analyzeDocumentWithAi(
             waitQuotaMs,
             idx + 1,
             batches.length,
-            onProgress
+            onProgress,
+            undefined,
+            signal
           );
           exhaustedModels.clear();
           pass2PreferredModel = FAST_FALLBACK_MODEL;
@@ -1166,7 +1231,8 @@ export async function analyzeDocumentWithAi(
             idx + 1,
             batches.length,
             onProgress,
-            "Server AI padat — menunggu jeda singkat"
+            "Server AI padat — menunggu jeda singkat",
+            signal
           );
           justFinishedCooldown = true;
           onProgress?.({
@@ -1217,7 +1283,8 @@ export async function analyzeDocumentWithAi(
     if (
       failedTransientIndices.length > 0 &&
       !hitQuotaWallStop &&
-      !stopRemainingBatches
+      !stopRemainingBatches &&
+      !signal?.aborted
     ) {
       const recoveryDelayMs = Math.min(overloadCooldownMs, 5_000);
       await waitForQuotaCooldown(
@@ -1225,14 +1292,14 @@ export async function analyzeDocumentWithAi(
         failedTransientIndices[0] + 1,
         batches.length,
         onProgress,
-        "Memulihkan batch yang terdampak kepadatan server"
+        "Memulihkan batch yang terdampak kepadatan server",
+        signal
       );
       for (let rIdx = 0; rIdx < failedTransientIndices.length; rIdx++) {
+        if (signal?.aborted) break;
         const failedIdx = failedTransientIndices[rIdx];
         if (rIdx > 0) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, getInterBatchGapMs())
-          );
+          await sleepAbortable(getInterBatchGapMs(), signal);
         }
         const retryResult = await executeBatchRequest(
           batches[failedIdx],
@@ -1256,6 +1323,10 @@ export async function analyzeDocumentWithAi(
           phase: "auditing",
         });
       }
+    }
+
+    if (signal?.aborted) {
+      return makeFallbackAnalysis("Analisis AI dibatalkan", 0, batches.length);
     }
 
     const failedBatchReasons = Array.from(failedBatchReasonsByIdx.values());
@@ -1365,6 +1436,9 @@ export async function analyzeDocumentWithAi(
       source: "ai",
     };
   } catch (err) {
+    if (signal?.aborted) {
+      return makeFallbackAnalysis("Analisis AI dibatalkan", 0, 0);
+    }
     const reason =
       err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")
         ? "Timeout koneksi ke server AI"

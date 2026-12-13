@@ -54,6 +54,8 @@ import { DocxPreview } from "@/components/DocxPreview";
 
 type ResultTab = "audit" | "preview";
 
+const MAX_DOCX_BYTES = 25 * 1024 * 1024;
+
 function getCleanDocxBaseName(fileName: string): string {
   let baseName = fileName.replace(/\.docx$/i, "").trim();
   let previousBaseName: string;
@@ -113,6 +115,32 @@ export default function HomePage() {
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const auditRunIdRef = useRef(0);
+  const fixRunIdRef = useRef(0);
+  const qualityRunIdRef = useRef(0);
+  const templateRunIdRef = useRef(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
+
+  const cancelPendingOperations = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    auditRunIdRef.current += 1;
+    fixRunIdRef.current += 1;
+    qualityRunIdRef.current += 1;
+    templateRunIdRef.current += 1;
+    setFixing(false);
+    setFixingLabel(null);
+    setLoading(false);
+    setQualityLoading(false);
+    setTemplateLoading(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!previewFullscreen && !feedbackOpen) return;
@@ -141,18 +169,22 @@ export default function HomePage() {
   };
 
   const runQualityChecks = async (targetBlob: Blob) => {
+    const runId = ++qualityRunIdRef.current;
     setQualityLoading(true);
     try {
       const [ph, ca] = await Promise.all([
         detectTemplatePlaceholders(targetBlob),
         auditCitationsAndBibliography(targetBlob),
       ]);
+      if (qualityRunIdRef.current !== runId) return;
       setPlaceholders(ph);
       setCitationAudit(ca);
     } catch {
       // Abaikan error analisis kualitas sekunder agar audit utama tetap berjalan
     } finally {
-      setQualityLoading(false);
+      if (qualityRunIdRef.current === runId) {
+        setQualityLoading(false);
+      }
     }
   };
 
@@ -258,28 +290,34 @@ export default function HomePage() {
     targetRule: FormatRule,
     targetMode: ProcessingMode = processingMode
   ) => {
+    const runId = ++auditRunIdRef.current;
     setLoading(true);
     setError(null);
     void runQualityChecks(targetFile);
     try {
       const res = await auditDocx(targetFile, targetRule, { mode: targetMode });
+      if (auditRunIdRef.current !== runId) return;
       setReport(res);
     } catch (err) {
+      if (auditRunIdRef.current !== runId) return;
       setReport(null);
       setError(err instanceof Error ? err.message : "Gagal membaca file .docx.");
     } finally {
-      setLoading(false);
+      if (auditRunIdRef.current === runId) {
+        setLoading(false);
+      }
     }
   };
 
   const handleRuleChange = (nextRule: FormatRule) => {
+    cancelPendingOperations();
     clearFixedPreview();
     setRule(nextRule);
     setTemplateAnalysis((prev) =>
       prev && prev.rule.id === nextRule.id ? { ...prev, rule: nextRule } : prev
     );
     if (file) {
-      runAudit(file, nextRule);
+      void runAudit(file, nextRule);
     }
   };
 
@@ -289,6 +327,12 @@ export default function HomePage() {
       setTemplateError("File template contoh harus berformat .docx (Microsoft Word).");
       return;
     }
+    if (picked.size > MAX_DOCX_BYTES) {
+      setTemplateError("Ukuran file template maksimal 25 MB.");
+      return;
+    }
+    cancelPendingOperations();
+    const templateRunId = templateRunIdRef.current;
     clearFixedPreview();
     setTemplateLoading(true);
     setTemplateError(null);
@@ -296,6 +340,7 @@ export default function HomePage() {
       const analysis = await extractRuleFromTemplate(picked, {
         autoCorrectStructure: autoCorrectTemplate,
       });
+      if (templateRunIdRef.current !== templateRunId) return;
       setTemplateFile(picked);
       setTemplateAnalysis(analysis);
       setRule(analysis.rule);
@@ -303,15 +348,20 @@ export default function HomePage() {
         await runAudit(file, analysis.rule);
       }
     } catch (err) {
+      if (templateRunIdRef.current !== templateRunId) return;
       setTemplateError(
         err instanceof Error ? err.message : "Gagal membaca struktur template .docx."
       );
     } finally {
-      setTemplateLoading(false);
+      if (templateRunIdRef.current === templateRunId) {
+        setTemplateLoading(false);
+      }
     }
   };
 
   const handleToggleAutoCorrectTemplate = async (next: boolean) => {
+    cancelPendingOperations();
+    const templateRunId = templateRunIdRef.current;
     clearFixedPreview();
     setAutoCorrectTemplate(next);
     if (templateFile) {
@@ -321,6 +371,7 @@ export default function HomePage() {
         const extracted = await extractRuleFromTemplate(templateFile, {
           autoCorrectStructure: next,
         });
+        if (templateRunIdRef.current !== templateRunId) return;
         const preservedForeign =
           templateAnalysis?.rule.id === rule.id
             ? rule.italicizeForeignTerms
@@ -338,11 +389,14 @@ export default function HomePage() {
           await runAudit(file, mergedRule);
         }
       } catch (err) {
+        if (templateRunIdRef.current !== templateRunId) return;
         setTemplateError(
           err instanceof Error ? err.message : "Gagal memperbarui analisis template .docx."
         );
       } finally {
-        setTemplateLoading(false);
+        if (templateRunIdRef.current === templateRunId) {
+          setTemplateLoading(false);
+        }
       }
     } else if (ruleSourceTab === "template" && file) {
       await runAudit(file, rule);
@@ -350,6 +404,7 @@ export default function HomePage() {
   };
 
   const handleClearTemplate = () => {
+    cancelPendingOperations();
     clearFixedPreview();
     setTemplateFile(null);
     setTemplateAnalysis(null);
@@ -357,7 +412,7 @@ export default function HomePage() {
     const fallback = FORMAT_PRESETS[0];
     setRule(fallback);
     if (file) {
-      runAudit(file, fallback);
+      void runAudit(file, fallback);
     }
   };
 
@@ -401,10 +456,15 @@ export default function HomePage() {
       setError("Format file harus .docx (Microsoft Word).");
       return;
     }
+    if (picked.size > MAX_DOCX_BYTES) {
+      setError("Ukuran file maksimal 25 MB agar proses di browser tetap stabil.");
+      return;
+    }
+    cancelPendingOperations();
     clearFixedPreview();
     setFile(picked);
     setReport(null);
-    runAudit(picked, rule);
+    void runAudit(picked, rule);
   };
 
   const handleLoadDemoReport = async () => {
@@ -470,6 +530,11 @@ export default function HomePage() {
 
   const handleAutoFix = async () => {
     if (!file) return;
+    aiAbortRef.current?.abort();
+    const abortController = new AbortController();
+    aiAbortRef.current = abortController;
+    const runId = ++fixRunIdRef.current;
+
     clearFixedPreview();
     setFixing(true);
     setFixingLabel(null);
@@ -487,6 +552,9 @@ export default function HomePage() {
       if (processingMode === "ai") {
         setFixingLabel("Menyiapkan teks untuk analisis AI...");
         const blocks = await classifyDocxBlocksForAnalysis(file, rule);
+        if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+          return;
+        }
         const aiAnalysis = await analyzeDocumentWithAi(
           file,
           blocks,
@@ -496,6 +564,9 @@ export default function HomePage() {
             phase?: "mapping" | "auditing" | "cooldown";
             message?: string;
           }) => {
+            if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+              return;
+            }
             if (message) {
               setFixingLabel(message);
             } else if (phase === "mapping" || currentBatch === 0) {
@@ -506,8 +577,12 @@ export default function HomePage() {
               );
             }
           },
-          rule
+          rule,
+          { signal: abortController.signal }
         );
+        if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+          return;
+        }
 
         if (aiAnalysis.source === "ai") {
           setFixingLabel("Menerapkan blueprint AI ke OOXML...");
@@ -531,6 +606,9 @@ export default function HomePage() {
               measuredStats = s;
             },
           });
+          if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+            return;
+          }
           setAiResultStatus({
             source: "ai",
             requestedModel: aiAnalysis.requestedModel,
@@ -552,6 +630,9 @@ export default function HomePage() {
             ...baseAutoCorrect,
             mode: "standard",
           });
+          if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+            return;
+          }
           setAiResultStatus({
             source: "fallback-local",
             batchesCompleted: aiAnalysis.batchesCompleted,
@@ -577,6 +658,9 @@ export default function HomePage() {
           ...baseAutoCorrect,
           mode: "standard",
         });
+        if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+          return;
+        }
       }
 
       setFixedBlob(resultBlob);
@@ -584,14 +668,23 @@ export default function HomePage() {
       setResultTab("preview");
       void runQualityChecks(resultBlob);
     } catch (err) {
+      if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Gagal memproses perbaikan file.");
     } finally {
-      setFixing(false);
-      setFixingLabel(null);
+      if (aiAbortRef.current === abortController) {
+        aiAbortRef.current = null;
+      }
+      if (fixRunIdRef.current === runId) {
+        setFixing(false);
+        setFixingLabel(null);
+      }
     }
   };
 
   const handleReset = () => {
+    cancelPendingOperations();
     clearFixedPreview();
     setFile(null);
     setReport(null);
@@ -695,6 +788,7 @@ export default function HomePage() {
               onAutoCorrectChange={handleToggleAutoCorrectTemplate}
               processingMode={processingMode}
               onProcessingModeChange={(nextMode) => {
+                cancelPendingOperations();
                 clearFixedPreview();
                 setProcessingMode(nextMode);
                 if (file) {
@@ -1023,23 +1117,26 @@ export default function HomePage() {
                       </div>
                     )}
 
-                    <DocxPreview
-                      fixedBlob={fixedBlob ?? file}
-                      originalBlob={fixedBlob ? file : null}
-                      fileName={
-                        fixedBlob && file
-                          ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
-                          : file?.name
-                      }
-                      onOpenFullscreen={() => setPreviewFullscreen(true)}
-                      canEdit={Boolean(fixedBlob ?? file)}
-                      onApplyEdit={handleApplySurgicalEdit}
-                      onUndoEdit={handleUndoEdit}
-                      onRedoEdit={handleRedoEdit}
-                      undoCount={editHistory.length}
-                      redoCount={redoHistory.length}
-                      focusParagraphRequest={focusParagraphRequest}
-                    />
+                    {!previewFullscreen && (
+                      <DocxPreview
+                        fixedBlob={fixedBlob ?? file}
+                        originalBlob={fixedBlob ? file : null}
+                        rule={rule}
+                        fileName={
+                          fixedBlob && file
+                            ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
+                            : file?.name
+                        }
+                        onOpenFullscreen={() => setPreviewFullscreen(true)}
+                        canEdit={Boolean(fixedBlob ?? file)}
+                        onApplyEdit={handleApplySurgicalEdit}
+                        onUndoEdit={handleUndoEdit}
+                        onRedoEdit={handleRedoEdit}
+                        undoCount={editHistory.length}
+                        redoCount={redoHistory.length}
+                        focusParagraphRequest={focusParagraphRequest}
+                      />
+                    )}
 
                     {(placeholders.length > 0 ||
                       (citationAudit &&
@@ -1099,6 +1196,7 @@ export default function HomePage() {
           <DocxPreview
             fixedBlob={fixedBlob ?? file}
             originalBlob={fixedBlob ? file : null}
+            rule={rule}
             fileName={
               fixedBlob
                 ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
