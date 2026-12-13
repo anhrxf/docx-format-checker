@@ -1358,6 +1358,14 @@ export async function extractRuleFromTemplate(
             }
           : undefined;
 
+  const tocListsSelfHeading = blocks.some(
+    (b) =>
+      (b.role === "toc-entry" || b.role === "toc") &&
+      /^\s*DAFTAR\s+ISI\b/i.test(b.text)
+  );
+  const includeTocSelfHeading =
+    tocListsSelfHeading || extractedPageNumbering?.mode === "kampus";
+
   const extractedRule: FormatRule = {
     id: `custom-template-${Date.now()}`,
     name: `Template: ${cleanName}`,
@@ -1379,6 +1387,7 @@ export async function extractRuleFromTemplate(
     ...(hasApaCaptionStyle ? { captionStyle: "apa" as const } : {}),
     hasCoverPage,
     ...(extractedPageNumbering ? { pageNumbering: extractedPageNumbering } : {}),
+    toc: { includeSelfHeading: includeTocSelfHeading },
     headings: {
       h1Pt,
       h2Pt,

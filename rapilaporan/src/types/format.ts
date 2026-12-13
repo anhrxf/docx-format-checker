@@ -78,6 +78,9 @@ export interface FormatRule {
     frontMatterRoman?: boolean;
     restartBodyAtOne?: boolean;
   };
+  toc?: {
+    includeSelfHeading?: boolean;
+  };
   autoCorrectStructure?: boolean;
   italicizeForeignTerms?: boolean;
   toleranceCm?: number;

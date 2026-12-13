@@ -51,6 +51,10 @@ import {
   type CitationAuditResult,
   type PlaceholderFinding,
 } from "@/lib/docxQualityChecks";
+import {
+  decodePresetFromShareToken,
+  upsertSavedCustomPresets,
+} from "@/lib/presetSharing";
 import { generateSampleMessyReportFile } from "@/lib/sampleDocxGenerator";
 import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
@@ -116,6 +120,8 @@ export default function HomePage() {
   const [renumberingCaptions, setRenumberingCaptions] = useState(false);
   const [convertingTocFields, setConvertingTocFields] = useState(false);
   const [tocFieldNotice, setTocFieldNotice] = useState<string | null>(null);
+  const [sharedPresetBanner, setSharedPresetBanner] = useState<FormatRule | null>(null);
+  const [sharedPresetSaved, setSharedPresetSaved] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [placeholders, setPlaceholders] = useState<PlaceholderFinding[]>([]);
   const [citationAudit, setCitationAudit] = useState<CitationAuditResult | null>(null);
@@ -153,6 +159,28 @@ export default function HomePage() {
     setQualityLoading(false);
     setTemplateLoading(false);
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get("preset");
+      if (!token) return;
+
+      params.delete("preset");
+      const nextSearch = params.toString();
+      const cleanedUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", cleanedUrl);
+
+      const decoded = decodePresetFromShareToken(token);
+      if (decoded) {
+        setRule(decoded);
+        setSharedPresetBanner(decoded);
+        setSharedPresetSaved(false);
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -408,6 +436,7 @@ export default function HomePage() {
         await convertStaticListsToWordFields(baseBlob, {
           includeTables: true,
           includeFigures: true,
+          rule,
         });
       if (convertedSections.length > 0) {
         commitHistoryBlobEdit(baseBlob, nextBlob);
@@ -952,6 +981,51 @@ export default function HomePage() {
         </header>
 
         {/* Grid Utama */}
+        {sharedPresetBanner && (
+          <div
+            role="status"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-indigo-50/90 px-4 py-3 text-sm text-indigo-950 shadow-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Sparkles className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
+              <p className="min-w-0">
+                Preset dibagikan:{" "}
+                <strong className="font-semibold">&ldquo;{sharedPresetBanner.name}&rdquo;</strong>{" "}
+                aktif
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {sharedPresetSaved ? (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-800">
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  Tersimpan di Custom
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { saved } = upsertSavedCustomPresets([sharedPresetBanner]);
+                    const target = saved[0] ?? sharedPresetBanner;
+                    setRule(target);
+                    setSharedPresetSaved(true);
+                  }}
+                  className="cursor-pointer rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-800"
+                >
+                  Simpan ke Preset Saya
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSharedPresetBanner(null)}
+                aria-label="Tutup banner preset dibagikan"
+                className="rounded-md p-1 text-indigo-700 hover:bg-indigo-100"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="grid gap-6 lg:grid-cols-12">
           {/* Kolom Kiri: Aturan & Upload */}
           <div className="min-w-0 space-y-5 lg:col-span-5">

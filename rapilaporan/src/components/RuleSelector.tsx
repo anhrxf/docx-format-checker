@@ -9,6 +9,8 @@ import {
   FileUp,
   Sparkles,
   Download,
+  Share2,
+  Upload,
   X,
   Loader2,
   AlertTriangle,
@@ -16,6 +18,18 @@ import {
 } from "lucide-react";
 import { FormatRule, PaperSize, TemplateAnalysisResult } from "@/types/format";
 import { FORMAT_PRESETS } from "@/lib/presets";
+import {
+  CUSTOM_PRESETS_CHANGED_EVENT,
+  CUSTOM_PRESETS_STORAGE_KEY,
+  buildPresetDescription,
+  buildPresetShareUrl,
+  exportPresetsToJson,
+  makePresetSlug,
+  parseImportedPresetsJson,
+  sanitizeImportedFormatRule,
+  upsertSavedCustomPresets,
+  writeSavedCustomPresets,
+} from "@/lib/presetSharing";
 
 interface RuleSelectorProps {
   rule: FormatRule;
@@ -38,33 +52,37 @@ interface RuleSelectorProps {
 const CATEGORIES = ["Semua", "Kampus", "Umum", "Jurnal", "Internasional", "Custom"] as const;
 type Category = (typeof CATEGORIES)[number];
 
-const STORAGE_KEY = "rapilaporan_custom_presets";
 const EMPTY_PRESETS: FormatRule[] = [];
 let cachedRaw: string | null = null;
 let cachedParsed: FormatRule[] = EMPTY_PRESETS;
-const listeners = new Set<() => void>();
 
 function subscribeCustomPresets(cb: () => void) {
-  listeners.add(cb);
-  return () => listeners.delete(cb);
+  if (typeof window === "undefined") return () => {};
+  const handler = () => cb();
+  window.addEventListener("storage", handler);
+  window.addEventListener(CUSTOM_PRESETS_CHANGED_EVENT, handler);
+  return () => {
+    window.removeEventListener("storage", handler);
+    window.removeEventListener(CUSTOM_PRESETS_CHANGED_EVENT, handler);
+  };
 }
 
 function getCustomPresetsSnapshot(): FormatRule[] {
   if (typeof window === "undefined") return EMPTY_PRESETS;
-  const raw = window.localStorage.getItem(STORAGE_KEY);
+  const raw = window.localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY);
   if (raw === cachedRaw) return cachedParsed;
   cachedRaw = raw;
   try {
-    cachedParsed = raw ? (JSON.parse(raw) as FormatRule[]) : EMPTY_PRESETS;
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    cachedParsed = Array.isArray(parsed)
+      ? parsed
+          .map((item) => sanitizeImportedFormatRule(item))
+          .filter((item): item is FormatRule => item !== null)
+      : EMPTY_PRESETS;
   } catch {
     cachedParsed = EMPTY_PRESETS;
   }
   return cachedParsed;
-}
-
-function saveCustomPresets(next: FormatRule[]) {
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  listeners.forEach((l) => l());
 }
 
 type MarginDraft = Record<keyof FormatRule["marginsCm"], string>;
@@ -110,8 +128,14 @@ export function RuleSelector({
   const [category, setCategory] = useState<Category>("Semua");
   const [customName, setCustomName] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [copiedShareKey, setCopiedShareKey] = useState<string | null>(null);
+  const [importFeedback, setImportFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const [templateDragActive, setTemplateDragActive] = useState(false);
   const templateInputRef = useRef<HTMLInputElement>(null);
+  const jsonImportInputRef = useRef<HTMLInputElement>(null);
   const [marginDraft, setMarginDraft] = useState<MarginDraft>(() => toMarginDraft(rule.marginsCm));
   const [fontSizeDraft, setFontSizeDraft] = useState<string>(() => String(rule.fontSizePt));
 
@@ -248,9 +272,9 @@ export function RuleSelector({
       id: `user-${Date.now()}`,
       name,
       badge: "Custom",
-      description: `${baseRule.customPaperTwip?.label ?? baseRule.paper} · ${baseRule.columns} Kolom · ${baseRule.marginsCm.top}-${baseRule.marginsCm.left}-${baseRule.marginsCm.right}-${baseRule.marginsCm.bottom} cm · ${baseRule.fontFamily} ${baseRule.fontSizePt}pt · Spasi ${baseRule.lineSpacing}`,
+      description: buildPresetDescription(baseRule),
     };
-    saveCustomPresets([newPreset, ...savedPresets]);
+    writeSavedCustomPresets([newPreset, ...savedPresets]);
     onChange(newPreset);
     if (overrideName) {
       setSavedNotice(`Tersimpan sebagai preset "${name}" di kategori Custom.`);
@@ -264,8 +288,91 @@ export function RuleSelector({
 
   const handleDeleteCustom = (id: string) => {
     const next = savedPresets.filter((p) => p.id !== id);
-    saveCustomPresets(next);
+    writeSavedCustomPresets(next);
     if (rule.id === id) selectPreset(FORMAT_PRESETS[0]);
+  };
+
+  const handleSharePreset = async (targetRule: FormatRule, shareKey: string) => {
+    if (typeof window === "undefined") return;
+    setImportFeedback(null);
+    try {
+      const shareUrl = buildPresetShareUrl(
+        targetRule,
+        window.location.origin,
+        window.location.pathname
+      );
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+      } else {
+        throw new Error("Clipboard tidak tersedia di browser ini.");
+      }
+      setCopiedShareKey(shareKey);
+      window.setTimeout(() => {
+        setCopiedShareKey((cur) => (cur === shareKey ? null : cur));
+      }, 2500);
+    } catch (err) {
+      setImportFeedback({
+        type: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Gagal menyalin link bagikan preset.",
+      });
+    }
+  };
+
+  const handleExportPresetJson = (targetRules: FormatRule[], fileBaseName: string) => {
+    if (typeof window === "undefined") return;
+    const json = exportPresetsToJson(targetRules);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${makePresetSlug(fileBaseName)}_preset.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportPresetJson = async (picked: File | undefined) => {
+    if (!picked) return;
+    setImportFeedback(null);
+    if (picked.size > 2 * 1024 * 1024) {
+      setImportFeedback({
+        type: "error",
+        message: "Ukuran file JSON preset maksimal 2 MB.",
+      });
+      return;
+    }
+    try {
+      const rawText = await picked.text();
+      const imported = parseImportedPresetsJson(rawText);
+      if (imported.length === 0) {
+        setImportFeedback({
+          type: "error",
+          message:
+            "File JSON tidak valid atau tidak memuat aturan preset RapiLaporan yang sesuai.",
+        });
+        return;
+      }
+      const { addedCount, skippedCount } = upsertSavedCustomPresets(imported);
+      setCategory("Custom");
+      setSourceTab("preset");
+      selectPreset(imported[0]);
+      setImportFeedback({
+        type: "success",
+        message:
+          addedCount > 0
+            ? `${addedCount} preset berhasil diimpor${skippedCount > 0 ? ` (${skippedCount} duplikat dilewati)` : ""}.`
+            : `Preset sudah tersimpan di Custom (diaktifkan).`,
+      });
+    } catch {
+      setImportFeedback({
+        type: "error",
+        message: "Gagal membaca file JSON preset.",
+      });
+    }
   };
 
   const templateRuleActive = Boolean(
@@ -613,28 +720,71 @@ export function RuleSelector({
         </div>
       ) : (
         <>
-          {/* Filter Kategori */}
-          <div className="mb-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Filter kategori preset">
-            {CATEGORIES.map((cat) => {
-              const active = category === cat;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setCategory(cat)}
-                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
-                    active
-                      ? "bg-slate-900 text-white"
-                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                  }`}
-                >
-                  {cat}
-                </button>
-              );
-            })}
+          {/* Filter Kategori & Import JSON */}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter kategori preset">
+              {CATEGORIES.map((cat) => {
+                const active = category === cat;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setCategory(cat)}
+                    className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+                      active
+                        ? "bg-slate-900 text-white"
+                        : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => jsonImportInputRef.current?.click()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              >
+                <Upload className="h-3 w-3" aria-hidden="true" />
+                Import JSON
+              </button>
+              <input
+                ref={jsonImportInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportPresetJson(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+            </div>
           </div>
+
+          {importFeedback && (
+            <div
+              role="status"
+              className={`mb-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+                importFeedback.type === "error"
+                  ? "border-rose-200 bg-rose-50 text-rose-800"
+                  : "border-emerald-200 bg-emerald-50 text-emerald-800"
+              }`}
+            >
+              <span>{importFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setImportFeedback(null)}
+                aria-label="Tutup pesan preset"
+                className="shrink-0 rounded p-0.5 hover:bg-black/5"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           {/* Daftar Preset */}
           <div className="grid max-h-96 gap-2 overflow-y-auto overflow-x-hidden pr-3 [scrollbar-gutter:stable]">
@@ -689,6 +839,41 @@ export function RuleSelector({
                           </span>
                         )}
                       </p>
+                      {isUserSaved && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleSharePreset(preset, preset.id);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800"
+                          >
+                            {copiedShareKey === preset.id ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
+                                <span className="text-emerald-700">Link tersalin</span>
+                              </>
+                            ) : (
+                              <>
+                                <Share2 className="h-3 w-3" aria-hidden="true" />
+                                <span>Bagikan Link</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleExportPresetJson([preset], preset.name);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100"
+                          >
+                            <Download className="h-3 w-3" aria-hidden="true" />
+                            <span>Export JSON</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
@@ -1133,6 +1318,34 @@ export function RuleSelector({
             >
               <BookmarkPlus className="h-3.5 w-3.5" />
               Simpan
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => void handleSharePreset(rule, "manual")}
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800"
+            >
+              {copiedShareKey === "manual" ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                  <span className="text-emerald-700">Link tersalin</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Bagikan Link</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportPresetJson([rule], rule.name)}
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export JSON</span>
             </button>
           </div>
         </div>

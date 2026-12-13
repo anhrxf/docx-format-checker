@@ -66,6 +66,14 @@ const {
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { convertStaticListsToWordFields, detectStaticWordLists, inspectEditableParagraphs, applySurgicalEdit, renumberCaptions, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
+const {
+  buildPresetShareUrl,
+  decodePresetFromShareToken,
+  encodePresetToShareToken,
+  exportPresetsToJson,
+  parseImportedPresetsJson,
+  sanitizeImportedFormatRule,
+} = require(path.join(PROJECT_ROOT, "src/lib/presetSharing.ts"));
 const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
 const {
   extractDocxPaginationPlan,
@@ -8505,6 +8513,154 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.deepEqual(afterLists.fieldSections, ["DAFTAR ISI", "DAFTAR TABEL"]);
     const secondConvert = await convertStaticListsToWordFields(tocFieldBlob);
     assert.deepEqual(secondConvert.convertedSections, [], "Already-converted TOC fields must not be double-wrapped");
+  }
+
+  console.log("Test 24: Phase 4 — Standards-aware TOC self-heading, presetSharing token & JSON export/import validation...");
+  {
+    const kampusPreset = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
+    const apaPreset = FORMAT_PRESETS.find((p) => p.id === "apa-standar");
+    assert.equal(kampusPreset?.toc?.includeSelfHeading, true, "Kampus preset must includeSelfHeading=true");
+    assert.equal(apaPreset?.toc?.includeSelfHeading, false, "APA preset must includeSelfHeading=false");
+
+    // 1. Share token round-trip & invalid token rejection
+    const sharedSourceRule = {
+      ...kampusPreset,
+      name: "Skripsi Teknik Informatika FT-UNM (Klasik)",
+      marginsCm: { top: 4, left: 4, right: 3, bottom: 3 },
+      fontFamily: "Times New Roman",
+      pageNumbering: {
+        ...kampusPreset.pageNumbering,
+        mode: "kampus",
+        position: "chapter-bottom-else-top-right",
+      },
+      toc: { includeSelfHeading: false },
+    };
+    const token = encodePresetToShareToken(sharedSourceRule);
+    assert.ok(token.length > 20 && token.length <= 4096 && /^[A-Za-z0-9_-]+$/.test(token));
+    const shareUrl = buildPresetShareUrl(sharedSourceRule, "https://rapilaporan.local", "/");
+    assert.equal(shareUrl, `https://rapilaporan.local/?preset=${token}`);
+
+    const decoded = decodePresetFromShareToken(token);
+    assert.ok(decoded, "Valid token must decode cleanly");
+    assert.equal(decoded.name, sharedSourceRule.name);
+    assert.deepEqual(decoded.marginsCm, sharedSourceRule.marginsCm);
+    assert.equal(decoded.fontFamily, "Times New Roman");
+    assert.equal(decoded.pageNumbering?.position, "chapter-bottom-else-top-right");
+    assert.equal(decoded.toc?.includeSelfHeading, false);
+
+    assert.equal(decodePresetFromShareToken("not-a-valid-token!!!"), null);
+    assert.equal(decodePresetFromShareToken(""), null);
+    const badMarginToken = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        r: { ...sharedSourceRule, marginsCm: { top: 25, left: 4, right: 3, bottom: 3 } },
+      }),
+      "utf8"
+    )
+      .toString("base64url");
+    assert.equal(decodePresetFromShareToken(badMarginToken), null, "Token with out-of-range margin must return null");
+
+    // 2. JSON export / import (bundle, single object, and invalid/out-of-range rejection)
+    const exportedJson = exportPresetsToJson([sharedSourceRule, apaPreset]);
+    const reimportedBundle = parseImportedPresetsJson(exportedJson);
+    assert.equal(reimportedBundle.length, 2, "Bundle export/import must round-trip 2 valid presets");
+    assert.equal(reimportedBundle[0].pageNumbering?.position, "chapter-bottom-else-top-right");
+    assert.equal(reimportedBundle[1].toc?.includeSelfHeading, false);
+
+    const singleImported = parseImportedPresetsJson(JSON.stringify(sharedSourceRule));
+    assert.equal(singleImported.length, 1, "Single FormatRule JSON object must import cleanly");
+
+    assert.deepEqual(parseImportedPresetsJson("{not valid json"), [], "Malformed JSON must be rejected cleanly");
+    assert.equal(sanitizeImportedFormatRule({ foo: "bar" }), null);
+    const partialRejectBundle = parseImportedPresetsJson(
+      JSON.stringify([
+        sharedSourceRule,
+        { ...sharedSourceRule, name: "Invalid Negative Margin", marginsCm: { top: -1, left: 4, right: 3, bottom: 3 } },
+        { ...sharedSourceRule, name: "Invalid Huge Margin", marginsCm: { top: 4, left: 19, right: 3, bottom: 3 } },
+      ])
+    );
+    assert.equal(partialRejectBundle.length, 1, "Out-of-range margin presets must be rejected during JSON import");
+
+    // 3. Standards-aware TOC self-heading preservation/removal during convertStaticListsToWordFields
+    const makeTocDoc = async () => {
+      const z = new JSZip();
+      z.file(
+        "[Content_Types].xml",
+        `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>`
+      );
+      z.file(
+        "word/styles.xml",
+        `<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="${W_NS}">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>
+</w:styles>`
+      );
+      z.file(
+        "word/document.xml",
+        `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="${W_NS}">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:jc w:val="center"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN ............................................... 1</w:t></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/></w:sectPr></w:pPr><w:r><w:t>DAFTAR TABEL ..................................................... iii</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>DAFTAR TABEL</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Tabel 1. Ringkasan .................................................. 2</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr>
+  </w:body>
+</w:document>`
+      );
+      return new Blob([await z.generateAsync({ type: "nodebuffer" })], {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      });
+    };
+
+    const srcBlob = await makeTocDoc();
+
+    // Kampus: keeps Heading1 + outlineLvl="0" on DAFTAR ISI
+    const { blob: kampusTocBlob } = await convertStaticListsToWordFields(srcBlob, { rule: kampusPreset });
+    const kZip = await JSZip.loadAsync(await kampusTocBlob.arrayBuffer());
+    const kDoc = parser.parseFromString(await kZip.file("word/document.xml").async("text"), "application/xml");
+    const kDaftarIsi = Array.from(kDoc.getElementsByTagNameNS(W_NS, "p")).find(
+      (p) => Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").trim() === "DAFTAR ISI"
+    );
+    const kPPr = directChild(kDaftarIsi, "pPr");
+    assert.equal(attrW(directChild(kPPr, "pStyle"), "val"), "Heading1", "Kampus DAFTAR ISI must keep Heading1");
+    assert.equal(attrW(directChild(kPPr, "outlineLvl"), "val"), "0", "Kampus DAFTAR ISI must keep outlineLvl='0'");
+
+    // APA/International: clears Heading1 + outlineLvl on DAFTAR ISI while preserving visual H1 formatting & DAFTAR TABEL Heading1
+    const { blob: apaTocBlob } = await convertStaticListsToWordFields(srcBlob, { rule: apaPreset });
+    const aZip = await JSZip.loadAsync(await apaTocBlob.arrayBuffer());
+    const aDoc = parser.parseFromString(await aZip.file("word/document.xml").async("text"), "application/xml");
+    const aParas = Array.from(aDoc.getElementsByTagNameNS(W_NS, "p"));
+    const aDaftarIsi = aParas.find(
+      (p) => Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").trim() === "DAFTAR ISI"
+    );
+    const aDaftarIsiPPr = directChild(aDaftarIsi, "pPr");
+    assert.equal(directChild(aDaftarIsiPPr, "pStyle"), null, "APA TOC heading must clear Heading1 so it does not self-list");
+    assert.equal(directChild(aDaftarIsiPPr, "outlineLvl"), null, "APA TOC heading must clear outlineLvl");
+    const aFirstRunRPr = directChild(directChild(aDaftarIsi, "r"), "rPr");
+    assert.ok(directChild(aFirstRunRPr, "b"), "APA TOC heading must preserve explicit bold formatting");
+    assert.ok(Number(attrW(directChild(aFirstRunRPr, "sz"), "val") ?? 0) >= 24, "APA TOC heading must preserve explicit H1 font size");
+
+    const aDaftarTabel = aParas.find(
+      (p) => Array.from(p.getElementsByTagNameNS(W_NS, "t")).map((t) => t.textContent ?? "").join("").trim() === "DAFTAR TABEL"
+    );
+    const aDaftarTabelPPr = directChild(aDaftarTabel, "pPr");
+    assert.equal(attrW(directChild(aDaftarTabelPPr, "pStyle"), "val"), "Heading1", "DAFTAR TABEL must retain Heading1 so it stays listed in TOC");
+    assert.equal(attrW(directChild(aDaftarTabelPPr, "outlineLvl"), "val"), "0", "DAFTAR TABEL must retain outlineLvl='0'");
+
+    const aInstrs = Array.from(aDoc.getElementsByTagNameNS(W_NS, "instrText")).map((n) => n.textContent ?? "");
+    assert.ok(aInstrs.some((s) => s.includes('TOC \\o "1-3" \\h \\z \\u')));
+    const aSectPrs = Array.from(aDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+    assert.equal(aSectPrs.length, 2, "Preserved front-matter sectPr on TOC field");
   }
 }
 

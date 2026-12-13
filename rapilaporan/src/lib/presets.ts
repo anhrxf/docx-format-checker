@@ -43,6 +43,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    toc: { includeSelfHeading: true },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -87,6 +88,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    toc: { includeSelfHeading: true },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -131,6 +133,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    toc: { includeSelfHeading: true },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -175,6 +178,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       frontMatterRoman: true,
       restartBodyAtOne: true,
     },
+    toc: { includeSelfHeading: true },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -217,6 +221,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -261,6 +266,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -302,6 +308,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -343,6 +350,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -384,6 +392,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -424,6 +433,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -465,6 +475,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       mode: "standard",
       position: "bottom-center",
     },
+    toc: { includeSelfHeading: false },
     italicizeForeignTerms: true,
     toleranceCm: 0.15,
   },
@@ -512,6 +523,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       position: "top-right",
       suppressCover: false,
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -553,6 +565,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       position: "top-right",
       suppressCover: false,
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
   {
@@ -594,6 +607,7 @@ export const FORMAT_PRESETS: FormatRule[] = [
       position: "top-right",
       suppressCover: true,
     },
+    toc: { includeSelfHeading: false },
     toleranceCm: 0.15,
   },
 ];

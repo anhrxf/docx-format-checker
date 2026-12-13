@@ -1297,6 +1297,7 @@ export async function renumberCaptions(
 interface WordListSectionCandidate {
   canonicalName: "DAFTAR ISI" | "DAFTAR TABEL" | "DAFTAR GAMBAR";
   instr: string;
+  headingEl: Element;
   entryParagraphs: Element[];
   hasExistingField: boolean;
 }
@@ -1437,6 +1438,7 @@ function collectWordListSections(
       results.push({
         canonicalName: listSpec.canonicalName,
         instr: listSpec.instr,
+        headingEl: el,
         entryParagraphs: candidateParagraphs,
         hasExistingField,
       });
@@ -1484,6 +1486,136 @@ function buildFieldMarkerRun(
   return r;
 }
 
+function applyTocSelfHeadingRule(
+  doc: Document,
+  headingEl: Element,
+  includeSelfHeading: boolean,
+  styleCtx: ResolvedStyleContext | null,
+  rule?: FormatRule
+): void {
+  const pPr = getOrCreateFirstChild(doc, headingEl, "pPr");
+  const curStyleVal = getWAttr(findDirectChild(pPr, "pStyle"), "val") ?? "";
+
+  if (includeSelfHeading) {
+    if (/^heading\s*1$/i.test(curStyleVal) || curStyleVal === "") {
+      const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(ps, "val", "Heading1");
+    }
+    const ol = getOrCreateOrderedChild(doc, pPr, "outlineLvl", PPR_SEQUENCE);
+    setWAttr(ol, "val", "0");
+    sortChildrenBySequence(pPr, PPR_SEQUENCE);
+    return;
+  }
+
+  // Non-Kampus / Internasional: jangan cantumkan "DAFTAR ISI" / "Table of Contents" di dalam TOC sendiri,
+  // namun tetap pertahankan seluruh styling visual H1 secara eksplisit.
+  const sourceStyleId = curStyleVal || "Heading1";
+  const runs = findDirectChildren(headingEl, "r");
+  const firstRunRPr = runs.map((r) => findDirectChild(r, "rPr")).find(Boolean) ?? null;
+  const pRPr = findDirectChild(pPr, "rPr");
+
+  const readFont = (rPrEl: Element | null): string | undefined => {
+    const rf = rPrEl ? findDirectChild(rPrEl, "rFonts") : null;
+    return (
+      (rf ? getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi") : null) ?? undefined
+    );
+  };
+  const readSizeHalfPt = (rPrEl: Element | null): number | undefined => {
+    const sz = rPrEl ? findDirectChild(rPrEl, "sz") : null;
+    const raw = sz ? Number(getWAttr(sz, "val") ?? 0) : 0;
+    return raw > 0 ? raw : undefined;
+  };
+  const readColor = (rPrEl: Element | null): string | undefined => {
+    const col = rPrEl ? findDirectChild(rPrEl, "color") : null;
+    const raw = col ? getWAttr(col, "val") : null;
+    return raw && raw.toLowerCase() !== "auto" ? raw : undefined;
+  };
+  const readBool = (rPrEl: Element | null, tag: "b" | "caps"): boolean | undefined => {
+    const el = rPrEl ? findDirectChild(rPrEl, tag) : null;
+    if (!el) return undefined;
+    const val = (getWAttr(el, "val") ?? "").toLowerCase();
+    return val !== "0" && val !== "false" && val !== "off";
+  };
+
+  const font =
+    readFont(firstRunRPr) ??
+    readFont(pRPr) ??
+    (styleCtx ? resolveStyleProp(styleCtx, sourceStyleId, "font") : undefined) ??
+    rule?.fontFamily ??
+    "Times New Roman";
+
+  const stylePt = styleCtx
+    ? resolveStyleProp(styleCtx, sourceStyleId, "sizePt")
+    : undefined;
+  const sizeHalfPt =
+    readSizeHalfPt(firstRunRPr) ??
+    readSizeHalfPt(pRPr) ??
+    (stylePt !== undefined
+      ? Math.round(stylePt * 2)
+      : Math.round((rule?.headings.h1Pt ?? rule?.fontSizePt ?? 12) * 2));
+
+  const bold =
+    readBool(firstRunRPr, "b") ??
+    readBool(pRPr, "b") ??
+    (styleCtx ? resolveStyleProp(styleCtx, sourceStyleId, "bold") : undefined) ??
+    rule?.headings.h1Bold ??
+    true;
+
+  const color =
+    readColor(firstRunRPr) ??
+    readColor(pRPr) ??
+    (styleCtx ? resolveStyleProp(styleCtx, sourceStyleId, "color") : undefined) ??
+    rule?.headings.h1Color ??
+    "000000";
+
+  const caps =
+    readBool(firstRunRPr, "caps") ??
+    readBool(pRPr, "caps") ??
+    rule?.headings.h1Uppercase;
+
+  if (!findDirectChild(pPr, "jc")) {
+    const styleJc = styleCtx
+      ? resolveStyleProp(styleCtx, sourceStyleId, "jc")
+      : undefined;
+    const resolvedAlign = normalizeParagraphAlign(
+      styleJc ?? (rule?.headings.h1Center ? "center" : "left")
+    );
+    setAlignment(doc, pPr, resolvedAlign);
+  }
+
+  if (!findDirectChild(pPr, "spacing")) {
+    const styleLine = styleCtx
+      ? resolveStyleProp(styleCtx, sourceStyleId, "lineSpacing")
+      : undefined;
+    const styleAfter = styleCtx
+      ? resolveStyleProp(styleCtx, sourceStyleId, "spaceAfterPt")
+      : undefined;
+    const styleBefore = styleCtx
+      ? resolveStyleProp(styleCtx, sourceStyleId, "spaceBeforePt")
+      : undefined;
+    const lineTwip = Math.round((styleLine ?? rule?.lineSpacing ?? 1.5) * 240);
+    const beforeTwip = Math.round((styleBefore ?? 0) * 20);
+    const afterTwip = Math.round(
+      (styleAfter ?? (rule?.spaceAfterPt === 0 ? 0 : 8)) * 20
+    );
+    setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
+  }
+
+  setIndent(doc, pPr, { left: 0, firstLine: 0 });
+  getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
+
+  applyRunFormatting(doc, headingEl, {
+    font,
+    sizeHalfPt,
+    color,
+    bold,
+    ...(caps !== undefined ? { caps } : {}),
+  });
+
+  clearHeadingStyle(pPr);
+  sortChildrenBySequence(pPr, PPR_SEQUENCE);
+}
+
 /**
  * Mengonversi entri statis pada DAFTAR ISI (dan opsional DAFTAR TABEL / DAFTAR GAMBAR)
  * menjadi Word Complex Field (`TOC ...`) lengkap dengan `w:dirty="true"` dan `<w:updateFields w:val="true"/>`,
@@ -1491,7 +1623,7 @@ function buildFieldMarkerRun(
  */
 export async function convertStaticListsToWordFields(
   docxBlob: Blob,
-  options?: { includeTables?: boolean; includeFigures?: boolean }
+  options?: { includeTables?: boolean; includeFigures?: boolean; rule?: FormatRule }
 ): Promise<{ blob: Blob; convertedSections: string[] }> {
   const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
   const docFile = zip.file("word/document.xml");
@@ -1510,16 +1642,40 @@ export async function convertStaticListsToWordFields(
     throw new Error("Struktur <w:body> tidak ditemukan pada word/document.xml.");
   }
 
+  const stylesFile = zip.file("word/styles.xml");
+  const stylesDoc = stylesFile
+    ? parser.parseFromString(await stylesFile.async("text"), "application/xml")
+    : null;
+  const themeFile = zip.file("word/theme/theme1.xml");
+  const themeDoc = themeFile
+    ? parser.parseFromString(await themeFile.async("text"), "application/xml")
+    : null;
+  const styleCtx = stylesDoc ? parseStylesContext(stylesDoc, themeDoc) : null;
+
   const includeTables = options?.includeTables !== false;
   const includeFigures = options?.includeFigures !== false;
+  const rule = options?.rule;
+  const includeSelfHeading =
+    rule?.toc?.includeSelfHeading ??
+    (rule?.badge === "Kampus" || rule?.pageNumbering?.mode === "kampus");
 
-  const candidates = collectWordListSections(body);
+  const candidates = collectWordListSections(body, styleCtx);
   const convertedSections: string[] = [];
 
   for (const cand of candidates) {
     if (cand.hasExistingField) continue;
     if (cand.canonicalName === "DAFTAR TABEL" && !includeTables) continue;
     if (cand.canonicalName === "DAFTAR GAMBAR" && !includeFigures) continue;
+
+    if (cand.canonicalName === "DAFTAR ISI") {
+      applyTocSelfHeadingRule(
+        doc,
+        cand.headingEl,
+        includeSelfHeading,
+        styleCtx,
+        rule
+      );
+    }
 
     const firstP = cand.entryParagraphs[0];
     const lastP = cand.entryParagraphs[cand.entryParagraphs.length - 1];
