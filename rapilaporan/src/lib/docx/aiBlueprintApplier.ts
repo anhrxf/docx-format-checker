@@ -1437,10 +1437,11 @@ export function applyHybridForeignItalicPass(
   aiSpecialRoleMap: WeakMap<Element, AiBlueprintRole> | undefined,
   aiAnalysis: AiDocumentAnalysis | undefined,
   mode: ProcessingMode | "legacy" | undefined
-): number {
+): { count: number; terms: string[] } {
   let count = 0;
+  const termByLower = new Map<string, string>();
   if (!shouldCheckForeignTerms(rule, blocks, aiAnalysis, mode === "legacy" ? undefined : mode)) {
-    return 0;
+    return { count: 0, terms: [] };
   }
   const dominantLang = detectDominantBodyLanguage(blocks, aiAnalysis);
   for (const blk of collectForeignEligibleBlocks(
@@ -1462,8 +1463,15 @@ export function applyHybridForeignItalicPass(
       blk.el,
       blk.pStyleVal,
       styleCtx,
-      finder
+      finder,
+      (term) => {
+        if (termByLower.size >= 40) return;
+        const key = term.toLowerCase();
+        if (!termByLower.has(key)) {
+          termByLower.set(key, term);
+        }
+      }
     );
   }
-  return count;
+  return { count, terms: Array.from(termByLower.values()) };
 }

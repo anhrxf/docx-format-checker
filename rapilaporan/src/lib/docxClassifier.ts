@@ -1553,3 +1553,89 @@ export function classifyDocumentBlocks(
 
   return blocks;
 }
+
+export const STOP_AFTER_BIB_RE =
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|APPENDIX(?:\s+[A-Z0-9]+)?\b|DOKUMENTASI\s*$)/i;
+
+export interface BibEntryParsed {
+  paragraphIndex: number;
+  entrySnippet: string;
+  displayAuthor: string;
+  year: string;
+  sortKey: string;
+  authorKeys: Set<string>;
+}
+
+export function buildQualitySnippet(text: string, maxLen = 110): string {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+export function normalizeBibSortToken(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/^the\s+/i, "")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function parseBibliographyEntry(
+  rawText: string,
+  paragraphIndex: number
+): BibEntryParsed | null {
+  const cleaned = rawText
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\[\d+\]\s*/, "");
+  if (!cleaned || cleaned.length < 10) return null;
+  // Abaikan catatan template di dalam Daftar Pustaka
+  if (/^(?:Catatan\s*:|\[)/i.test(cleaned)) return null;
+
+  const yearMatch =
+    /\(\s*((?:19|20)\d{2}[a-z]?|n\.d\.|t\.t\.)\s*\)/i.exec(cleaned) ??
+    /,\s*((?:19|20)\d{2}[a-z]?)\s*\./.exec(cleaned);
+  if (!yearMatch) return null;
+
+  const year = yearMatch[1].toLowerCase();
+  const authorSection = cleaned
+    .slice(0, yearMatch.index)
+    .replace(/[.,;:\s]+$/, "")
+    .trim();
+  if (!authorSection || !/[A-Za-z]{2,}/.test(authorSection)) return null;
+
+  const firstAuthorSegment = authorSection
+    .split(/\s*(?:&|\bdan\b|\band\b|;)\s*/i)[0]
+    .trim();
+  const commaIdx = firstAuthorSegment.indexOf(",");
+  const hasInvertedComma = commaIdx > 0;
+  const leadingSurnameRaw = hasInvertedComma
+    ? firstAuthorSegment.slice(0, commaIdx).trim()
+    : firstAuthorSegment.replace(/\.$/, "").trim();
+
+  const sortKey = normalizeBibSortToken(leadingSurnameRaw);
+  if (!sortKey) return null;
+
+  const authorKeys = new Set<string>();
+  authorKeys.add(sortKey);
+  const sortWords = sortKey.split(/\s+/).filter(Boolean);
+  if (sortWords.length > 0) {
+    authorKeys.add(sortWords[0]);
+    if (!hasInvertedComma && sortWords.length > 1) {
+      authorKeys.add(sortWords[sortWords.length - 1]);
+    }
+  }
+  const fullAuthorKey = normalizeBibSortToken(firstAuthorSegment);
+  if (fullAuthorKey) authorKeys.add(fullAuthorKey);
+
+  return {
+    paragraphIndex,
+    entrySnippet: buildQualitySnippet(cleaned, 95),
+    displayAuthor: leadingSurnameRaw,
+    year,
+    sortKey,
+    authorKeys,
+  };
+}

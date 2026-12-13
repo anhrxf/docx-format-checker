@@ -50,7 +50,7 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
 };
 
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
-const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, verifyAndConstrainAiBlueprint, verifyAndHealDocxXml } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
+const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, cleanCopyPasteArtifacts, verifyAndConstrainAiBlueprint, verifyAndHealDocxXml } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
@@ -64,7 +64,7 @@ const {
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
-const { inspectEditableParagraphs, applySurgicalEdit } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const { inspectEditableParagraphs, applySurgicalEdit, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const { detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const { generateSampleMessyReportFile } = require(path.join(PROJECT_ROOT, "src/lib/sampleDocxGenerator.ts"));
 const {
@@ -7918,6 +7918,153 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     } finally {
       globalThis.fetch = prevFetch;
     }
+  }
+
+  console.log("Test 21: Phase 1 Quick Wins — sortBibliographyAlphabetically, copy-paste cleaner & appliedItalicTerms...");
+  {
+    // 1. sortBibliographyAlphabetically sorts Kadir, Sommerville, Laudon -> Kadir, Laudon, Sommerville safely
+    const bibZip = new JSZip();
+    bibZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Mengutip (Sommerville, 2016), (Laudon &amp; Laudon, 2018), dan (Kadir, 2014).</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Kadir, A. (2014). Pengenalan Sistem Informasi. Yogyakarta: Andi.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Sommerville, I. (2016). Software Engineering. Boston: Pearson.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Laudon, K. C. (2018). Management Information Systems. New York: Pearson.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Catatan penutup daftar pustaka ber-sectPr.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Lampiran A Data Pendukung</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+    );
+    const bibBlob = new Blob([await bibZip.generateAsync({ type: "nodebuffer" })], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const preSortAudit = await auditCitationsAndBibliography(bibBlob);
+    assert.ok(preSortAudit.alphabeticalIssues.length >= 1, "Unsorted bibliography must report alphabetical issues");
+
+    const { blob: sortedBlob, movedCount } = await sortBibliographyAlphabetically(bibBlob);
+    assert.ok(movedCount >= 2, `Expected movedCount >= 2, got ${movedCount}`);
+
+    const postSortAudit = await auditCitationsAndBibliography(sortedBlob);
+    assert.equal(postSortAudit.alphabeticalIssues.length, 0, "Sorted bibliography must have 0 alphabetical issues");
+
+    const sortedZip = await JSZip.loadAsync(await sortedBlob.arrayBuffer());
+    const sortedDoc = parser.parseFromString(
+      await sortedZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const sortedTexts = Array.from(sortedDoc.getElementsByTagNameNS(W_NS, "p")).map((p) =>
+      Array.from(p.getElementsByTagNameNS(W_NS, "t"))
+        .map((t) => t.textContent ?? "")
+        .join("")
+        .trim()
+    );
+    assert.equal(sortedTexts[2], "DAFTAR PUSTAKA");
+    assert.ok(sortedTexts[3].startsWith("Kadir, A."), `Expected Kadir first, got: ${sortedTexts[3]}`);
+    assert.ok(sortedTexts[4].startsWith("Laudon, K. C."), `Expected Laudon second, got: ${sortedTexts[4]}`);
+    assert.ok(sortedTexts[5].startsWith("Sommerville, I."), `Expected Sommerville third, got: ${sortedTexts[5]}`);
+    assert.ok(sortedTexts[6].includes("sectPr"), "Entry with <w:sectPr> must remain untouched in place");
+    assert.equal(sortedTexts[7], "LAMPIRAN", "Appendix heading must stay intact after bibliography");
+
+    // 2. Copy-paste cleaner + appliedItalicTerms & SQL/0..N protection
+    const pasteZip = new JSZip();
+    pasteZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>
+    <w:p><w:r><w:t>### 1.1 Latar Belakang</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Pengujian fitur **penting** dalam sistem database dan software engineering modern.\u200B\uFEFF</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Spasi\u00A0\u00A0\u00A0ganda pada nilai 0..N tetap bersih.</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>SELECT * FROM users WHERE note = '**literal**' AND range = '0..N';</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+    );
+    const pasteBuf = await pasteZip.generateAsync({ type: "nodebuffer" });
+    const pasteFile = new File([pasteBuf], "paste-clean-test.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // Direct helper assertion + full autoFixDocx stats assertion
+    let statsCaptured = null;
+    const fixedPasteBlob = await autoFixDocx(pasteFile, FORMAT_PRESETS[0], {
+      mode: "standard",
+      onStats: (s) => {
+        statsCaptured = s;
+      },
+    });
+    assert.ok(statsCaptured, "onStats must fire in Standard Mode as well as AI Mode");
+    assert.ok(
+      (statsCaptured.pasteArtifactFixedCount ?? 0) >= 4,
+      `Expected >= 4 cleaned copy-paste artifacts, got ${statsCaptured.pasteArtifactFixedCount}`
+    );
+
+    // Also verify appliedItalicTerms populates (<= 40 unique terms) when EYD foreign italicization runs
+    let eydStats = null;
+    await autoFixDocx(
+      pasteFile,
+      { ...FORMAT_PRESETS[0], italicizeForeignTerms: true },
+      {
+        onStats: (s) => {
+          eydStats = s;
+        },
+      }
+    );
+    assert.ok(
+      eydStats &&
+        Array.isArray(eydStats.appliedItalicTerms) &&
+        eydStats.appliedItalicTerms.length > 0 &&
+        eydStats.appliedItalicTerms.length <= 40,
+      `Expected 1..40 appliedItalicTerms in EYD pass, got ${JSON.stringify(eydStats?.appliedItalicTerms)}`
+    );
+
+    const outZip = await JSZip.loadAsync(await fixedPasteBlob.arrayBuffer());
+    const outDoc = parser.parseFromString(
+      await outZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const outParas = Array.from(outDoc.getElementsByTagNameNS(W_NS, "p"));
+    const paraTexts = outParas.map((p) =>
+      Array.from(p.getElementsByTagNameNS(W_NS, "t"))
+        .map((t) => t.textContent ?? "")
+        .join("")
+    );
+
+    const headingCleaned = paraTexts.find((t) => t.includes("1.1 Latar Belakang"));
+    assert.equal(headingCleaned?.trim(), "1.1 Latar Belakang", "Leading '### ' prefix must be stripped cleanly");
+
+    const boldProsePara = outParas[paraTexts.findIndex((t) => t.includes("penting"))];
+    assert.ok(boldProsePara, "Target paragraph with converted 'penting' must exist");
+    const boldProseText = Array.from(boldProsePara.getElementsByTagNameNS(W_NS, "t"))
+      .map((t) => t.textContent ?? "")
+      .join("");
+    assert.equal(boldProseText.includes("**"), false, "Raw ** markers must be removed in prose");
+    assert.equal(boldProseText.includes("\u200B") || boldProseText.includes("\uFEFF"), false, "Zero-width chars must be stripped");
+    const hasRealBoldRun = Array.from(boldProsePara.getElementsByTagNameNS(W_NS, "r")).some((r) => {
+      const t = Array.from(r.getElementsByTagNameNS(W_NS, "t")).map((n) => n.textContent ?? "").join("");
+      const rPr = directChild(r, "rPr");
+      return t.includes("penting") && rPr && directChild(rPr, "b") !== null;
+    });
+    assert.equal(hasRealBoldRun, true, "Converted **penting** run must have real <w:b/> formatting");
+
+    const nbspText = paraTexts.find((t) => t.includes("0..N"));
+    assert.ok(nbspText?.includes("Spasi ganda pada nilai 0..N"), `Expected collapsed NBSP and intact '0..N', got: ${nbspText}`);
+
+    const sqlText = paraTexts.find((t) => t.includes("SELECT * FROM users"));
+    assert.equal(
+      sqlText,
+      "SELECT * FROM users WHERE note = '**literal**' AND range = '0..N';",
+      "SQL/monospace code block must stay 100% untouched including SELECT * and '**literal**' and 0..N"
+    );
+    assert.equal(typeof cleanCopyPasteArtifacts, "function");
   }
 }
 

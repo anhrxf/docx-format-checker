@@ -21,6 +21,8 @@ interface QualityDiagnosticsCardProps {
   citationAudit: CitationAuditResult | null;
   loading?: boolean;
   onJumpToParagraph?: (paragraphIndex: number) => void;
+  onSortBibliography?: () => Promise<void> | void;
+  sortingBibliography?: boolean;
 }
 
 const PLACEHOLDER_CATEGORY_LABEL: Record<
@@ -37,6 +39,8 @@ export function QualityDiagnosticsCard({
   citationAudit,
   loading = false,
   onJumpToParagraph,
+  onSortBibliography,
+  sortingBibliography = false,
 }: QualityDiagnosticsCardProps) {
   const [openPlaceholder, setOpenPlaceholder] = useState(true);
   const [openCitation, setOpenCitation] = useState(true);
@@ -258,9 +262,28 @@ export function QualityDiagnosticsCard({
 
                     {citationAudit.alphabeticalIssues.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="text-xs font-semibold text-slate-800">
-                          Urutan Daftar Pustaka belum alfabetis A–Z ({citationAudit.alphabeticalIssues.length})
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-slate-800">
+                            Urutan Daftar Pustaka belum alfabetis A–Z ({citationAudit.alphabeticalIssues.length})
+                          </p>
+                          {onSortBibliography && (
+                            <button
+                              type="button"
+                              disabled={sortingBibliography}
+                              onClick={onSortBibliography}
+                              className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-900 transition hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                            >
+                              {sortingBibliography ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                  Mengurutkan...
+                                </>
+                              ) : (
+                                "Urutkan A–Z Otomatis"
+                              )}
+                            </button>
+                          )}
+                        </div>
                         <ul className="space-y-1.5">
                           {citationAudit.alphabeticalIssues.map((item, idx) => (
                             <li

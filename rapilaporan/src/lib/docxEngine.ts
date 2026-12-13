@@ -42,7 +42,10 @@ import {
   verifyAndConstrainAiBlueprint,
   type PromotedTypoWarning,
 } from "./docx/aiBlueprintApplier";
-import { healPdfLayoutArtifacts } from "./docx/pdfArtifactHealer";
+import {
+  cleanCopyPasteArtifacts,
+  healPdfLayoutArtifacts,
+} from "./docx/pdfArtifactHealer";
 import {
   auditDocx,
   classifyDocxBlocksForAnalysis,
@@ -52,6 +55,7 @@ import { formatParagraphBlocksPass } from "./docx/paragraphFormatter";
 export {
   auditDocx,
   classifyDocxBlocksForAnalysis,
+  cleanCopyPasteArtifacts,
   getBodyChildren,
   getEffectiveRunProps,
   hasAbstractNoIndent,
@@ -187,6 +191,10 @@ export async function autoFixDocx(
     );
   }
 
+  const pasteArtifactFixedCount = autoCorrect
+    ? cleanCopyPasteArtifacts(doc, blocks, styleCtx)
+    : 0;
+
   const formatResult = formatParagraphBlocksPass({
     doc,
     stylesDoc,
@@ -207,7 +215,7 @@ export async function autoFixDocx(
     promotedTypoWarningsByEl,
   });
 
-  const aiForeignItalicCount = applyHybridForeignItalicPass(
+  const foreignItalicRes = applyHybridForeignItalicPass(
     doc,
     rule,
     styleCtx,
@@ -218,6 +226,7 @@ export async function autoFixDocx(
     options?.aiAnalysis,
     options?.mode
   );
+  const aiForeignItalicCount = foreignItalicRes.count;
 
   const font = rule.fontFamily;
   const pnHalfPt = Math.round(rule.fontSizePt * 2);
@@ -324,11 +333,13 @@ export async function autoFixDocx(
     numberingFixCount: formatResult.aiNumberingFixCount,
     typoFixedCount: formatResult.aiTypoFixedCount,
     foreignItalicCount: aiForeignItalicCount,
+    pasteArtifactFixedCount,
     appliedStructureCount: aiHeadingStructureCount,
     appliedPageBreakCount: formatResult.aiPageBreakCount,
     appliedPatchCount:
       formatResult.aiNumberingFixCount + formatResult.aiTypoFixedCount,
     appliedItalicCount: aiForeignItalicCount,
+    appliedItalicTerms: foreignItalicRes.terms,
     appliedPatches: formatResult.appliedPatchesList,
     remainingEditorialWarnings,
   });

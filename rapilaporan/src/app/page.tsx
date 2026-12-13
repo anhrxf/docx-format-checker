@@ -37,6 +37,7 @@ import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfEx
 import {
   applySurgicalEdit,
   inspectEditableParagraphs,
+  sortBibliographyAlphabetically,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import {
@@ -48,7 +49,10 @@ import {
 import { generateSampleMessyReportFile } from "@/lib/sampleDocxGenerator";
 import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
-import { AuditResultCard } from "@/components/AuditResultCard";
+import {
+  AuditResultCard,
+  BeforeAfterSummaryBanner,
+} from "@/components/AuditResultCard";
 import { QualityDiagnosticsCard } from "@/components/QualityDiagnosticsCard";
 import { DocxPreview } from "@/components/DocxPreview";
 
@@ -101,6 +105,9 @@ export default function HomePage() {
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
   const [fixedDone, setFixedDone] = useState(false);
+  const [afterReport, setAfterReport] = useState<AuditReport | null>(null);
+  const [lastAutoFixStats, setLastAutoFixStats] = useState<AutoFixStats | null>(null);
+  const [sortingBibliography, setSortingBibliography] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [placeholders, setPlaceholders] = useState<PlaceholderFinding[]>([]);
   const [citationAudit, setCitationAudit] = useState<CitationAuditResult | null>(null);
@@ -116,6 +123,7 @@ export default function HomePage() {
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const auditRunIdRef = useRef(0);
+  const afterAuditRunIdRef = useRef(0);
   const fixRunIdRef = useRef(0);
   const qualityRunIdRef = useRef(0);
   const templateRunIdRef = useRef(0);
@@ -125,6 +133,7 @@ export default function HomePage() {
     aiAbortRef.current?.abort();
     aiAbortRef.current = null;
     auditRunIdRef.current += 1;
+    afterAuditRunIdRef.current += 1;
     fixRunIdRef.current += 1;
     qualityRunIdRef.current += 1;
     templateRunIdRef.current += 1;
@@ -156,6 +165,9 @@ export default function HomePage() {
 
   const clearFixedPreview = () => {
     setFixedBlob(null);
+    setAfterReport(null);
+    setLastAutoFixStats(null);
+    setSortingBibliography(false);
     setEditHistory([]);
     setRedoHistory([]);
     setFixedDone(false);
@@ -166,6 +178,24 @@ export default function HomePage() {
     setPdfProgress(null);
     setResultTab("audit");
     setPreviewFullscreen(false);
+  };
+
+  const refreshAfterAudit = async (targetBlob: Blob, activeFile: File) => {
+    const runId = ++afterAuditRunIdRef.current;
+    try {
+      const auditedFile = new File([targetBlob], activeFile.name, {
+        type:
+          activeFile.type ||
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      });
+      const nextAfter = await auditDocx(auditedFile, rule, {
+        mode: processingMode,
+      });
+      if (afterAuditRunIdRef.current !== runId) return;
+      setAfterReport(nextAfter);
+    } catch {
+      // Abaikan kegagalan audit ulang sekunder
+    }
   };
 
   const runQualityChecks = async (targetBlob: Blob) => {
@@ -196,6 +226,9 @@ export default function HomePage() {
     setRedoHistory([]);
     setFixedBlob(nextBlob);
     void runQualityChecks(nextBlob);
+    if (file && fixedBlob) {
+      void refreshAfterAudit(nextBlob, file);
+    }
   };
 
   const handleApplyEditorialWarningAction = async (
@@ -273,6 +306,9 @@ export default function HomePage() {
     setRedoHistory((prev) => [...prev.slice(-14), currentBlob]);
     setFixedBlob(previousBlob);
     void runQualityChecks(previousBlob);
+    if (file && fixedBlob) {
+      void refreshAfterAudit(previousBlob, file);
+    }
   };
 
   const handleRedoEdit = () => {
@@ -283,6 +319,36 @@ export default function HomePage() {
     setEditHistory((prev) => [...prev.slice(-14), currentBlob]);
     setFixedBlob(nextBlob);
     void runQualityChecks(nextBlob);
+    if (file && fixedBlob) {
+      void refreshAfterAudit(nextBlob, file);
+    }
+  };
+
+  const handleSortBibliography = async () => {
+    const baseBlob = fixedBlob ?? file;
+    if (!baseBlob || !file || sortingBibliography) return;
+    setSortingBibliography(true);
+    setError(null);
+    try {
+      const { blob: nextBlob, movedCount } =
+        await sortBibliographyAlphabetically(baseBlob);
+      if (movedCount > 0) {
+        setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
+        setRedoHistory([]);
+        setFixedBlob(nextBlob);
+        setFixedDone(true);
+        void runQualityChecks(nextBlob);
+        void refreshAfterAudit(nextBlob, file);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Gagal mengurutkan Daftar Pustaka A–Z."
+      );
+    } finally {
+      setSortingBibliography(false);
+    }
   };
 
   const runAudit = async (
@@ -549,6 +615,7 @@ export default function HomePage() {
         : {};
 
       let resultBlob: Blob;
+      let capturedStats: AutoFixStats | null = null;
       if (processingMode === "ai") {
         setFixingLabel("Menyiapkan teks untuk analisis AI...");
         const blocks = await classifyDocxBlocksForAnalysis(file, rule);
@@ -609,6 +676,7 @@ export default function HomePage() {
           if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
             return;
           }
+          capturedStats = measuredStats;
           setAiResultStatus({
             source: "ai",
             requestedModel: aiAnalysis.requestedModel,
@@ -626,19 +694,24 @@ export default function HomePage() {
           });
         } else {
           setFixingLabel("Memproses dengan Mode Standar...");
+          let standardStats: AutoFixStats | null = null;
           resultBlob = await autoFixDocx(file, rule, {
             ...baseAutoCorrect,
             mode: "standard",
+            onStats: (s) => {
+              standardStats = s;
+            },
           });
           if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
             return;
           }
+          capturedStats = standardStats;
           setAiResultStatus({
             source: "fallback-local",
             batchesCompleted: aiAnalysis.batchesCompleted,
             batchesTotal: aiAnalysis.batchesTotal,
             fallbackReason: aiAnalysis.fallbackReason,
-            stats: {
+            stats: standardStats ?? {
               mode: "standard",
               headingStructureCount: 0,
               pageBreakCount: 0,
@@ -654,15 +727,40 @@ export default function HomePage() {
         }
       } else {
         setFixingLabel("Merapikan format standar...");
+        let standardStats: AutoFixStats | null = null;
         resultBlob = await autoFixDocx(file, rule, {
           ...baseAutoCorrect,
           mode: "standard",
+          onStats: (s) => {
+            standardStats = s;
+          },
         });
         if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
           return;
         }
+        capturedStats = standardStats;
       }
 
+      let nextAfterReport: AuditReport | null = null;
+      try {
+        const afterFile = new File([resultBlob], file.name, {
+          type:
+            file.type ||
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        });
+        const audited = await auditDocx(afterFile, rule, {
+          mode: processingMode,
+        });
+        if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+          return;
+        }
+        nextAfterReport = audited;
+      } catch {
+        nextAfterReport = null;
+      }
+
+      setAfterReport(nextAfterReport);
+      setLastAutoFixStats(capturedStats);
       setFixedBlob(resultBlob);
       setFixedDone(true);
       setResultTab("preview");
@@ -1015,6 +1113,8 @@ export default function HomePage() {
                   <div className="space-y-4">
                     <AuditResultCard
                       report={report}
+                      afterReport={afterReport}
+                      autoFixStats={lastAutoFixStats}
                       fixing={fixing}
                       fixingLabel={fixingLabel}
                       fixedDone={fixedDone}
@@ -1039,10 +1139,19 @@ export default function HomePage() {
                       citationAudit={citationAudit}
                       loading={qualityLoading}
                       onJumpToParagraph={handleJumpToParagraph}
+                      onSortBibliography={handleSortBibliography}
+                      sortingBibliography={sortingBibliography}
                     />
                   </div>
                 ) : (
                   <div className="space-y-3">
+                    {fixedBlob && afterReport && (
+                      <BeforeAfterSummaryBanner
+                        beforeReport={report}
+                        afterReport={afterReport}
+                        stats={lastAutoFixStats}
+                      />
+                    )}
                     {fixedBlob && (
                       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                         <div className="flex flex-wrap items-center gap-2">
@@ -1149,6 +1258,8 @@ export default function HomePage() {
                         citationAudit={citationAudit}
                         loading={qualityLoading}
                         onJumpToParagraph={handleJumpToParagraph}
+                        onSortBibliography={handleSortBibliography}
+                        sortingBibliography={sortingBibliography}
                       />
                     )}
                   </div>

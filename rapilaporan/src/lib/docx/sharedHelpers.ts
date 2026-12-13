@@ -832,10 +832,12 @@ export interface AutoFixStats {
   numberingFixCount: number;
   typoFixedCount: number;
   foreignItalicCount: number;
+  pasteArtifactFixedCount?: number;
   appliedStructureCount?: number;
   appliedPageBreakCount?: number;
   appliedPatchCount?: number;
   appliedItalicCount?: number;
+  appliedItalicTerms?: string[];
   appliedPatches?: Array<AiTextPatch & { index: number }>;
   remainingEditorialWarnings?: AiEditorialWarning[];
 }

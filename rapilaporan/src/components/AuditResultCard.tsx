@@ -14,6 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { AuditReport } from "@/types/format";
+import type { AutoFixStats } from "@/lib/docxEngine";
 import type {
   AiEditorialCategory,
   AiEditorialWarning,
@@ -43,6 +44,8 @@ const EDITORIAL_CATEGORY_META: Record<
 
 interface AuditResultCardProps {
   report: AuditReport;
+  afterReport?: AuditReport | null;
+  autoFixStats?: AutoFixStats | null;
   fixing: boolean;
   fixingLabel?: string | null;
   fixedDone: boolean;
@@ -57,8 +60,179 @@ interface AuditResultCardProps {
   onApplyEditorialWarningAction?: (warning: AiEditorialWarning) => Promise<void> | void;
 }
 
+export function BeforeAfterSummaryBanner({
+  beforeReport,
+  afterReport,
+  stats,
+}: {
+  beforeReport: AuditReport;
+  afterReport: AuditReport | null;
+  stats?: AutoFixStats | null;
+}) {
+  const [changelogOpen, setChangelogOpen] = useState(false);
+
+  if (!afterReport) return null;
+
+  const afterIssueIds = new Set(afterReport.issues.map((issue) => issue.id));
+  const resolvedIssues = beforeReport.issues.filter(
+    (issue) => !afterIssueIds.has(issue.id)
+  );
+  const scoreDelta = afterReport.score - beforeReport.score;
+
+  const appliedChanges: string[] = [];
+  if (stats?.headingStructureCount) {
+    appliedChanges.push(`${stats.headingStructureCount} heading/struktur`);
+  }
+  if (stats?.pageBreakCount) {
+    appliedChanges.push(`${stats.pageBreakCount} page-break`);
+  }
+  if (stats?.numberingFixCount) {
+    appliedChanges.push(`${stats.numberingFixCount} perbaikan penomoran`);
+  }
+  if (stats?.typoFixedCount) {
+    appliedChanges.push(`${stats.typoFixedCount} typo diperbaiki`);
+  }
+  if (stats?.pasteArtifactFixedCount) {
+    appliedChanges.push(
+      `${stats.pasteArtifactFixedCount} artefak salin-tempel dibersihkan`
+    );
+  }
+  if (stats?.foreignItalicCount) {
+    appliedChanges.push(`${stats.foreignItalicCount} istilah asing dimiringkan`);
+  }
+
+  return (
+    <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-2.5 text-xs text-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <CheckCircle2
+            className="h-4 w-4 shrink-0 text-emerald-700"
+            aria-hidden="true"
+          />
+          <span className="font-semibold text-slate-900">
+            Skor Format: {beforeReport.score}% → {afterReport.score}%
+          </span>
+          {scoreDelta > 0 && (
+            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+              +{scoreDelta}%
+            </span>
+          )}
+          <span className="text-[11px] text-slate-600">
+            ({beforeReport.passedChecks}/{beforeReport.totalChecks} →{" "}
+            {afterReport.passedChecks}/{afterReport.totalChecks} kriteria)
+          </span>
+        </div>
+
+        <button
+          type="button"
+          aria-expanded={changelogOpen}
+          onClick={() => setChangelogOpen((prev) => !prev)}
+          className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+        >
+          Rincian Perubahan
+          {changelogOpen ? (
+            <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </button>
+      </div>
+
+      {changelogOpen && (
+        <div className="mt-2.5 space-y-2.5 border-t border-emerald-200/80 pt-2.5 text-xs">
+          <div>
+            <p className="font-semibold text-slate-900">
+              Kriteria Audit Terselesaikan ({resolvedIssues.length})
+            </p>
+            {resolvedIssues.length > 0 ? (
+              <ul className="mt-1 space-y-1">
+                {resolvedIssues.map((issue) => (
+                  <li
+                    key={issue.id}
+                    className="flex items-start gap-1.5 text-slate-700"
+                  >
+                    <CheckCircle2
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                    <span>{issue.title}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-0.5 text-[11px] text-slate-600">
+                {afterReport.issues.length === 0
+                  ? "Semua kriteria format sudah terpenuhi."
+                  : "Kriteria struktural diterapkan sesuai aturan yang dipilih."}
+              </p>
+            )}
+          </div>
+
+          {appliedChanges.length > 0 && (
+            <div>
+              <p className="font-semibold text-slate-900">Perubahan Terapan</p>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                {appliedChanges.map((item) => (
+                  <span
+                    key={item}
+                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                  >
+                    {item}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {stats?.appliedPatches && stats.appliedPatches.length > 0 && (
+            <div>
+              <p className="font-semibold text-slate-900">
+                Perbaikan Teks &amp; Typo ({stats.appliedPatches.length})
+              </p>
+              <ul className="mt-1 space-y-1">
+                {stats.appliedPatches.slice(0, 15).map((patch, idx) => (
+                  <li
+                    key={`${patch.index}-${idx}`}
+                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                  >
+                    <span className="text-rose-700 line-through">{patch.find}</span>{" "}
+                    →{" "}
+                    <span className="font-semibold text-emerald-800">
+                      {patch.replace}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {stats?.appliedItalicTerms && stats.appliedItalicTerms.length > 0 && (
+            <div>
+              <p className="font-semibold text-slate-900">
+                Istilah Asing Dimiringkan ({stats.appliedItalicTerms.length})
+              </p>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {stats.appliedItalicTerms.map((term) => (
+                  <span
+                    key={term}
+                    className="rounded bg-white px-2 py-0.5 text-[11px] italic text-slate-700 ring-1 ring-slate-200"
+                  >
+                    {term}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AuditResultCard({
   report,
+  afterReport = null,
+  autoFixStats = null,
   fixing,
   fixingLabel,
   fixedDone,
@@ -223,9 +397,16 @@ export function AuditResultCard({
         )}
 
         {fixedDone && (
-          <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
-            <Download className="h-4 w-4 shrink-0" />
-            Hasil perapihan siap ditinjau di tab Preview Dokumen dan diunduh.
+          <div className="mt-3 space-y-2.5">
+            <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800">
+              <Download className="h-4 w-4 shrink-0" />
+              Hasil perapihan siap ditinjau di tab Preview Dokumen dan diunduh.
+            </div>
+            <BeforeAfterSummaryBanner
+              beforeReport={report}
+              afterReport={afterReport}
+              stats={autoFixStats}
+            />
           </div>
         )}
       </div>

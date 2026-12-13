@@ -1,6 +1,12 @@
 import JSZip from "jszip";
 import type { FormatRule } from "@/types/format";
 import {
+  BIB_HEADING_RE,
+  STOP_AFTER_BIB_RE,
+  parseBibliographyEntry,
+  type BibEntryParsed,
+} from "./docxClassifier";
+import {
   M_NS,
   PPR_SEQUENCE,
   W_NS,
@@ -551,4 +557,152 @@ export async function applySurgicalEdit(
     compression: "DEFLATE",
     compressionOptions: { level: 6 },
   });
+}
+
+/**
+ * Mengurutkan paragraf entri Daftar Pustaka secara alfabetis (A–Z) berdasarkan `sortKey`
+ * pada masing-masing segmen kontigu entri yang valid di `<w:body>`, tanpa menyentuh heading,
+ * sub-label kategori, tabel, lampiran, atau paragraf yang memuat `<w:sectPr>`.
+ */
+export async function sortBibliographyAlphabetically(
+  docxBlob: Blob
+): Promise<{ blob: Blob; movedCount: number }> {
+  const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
+  const docFile = zip.file("word/document.xml");
+  if (!docFile) {
+    return { blob: docxBlob, movedCount: 0 };
+  }
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(
+    await docFile.async("text"),
+    "application/xml"
+  );
+  if (doc.getElementsByTagName("parsererror").length > 0) {
+    return { blob: docxBlob, movedCount: 0 };
+  }
+
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) {
+    return { blob: docxBlob, movedCount: 0 };
+  }
+
+  const directChildren = Array.from(body.childNodes).filter(
+    (node): node is Element => node.nodeType === 1
+  );
+
+  let inBibSection = false;
+  let movedCount = 0;
+  let pIdx = 0;
+  let currentRun: Array<{ el: Element; parsed: BibEntryParsed }> = [];
+
+  const flushRun = () => {
+    if (currentRun.length >= 2) {
+      const indexed = currentRun.map((item, origIdx) => ({ ...item, origIdx }));
+      const sorted = [...indexed].sort(
+        (a, b) =>
+          a.parsed.sortKey.localeCompare(b.parsed.sortKey, "en") ||
+          a.origIdx - b.origIdx
+      );
+      let runMoved = 0;
+      for (let i = 0; i < indexed.length; i++) {
+        if (sorted[i].el !== indexed[i].el) {
+          runMoved++;
+        }
+      }
+      if (runMoved > 0) {
+        movedCount += runMoved;
+        const markers = indexed.map((entry) => {
+          const marker = doc.createElementNS(W_NS, "w:p");
+          body.insertBefore(marker, entry.el);
+          return marker;
+        });
+        for (let i = 0; i < sorted.length; i++) {
+          body.insertBefore(sorted[i].el, markers[i]);
+          body.removeChild(markers[i]);
+        }
+      }
+    }
+    currentRun = [];
+  };
+
+  for (const child of directChildren) {
+    if (child.localName !== "p") {
+      if (inBibSection) {
+        flushRun();
+      }
+      continue;
+    }
+
+    const rawText = extractVisibleEditableText(child);
+    const txt = rawText.replace(/\s+/g, " ").trim();
+
+    if (!inBibSection) {
+      if (BIB_HEADING_RE.test(txt)) {
+        inBibSection = true;
+      }
+      pIdx++;
+      continue;
+    }
+
+    if (STOP_AFTER_BIB_RE.test(txt)) {
+      flushRun();
+      break;
+    }
+
+    if (getParagraphLockFlags(child).hasSectPr) {
+      flushRun();
+      pIdx++;
+      continue;
+    }
+
+    if (!txt) {
+      pIdx++;
+      continue;
+    }
+
+    const pPr = findDirectChild(child, "pPr");
+    const pStyleVal =
+      getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+    if (/^heading\s*[1-6]$/i.test(pStyleVal) || BIB_HEADING_RE.test(txt)) {
+      flushRun();
+      pIdx++;
+      continue;
+    }
+
+    const parsed = parseBibliographyEntry(txt, pIdx);
+    pIdx++;
+    if (parsed) {
+      currentRun.push({ el: child, parsed });
+    } else {
+      flushRun();
+    }
+  }
+
+  flushRun();
+
+  if (movedCount === 0) {
+    return { blob: docxBlob, movedCount: 0 };
+  }
+
+  const serializer = new XMLSerializer();
+  zip.file("word/document.xml", serializer.serializeToString(doc), {
+    createFolders: false,
+  });
+
+  for (const name of Object.keys(zip.files)) {
+    if (zip.files[name].dir || name.endsWith("/")) {
+      delete zip.files[name];
+    }
+  }
+
+  const outBlob = await zip.generateAsync({
+    type: "blob",
+    mimeType:
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+
+  return { blob: outBlob, movedCount };
 }

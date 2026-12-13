@@ -1,9 +1,35 @@
 import { type FormatRule } from "@/types/format";
-import { ResolvedStyleContext, W_NS, findDirectChild, findDirectChildren, getParagraphText, getParagraphVisibleRuns, getRunText, getWAttr, hasParagraphDrawing, mergeParagraphInto, removeDirectChildren } from "../ooxml";
-import { ClassifiedBlock } from "../docxClassifier";
+import {
+  RPR_SEQUENCE,
+  ResolvedStyleContext,
+  W_NS,
+  ensureXmlSpacePreserve,
+  extractParagraphRunTextMap,
+  findDirectChild,
+  findDirectChildren,
+  getOrCreateFirstChild,
+  getOrCreateOrderedChild,
+  getParagraphText,
+  getParagraphVisibleRuns,
+  getRunText,
+  getWAttr,
+  hasParagraphDrawing,
+  hasParagraphMath,
+  isHyperlinkRun,
+  mergeParagraphInto,
+  removeDirectChildren,
+  removeWAttr,
+} from "../ooxml";
+import {
+  ClassifiedBlock,
+  MONOSPACE_FONT_RE,
+  getParagraphDominantMonospaceFont,
+  isStandaloneCodeOrSqlText,
+} from "../docxClassifier";
 import {
   getClassifiedBlocks,
   getBodyChildren,
+  hasTextboxContent,
 } from "./sharedHelpers";
 import {
   getRowCellTexts,
@@ -327,4 +353,302 @@ export function healPdfLayoutArtifacts(
   for (const tbl of removedTables) {
     if (tbl.parentNode === body) body.removeChild(tbl);
   }
+}
+
+const SKIPPED_PASTE_CLEAN_ROLES = new Set([
+  "code",
+  "equation",
+  "cover",
+  "toc",
+  "toc-entry",
+  "toc-heading",
+  "media",
+  "hidden-anchor",
+  "pdf-page-artifact",
+  "empty",
+  "protected-empty",
+]);
+
+function isProtectedPasteCleanRun(r: Element): boolean {
+  if (isHyperlinkRun(r)) return true;
+  if (
+    findDirectChild(r, "instrText") ||
+    findDirectChild(r, "delInstrText") ||
+    findDirectChild(r, "fldChar")
+  ) {
+    return true;
+  }
+  const rPr = findDirectChild(r, "rPr");
+  const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
+  const ascii = getWAttr(rf, "ascii") ?? getWAttr(rf, "hAnsi") ?? "";
+  return Boolean(
+    ascii && (MONOSPACE_FONT_RE.test(ascii) || /^cambria math$/i.test(ascii))
+  );
+}
+
+function enableBoldOnRun(doc: Document, r: Element): void {
+  const rPr = getOrCreateFirstChild(doc, r, "rPr");
+  const bEl = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+  removeWAttr(bEl, "val");
+  const bCsEl = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+  removeWAttr(bCsEl, "val");
+}
+
+function runHasMeaningfulContent(r: Element): boolean {
+  for (let i = 0; i < r.childNodes.length; i++) {
+    const child = r.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const ln = (child as Element).localName;
+    if (ln === "rPr") continue;
+    if (ln === "t") {
+      if ((child.textContent ?? "").length > 0) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Membersihkan artefak salin-tempel (tebal Markdown `**teks**`, awalan heading `#`..`#### `,
+ * spasi non-breaking berulang `\u00A0{2,}`, dan karakter lebar-nol `\u200B`/`\uFEFF`)
+ * secara deterministik di luar blok kode/SQL, rumus math, link, tabel, Cover, dan Daftar Isi.
+ */
+export function cleanCopyPasteArtifacts(
+  doc: Document,
+  blocks: ClassifiedBlock[],
+  styleCtx: ResolvedStyleContext
+): number {
+  let fixedCount = 0;
+
+  for (const blk of blocks) {
+    const p = blk.el;
+    if (p.localName !== "p") continue;
+    if (SKIPPED_PASTE_CLEAN_ROLES.has(blk.role)) continue;
+    if (hasParagraphMath(p) || hasParagraphDrawing(p) || hasTextboxContent(p)) {
+      continue;
+    }
+    const pPr = findDirectChild(p, "pPr");
+    if (getParagraphDominantMonospaceFont(p, pPr, blk.pStyleVal, styleCtx) !== null) {
+      continue;
+    }
+    if (isStandaloneCodeOrSqlText(blk.text)) {
+      continue;
+    }
+
+    let paraModified = false;
+
+    // 1. Bersihkan zero-width (\u200B, \uFEFF) dan NBSP berulang (\u00A0{2,})
+    for (const run of getParagraphVisibleRuns(p)) {
+      if (isProtectedPasteCleanRun(run)) continue;
+      for (const child of Array.from(run.childNodes)) {
+        if (child.nodeType !== 1) continue;
+        const el = child as Element;
+        if (el.namespaceURI !== W_NS || el.localName !== "t") continue;
+        const raw = el.textContent ?? "";
+        const zwCount = (raw.match(/[\u200B\uFEFF]+/g) ?? []).length;
+        const nbspCount = (raw.match(/\u00A0{2,}/g) ?? []).length;
+        if (zwCount === 0 && nbspCount === 0) continue;
+        const nextVal = raw
+          .replace(/[\u200B\uFEFF]+/g, "")
+          .replace(/\u00A0{2,}/g, " ");
+        if (nextVal !== raw) {
+          el.textContent = nextVal;
+          ensureXmlSpacePreserve(el);
+          fixedCount += zwCount + nbspCount;
+          paraModified = true;
+        }
+      }
+    }
+
+    // 2. Hapus awalan heading Markdown literal `^#{1,4}\s+` pada awal paragraf/heading
+    const leadingTextEls: Array<{ run: Element; tEl: Element; text: string }> = [];
+    let leadingRaw = "";
+    let hitBoundary = false;
+    for (const run of getParagraphVisibleRuns(p)) {
+      if (hitBoundary || isProtectedPasteCleanRun(run)) break;
+      for (let i = 0; i < run.childNodes.length; i++) {
+        const ch = run.childNodes[i];
+        if (ch.nodeType !== 1) continue;
+        const el = ch as Element;
+        if (el.namespaceURI !== W_NS) continue;
+        if (el.localName === "rPr") continue;
+        if (el.localName === "t") {
+          const val = el.textContent ?? "";
+          leadingTextEls.push({ run, tEl: el, text: val });
+          leadingRaw += val;
+          if (leadingRaw.length >= 24) {
+            hitBoundary = true;
+            break;
+          }
+        } else {
+          hitBoundary = true;
+          break;
+        }
+      }
+    }
+
+    const mdHeadingMatch = /^(\s*#{1,4}\s+)/.exec(leadingRaw);
+    if (mdHeadingMatch) {
+      let remainingToStrip = mdHeadingMatch[1].length;
+      for (const entry of leadingTextEls) {
+        if (remainingToStrip <= 0) break;
+        const cur = entry.tEl.textContent ?? "";
+        if (cur.length <= remainingToStrip) {
+          remainingToStrip -= cur.length;
+          entry.tEl.textContent = "";
+          if (!runHasMeaningfulContent(entry.run) && entry.run.parentNode) {
+            entry.run.parentNode.removeChild(entry.run);
+          }
+        } else {
+          entry.tEl.textContent = cur.slice(remainingToStrip);
+          ensureXmlSpacePreserve(entry.tEl);
+          remainingToStrip = 0;
+        }
+      }
+      fixedCount++;
+      paraModified = true;
+    }
+
+    // 3. Konversi marker **teks** (minimal 2 karakter, non-greedy) menjadi run <w:b/> asli
+    const { fullText, chunks } = extractParagraphRunTextMap(p, blk.pStyleVal, styleCtx);
+    if (fullText.includes("**")) {
+      for (const c of chunks) {
+        if (c.mutable && isProtectedPasteCleanRun(c.run)) {
+          c.mutable = false;
+        }
+      }
+
+      const boldMatches: Array<{ start: number; end: number }> = [];
+      const mdBoldRe = /\*\*([^\s*][^*\n]*?[^\s*])\*\*/g;
+      let bm: RegExpExecArray | null;
+      while ((bm = mdBoldRe.exec(fullText)) !== null) {
+        const mStart = bm.index;
+        const mEnd = mStart + bm[0].length;
+        const inner = bm[1];
+        if (inner.trim().length < 2) continue;
+        const touching = chunks.filter((c) => c.end > mStart && c.start < mEnd);
+        if (
+          touching.length > 0 &&
+          touching.every((c) => c.tEl !== null && c.mutable)
+        ) {
+          boldMatches.push({ start: mStart, end: mEnd });
+        }
+      }
+
+      if (boldMatches.length > 0) {
+        const chunksByRun = new Map<Element, typeof chunks>();
+        const affectedRuns = new Set<Element>();
+        for (const c of chunks) {
+          if (!c.tEl) continue;
+          const arr = chunksByRun.get(c.run) ?? [];
+          arr.push(c);
+          chunksByRun.set(c.run, arr);
+          if (!c.mutable) continue;
+          if (boldMatches.some((m) => c.end > m.start && c.start < m.end)) {
+            affectedRuns.add(c.run);
+          }
+        }
+
+        for (const run of affectedRuns) {
+          const parent = run.parentNode;
+          if (!parent) continue;
+          const origRPr = findDirectChild(run, "rPr");
+          const runChunks = chunksByRun.get(run) ?? [];
+          const chunkByT = new Map<Element, (typeof chunks)[number]>();
+          for (const c of runChunks) {
+            if (c.tEl) chunkByT.set(c.tEl, c);
+          }
+
+          const newRuns: Element[] = [];
+          const buildShell = () => {
+            const nr = doc.createElementNS(W_NS, "w:r");
+            if (origRPr) nr.appendChild(origRPr.cloneNode(true));
+            return nr;
+          };
+
+          for (const child of Array.from(run.childNodes)) {
+            if (child.nodeType === 1 && (child as Element).localName === "rPr") {
+              continue;
+            }
+            if (
+              child.nodeType === 1 &&
+              (child as Element).namespaceURI === W_NS &&
+              (child as Element).localName === "t"
+            ) {
+              const tEl = child as Element;
+              const c = chunkByT.get(tEl);
+              if (!c || !c.mutable || !c.text) {
+                const shell = buildShell();
+                const nt = doc.createElementNS(W_NS, "w:t");
+                nt.textContent = tEl.textContent ?? "";
+                ensureXmlSpacePreserve(nt);
+                shell.appendChild(nt);
+                newRuns.push(shell);
+                continue;
+              }
+
+              const cuts = new Set<number>([0, c.text.length]);
+              for (const m of boldMatches) {
+                for (const boundary of [m.start, m.start + 2, m.end - 2, m.end]) {
+                  if (boundary > c.start && boundary < c.end) {
+                    cuts.add(boundary - c.start);
+                  }
+                }
+              }
+              const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+              for (let ci = 0; ci < sortedCuts.length - 1; ci++) {
+                const a = sortedCuts[ci];
+                const b = sortedCuts[ci + 1];
+                if (b <= a) continue;
+                const gA = c.start + a;
+                const gB = c.start + b;
+
+                const isOpenOrCloseMarker = boldMatches.some(
+                  (m) =>
+                    (gA >= m.start && gB <= m.start + 2) ||
+                    (gA >= m.end - 2 && gB <= m.end)
+                );
+                if (isOpenOrCloseMarker) continue;
+
+                const sliceText = c.text.slice(a, b);
+                if (!sliceText) continue;
+                const isInsideBold = boldMatches.some(
+                  (m) => gA >= m.start + 2 && gB <= m.end - 2
+                );
+
+                const shell = buildShell();
+                const nt = doc.createElementNS(W_NS, "w:t");
+                nt.textContent = sliceText;
+                ensureXmlSpacePreserve(nt);
+                shell.appendChild(nt);
+                if (isInsideBold && sliceText.trim().length > 0) {
+                  enableBoldOnRun(doc, shell);
+                }
+                newRuns.push(shell);
+              }
+            } else {
+              const shell = buildShell();
+              shell.appendChild(child.cloneNode(true));
+              newRuns.push(shell);
+            }
+          }
+
+          for (const nr of newRuns) {
+            parent.insertBefore(nr, run);
+          }
+          parent.removeChild(run);
+        }
+
+        fixedCount += boldMatches.length;
+        paraModified = true;
+      }
+    }
+
+    if (paraModified) {
+      blk.text = getParagraphText(p);
+    }
+  }
+
+  return fixedCount;
 }

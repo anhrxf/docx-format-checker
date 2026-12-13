@@ -1341,7 +1341,8 @@ export function applyItalicSpansToParagraph(
   p: Element,
   pStyleVal: string,
   styleCtx: ResolvedStyleContext,
-  findSpansFn: (text: string) => TextSpanRange[]
+  findSpansFn: (text: string) => TextSpanRange[],
+  onAppliedTerm?: (term: string) => void
 ): number {
   const { fullText, chunks } = extractParagraphRunTextMap(p, pStyleVal, styleCtx);
   if (!fullText.trim()) return 0;
@@ -1472,6 +1473,13 @@ export function applyItalicSpansToParagraph(
       parent.insertBefore(nr, run);
     }
     parent.removeChild(run);
+  }
+
+  if (onAppliedTerm) {
+    for (const sp of pendingSpans) {
+      const term = fullText.slice(sp.start, sp.end).replace(/\s+/g, " ").trim();
+      if (term) onAppliedTerm(term);
+    }
   }
 
   return pendingSpans.length;

@@ -1,5 +1,12 @@
 import JSZip from "jszip";
-import { BIB_HEADING_RE } from "./docxClassifier";
+import {
+  BIB_HEADING_RE,
+  STOP_AFTER_BIB_RE,
+  buildQualitySnippet,
+  normalizeBibSortToken,
+  parseBibliographyEntry,
+  type BibEntryParsed,
+} from "./docxClassifier";
 import { inspectEditableParagraphs } from "./docxSurgicalEditor";
 import {
   W_NS,
@@ -62,11 +69,6 @@ const DUMMY_TOKEN_PATTERNS: RegExp[] = [
   /<JUDUL[^>]*>/gi,
 ];
 
-function buildSnippet(text: string, maxLen = 110): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
-}
-
 function collectPlaceholderMatchesForText(
   text: string,
   paragraphIndex: number | null,
@@ -78,7 +80,7 @@ function collectPlaceholderMatchesForText(
 
   const found: PlaceholderFinding[] = [];
   const seenKey = new Set<string>();
-  const snippet = buildSnippet(trimmed);
+  const snippet = buildQualitySnippet(trimmed);
 
   const pushFinding = (
     category: PlaceholderFinding["category"],
@@ -108,7 +110,7 @@ function collectPlaceholderMatchesForText(
   }
 
   if (/^Catatan\s*:/i.test(trimmed)) {
-    pushFinding("template-note", buildSnippet(trimmed, 70));
+    pushFinding("template-note", buildQualitySnippet(trimmed, 70));
   } else {
     const noteMatch = TEMPLATE_NOTE_BODY_RE.exec(trimmed);
     if (noteMatch) {
@@ -183,9 +185,6 @@ export async function detectTemplatePlaceholders(
   return findings;
 }
 
-const STOP_AFTER_BIB_RE =
-  /^(?:BAB\s+[IVXLCDM0-9]+\b|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|APPENDIX(?:\s+[A-Z0-9]+)?\b|DOKUMENTASI\s*$)/i;
-
 const FRONT_MATTER_ZONE_START_RE =
   /^(?:LEMBAR\s+(?:PENGESAHAN|PERSETUJUAN)|HALAMAN\s+(?:PENGESAHAN|PERSETUJUAN)|KATA\s+PENGANTAR|UCAPAN\s+TERIMA\s+KASIH|SURAT\s+PERNYATAAN|DAFTAR\s+ISI|DAFTAR\s+TABEL|DAFTAR\s+GAMBAR|DAFTAR\s+LAMPIRAN|TABLE\s+OF\s+CONTENTS)\s*:?\s*$/i;
 
@@ -197,85 +196,6 @@ const NON_AUTHOR_PREFIX_RE =
 
 const MONTH_OR_NON_AUTHOR_TOKEN_RE =
   /^(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|january|february|march|may|june|july|august|october|december|tabel|table|gambar|figure|bab|lampiran|appendix|tahun|halaman|pasal|ayat|persamaan|equation)$/i;
-
-interface BibEntryParsed {
-  paragraphIndex: number;
-  entrySnippet: string;
-  displayAuthor: string;
-  year: string;
-  sortKey: string;
-  authorKeys: Set<string>;
-}
-
-function normalizeSortToken(raw: string): string {
-  return raw
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/^the\s+/i, "")
-    .replace(/[^a-z0-9\s-]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function parseBibliographyEntry(
-  rawText: string,
-  paragraphIndex: number
-): BibEntryParsed | null {
-  const cleaned = rawText
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^\[\d+\]\s*/, "");
-  if (!cleaned || cleaned.length < 10) return null;
-  // Abaikan catatan template di dalam Daftar Pustaka
-  if (/^(?:Catatan\s*:|\[)/i.test(cleaned)) return null;
-
-  const yearMatch =
-    /\(\s*((?:19|20)\d{2}[a-z]?|n\.d\.|t\.t\.)\s*\)/i.exec(cleaned) ??
-    /,\s*((?:19|20)\d{2}[a-z]?)\s*\./.exec(cleaned);
-  if (!yearMatch) return null;
-
-  const year = yearMatch[1].toLowerCase();
-  const authorSection = cleaned
-    .slice(0, yearMatch.index)
-    .replace(/[.,;:\s]+$/, "")
-    .trim();
-  if (!authorSection || !/[A-Za-z]{2,}/.test(authorSection)) return null;
-
-  // Pisahkan penulis pertama bila terdapat beberapa penulis
-  const firstAuthorSegment = authorSection
-    .split(/\s*(?:&|\bdan\b|\band\b|;)\s*/i)[0]
-    .trim();
-  const commaIdx = firstAuthorSegment.indexOf(",");
-  const hasInvertedComma = commaIdx > 0;
-  const leadingSurnameRaw = hasInvertedComma
-    ? firstAuthorSegment.slice(0, commaIdx).trim()
-    : firstAuthorSegment.replace(/\.$/, "").trim();
-
-  const sortKey = normalizeSortToken(leadingSurnameRaw);
-  if (!sortKey) return null;
-
-  const authorKeys = new Set<string>();
-  authorKeys.add(sortKey);
-  const sortWords = sortKey.split(/\s+/).filter(Boolean);
-  if (sortWords.length > 0) {
-    authorKeys.add(sortWords[0]);
-    if (!hasInvertedComma && sortWords.length > 1) {
-      authorKeys.add(sortWords[sortWords.length - 1]);
-    }
-  }
-  const fullAuthorKey = normalizeSortToken(firstAuthorSegment);
-  if (fullAuthorKey) authorKeys.add(fullAuthorKey);
-
-  return {
-    paragraphIndex,
-    entrySnippet: buildSnippet(cleaned, 95),
-    displayAuthor: leadingSurnameRaw,
-    year,
-    sortKey,
-    authorKeys,
-  };
-}
 
 function parseCitationAuthorKeys(authorRaw: string): {
   displayAuthor: string;
@@ -293,7 +213,7 @@ function parseCitationAuthorKeys(authorRaw: string): {
   segment = parts[0].replace(/,.*$/, "").trim();
   if (!segment || MONTH_OR_NON_AUTHOR_TOKEN_RE.test(segment)) return null;
 
-  const norm = normalizeSortToken(segment);
+  const norm = normalizeBibSortToken(segment);
   if (!norm) return null;
 
   const keys = new Set<string>([norm]);
