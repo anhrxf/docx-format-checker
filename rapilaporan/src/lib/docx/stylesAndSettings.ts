@@ -1,0 +1,679 @@
+import JSZip from "jszip";
+import { type FormatRule } from "@/types/format";
+import { PPR_SEQUENCE, RPR_SEQUENCE, SECTPR_SEQUENCE, SETTINGS_SEQUENCE, STYLE_SEQUENCE, W_NS, applyRunFormatting, clearHeadingStyle, clearThemeColorAttrs, clearThemeFontAttrs, cmToTwip, findDirectChild, findDirectChildren, getActiveNumPrInfo, getOrCreateFirstChild, getOrCreateOrderedChild, getParagraphText, getParagraphVisibleRuns, getWAttr, hasParagraphDrawing, hasParagraphMath, preserveAllWhitespaceInDoc, removeDirectChildren, removeWAttr, setAlignment, setIndent, setSpacing, setWAttr, sortChildrenBySequence } from "../ooxml";
+import {
+  CT_NS,
+  RELS_NS,
+  BIB_HEADING_RE,
+  hasTextboxContent,
+  hasH3Italic,
+  hasApaCaption,
+  getContentWidthTwip,
+  syncTocRightTabStops,
+  resolvePageNumberingMode,
+  type ProcessingMode,
+} from "./sharedHelpers";
+
+export function syncStylesXml(
+  stylesDoc: Document,
+  rule: FormatRule,
+  autoCorrect = true,
+  headingStylesWithNumPr: ReadonlySet<string> = new Set()
+): void {
+  const font = rule.fontFamily;
+  const bodyHalfPt = Math.round(rule.fontSizePt * 2);
+  const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
+  const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
+  const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
+  const h4HalfPt = Math.round((rule.headings.h4Pt ?? rule.headings.h3Pt) * 2);
+  const lineTwip = Math.round(rule.lineSpacing * 240);
+  const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
+  const firstLineTwip = cmToTwip(rule.firstLineIndentCm);
+  const isCustomTemplate = Boolean(
+    rule.id.startsWith("custom-template-") ||
+      rule.badge === "Dari Template" ||
+      rule.id === "custom"
+  );
+  const isH3Italic = hasH3Italic(rule);
+  const isApaCap = hasApaCaption(rule);
+  const isApaHierarchy = rule.id === "apa-standar" || isApaCap;
+  const apaIndentTwip = cmToTwip(rule.firstLineIndentCm || 1.27);
+
+  // 1. Bersihkan docDefaults dari font/warna tema bawaan Word
+  let docDefaults = stylesDoc.getElementsByTagNameNS(W_NS, "docDefaults")[0] ?? null;
+  if (!docDefaults) {
+    const root = stylesDoc.getElementsByTagNameNS(W_NS, "styles")[0];
+    if (root) {
+      docDefaults = stylesDoc.createElementNS(W_NS, "w:docDefaults");
+      root.insertBefore(docDefaults, root.firstChild);
+    }
+  }
+  if (docDefaults) {
+    let rPrDef = findDirectChild(docDefaults, "rPrDefault");
+    if (!rPrDef) {
+      rPrDef = stylesDoc.createElementNS(W_NS, "w:rPrDefault");
+      const pPrDefault = findDirectChild(docDefaults, "pPrDefault");
+      if (pPrDefault) docDefaults.insertBefore(rPrDef, pPrDefault);
+      else docDefaults.appendChild(rPrDef);
+    }
+    const defRPr = rPrDef
+      ? getOrCreateOrderedChild(stylesDoc, rPrDef, "rPr", RPR_SEQUENCE)
+      : null;
+    if (defRPr) {
+      const rFonts = getOrCreateOrderedChild(stylesDoc, defRPr, "rFonts", RPR_SEQUENCE);
+      clearThemeFontAttrs(rFonts);
+      setWAttr(rFonts, "ascii", font);
+      setWAttr(rFonts, "hAnsi", font);
+      setWAttr(rFonts, "cs", font);
+      setWAttr(rFonts, "eastAsia", font);
+
+      const sz = getOrCreateOrderedChild(stylesDoc, defRPr, "sz", RPR_SEQUENCE);
+      setWAttr(sz, "val", String(bodyHalfPt));
+      const szCs = getOrCreateOrderedChild(stylesDoc, defRPr, "szCs", RPR_SEQUENCE);
+      setWAttr(szCs, "val", String(bodyHalfPt));
+      sortChildrenBySequence(defRPr, RPR_SEQUENCE);
+    }
+  }
+
+  // 2. Pastikan style Normal, Heading1..Heading4, dan Caption ada dan tersinkron sesuai urutan CT_Style
+  const stylesRoot = stylesDoc.getElementsByTagNameNS(W_NS, "styles")[0];
+  const existingIds = new Set<string>();
+  const existingStyles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+  for (let i = 0; i < existingStyles.length; i++) {
+    const sid = getWAttr(existingStyles[i], "styleId");
+    if (sid) existingIds.add(sid);
+  }
+  const reqStyleIds = [
+    "Normal",
+    "Heading1",
+    "Heading2",
+    "Heading3",
+    "Heading4",
+    "ListParagraph",
+    ...(isApaHierarchy ? ["Heading5"] : []),
+    "Caption",
+  ];
+  if (stylesRoot && autoCorrect) {
+    for (const reqId of reqStyleIds) {
+      if (!existingIds.has(reqId)) {
+        const st = stylesDoc.createElementNS(W_NS, "w:style");
+        setWAttr(st, "type", "paragraph");
+        setWAttr(st, "styleId", reqId);
+        const nm = stylesDoc.createElementNS(W_NS, "w:name");
+        setWAttr(
+          nm,
+          "val",
+          reqId === "Normal"
+            ? "Normal"
+            : reqId === "Caption"
+            ? "caption"
+            : `heading ${reqId.slice(-1)}`
+        );
+        st.appendChild(nm);
+        if (reqId !== "Normal") {
+          const bo = stylesDoc.createElementNS(W_NS, "w:basedOn");
+          setWAttr(bo, "val", "Normal");
+          st.appendChild(bo);
+          const nx = stylesDoc.createElementNS(W_NS, "w:next");
+          setWAttr(nx, "val", "Normal");
+          st.appendChild(nx);
+        }
+        stylesRoot.appendChild(st);
+      }
+    }
+  }
+
+  const styles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+  for (let i = 0; i < styles.length; i++) {
+    const st = styles[i];
+    const styleId = getWAttr(st, "styleId");
+    const styleType = getWAttr(st, "type");
+    if (styleType === "table") {
+      if (autoCorrect) {
+        const tblPPr = findDirectChild(st, "pPr");
+        if (tblPPr) {
+          setIndent(stylesDoc, tblPPr, { left: 0, firstLine: 0 });
+          sortChildrenBySequence(tblPPr, PPR_SEQUENCE);
+          sortChildrenBySequence(st, STYLE_SEQUENCE);
+        }
+      }
+      continue;
+    }
+    if (styleId === "FootnoteText" || styleId === "FootnoteTextChar") {
+      if (autoCorrect) {
+        const fnRPr = getOrCreateOrderedChild(stylesDoc, st, "rPr", STYLE_SEQUENCE);
+        const fnFonts = getOrCreateOrderedChild(stylesDoc, fnRPr, "rFonts", RPR_SEQUENCE);
+        clearThemeFontAttrs(fnFonts);
+        setWAttr(fnFonts, "ascii", font);
+        setWAttr(fnFonts, "hAnsi", font);
+        setWAttr(fnFonts, "cs", font);
+        setWAttr(fnFonts, "eastAsia", font);
+        const fnColor = getOrCreateOrderedChild(stylesDoc, fnRPr, "color", RPR_SEQUENCE);
+        clearThemeColorAttrs(fnColor);
+        setWAttr(fnColor, "val", "000000");
+        sortChildrenBySequence(fnRPr, RPR_SEQUENCE);
+        sortChildrenBySequence(st, STYLE_SEQUENCE);
+      }
+      continue;
+    }
+    if (styleId && /^TOC\d*$/i.test(styleId)) {
+      if (autoCorrect) {
+        const tocPPr = findDirectChild(st, "pPr");
+        if (tocPPr && findDirectChild(tocPPr, "tabs")) {
+          syncTocRightTabStops(stylesDoc, tocPPr, getContentWidthTwip(rule), false);
+          sortChildrenBySequence(tocPPr, PPR_SEQUENCE);
+          sortChildrenBySequence(st, STYLE_SEQUENCE);
+        }
+      }
+      continue;
+    }
+    if (
+      styleId !== "Normal" &&
+      styleId !== "Heading1" &&
+      styleId !== "Heading2" &&
+      styleId !== "Heading3" &&
+      styleId !== "Heading4" &&
+      styleId !== "Heading5" &&
+      styleId !== "ListParagraph" &&
+      styleId !== "Caption"
+    ) {
+      continue;
+    }
+
+    // Pastikan pPr SELALU berada sebelum rPr di dalam <w:style> sesuai CT_Style!
+    const rPr = getOrCreateOrderedChild(stylesDoc, st, "rPr", STYLE_SEQUENCE);
+
+    const rFonts = getOrCreateOrderedChild(
+      stylesDoc,
+      rPr,
+      "rFonts",
+      RPR_SEQUENCE
+    );
+    clearThemeFontAttrs(rFonts);
+    setWAttr(rFonts, "ascii", font);
+    setWAttr(rFonts, "hAnsi", font);
+    setWAttr(rFonts, "cs", font);
+    setWAttr(rFonts, "eastAsia", font);
+
+    const color = getOrCreateOrderedChild(
+      stylesDoc,
+      rPr,
+      "color",
+      RPR_SEQUENCE
+    );
+    clearThemeColorAttrs(color);
+    setWAttr(color, "val", "000000");
+
+    const szVal =
+      styleId === "Heading1"
+        ? h1HalfPt
+        : styleId === "Heading2"
+        ? h2HalfPt
+        : styleId === "Heading3" || styleId === "Heading5"
+        ? h3HalfPt
+        : styleId === "Heading4"
+        ? h4HalfPt
+        : styleId === "Caption"
+        ? bodyHalfPt
+        : bodyHalfPt;
+
+    const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
+    setWAttr(sz, "val", String(szVal));
+    const szCs = getOrCreateOrderedChild(stylesDoc, rPr, "szCs", RPR_SEQUENCE);
+    setWAttr(szCs, "val", String(szVal));
+
+    if (!autoCorrect) {
+      sortChildrenBySequence(rPr, RPR_SEQUENCE);
+      sortChildrenBySequence(st, STYLE_SEQUENCE);
+      continue;
+    }
+
+    const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+    if (styleId === "Normal") {
+      setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
+      setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
+      setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
+    } else if (styleId === "ListParagraph") {
+      if (firstLineTwip > 0 && !findDirectChild(pPr, "ind")) {
+        setIndent(stylesDoc, pPr, { left: 720, hanging: 360 });
+      }
+    } else if (styleId === "Heading1") {
+      const h1HasNumPr =
+        getActiveNumPrInfo(pPr) !== null ||
+        headingStylesWithNumPr.has(styleId ?? "");
+      const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
+      if (rule.headings.h1Bold === false) {
+        setWAttr(b, "val", "0");
+        const bCs = getOrCreateOrderedChild(stylesDoc, rPr, "bCs", RPR_SEQUENCE);
+        setWAttr(bCs, "val", "0");
+      } else {
+        removeWAttr(b, "val");
+        const bCs = getOrCreateOrderedChild(stylesDoc, rPr, "bCs", RPR_SEQUENCE);
+        removeWAttr(bCs, "val");
+      }
+      const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      const itCs = getOrCreateOrderedChild(stylesDoc, rPr, "iCs", RPR_SEQUENCE);
+      setWAttr(itCs, "val", "0");
+      if (rule.headings.h1Uppercase) {
+        const caps = getOrCreateOrderedChild(stylesDoc, rPr, "caps", RPR_SEQUENCE);
+        removeWAttr(caps, "val");
+      } else {
+        removeDirectChildren(rPr, "caps");
+      }
+      setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+      const h1AfterTwip =
+        rule.spaceAfterPt === 0 ? 0 : isCustomTemplate ? spaceAfterTwip : 240;
+      if (!h1HasNumPr) {
+        setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
+      } else if (!findDirectChild(pPr, "spacing")) {
+        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
+      }
+      const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+      setWAttr(ol, "val", "0");
+    } else if (
+      styleId === "Heading2" ||
+      styleId === "Heading3" ||
+      styleId === "Heading4" ||
+      styleId === "Heading5"
+    ) {
+      const styleHasNumPr =
+        getActiveNumPrInfo(pPr) !== null ||
+        headingStylesWithNumPr.has(styleId ?? "");
+      const setHeadingRunStyle = (boldOn: boolean, italicOn: boolean) => {
+        const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
+        const bCs = getOrCreateOrderedChild(stylesDoc, rPr, "bCs", RPR_SEQUENCE);
+        if (boldOn) {
+          removeWAttr(b, "val");
+          removeWAttr(bCs, "val");
+        } else {
+          setWAttr(b, "val", "0");
+          setWAttr(bCs, "val", "0");
+        }
+        const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+        const itCs = getOrCreateOrderedChild(stylesDoc, rPr, "iCs", RPR_SEQUENCE);
+        if (italicOn) {
+          removeWAttr(it, "val");
+          removeWAttr(itCs, "val");
+        } else {
+          setWAttr(it, "val", "0");
+          setWAttr(itCs, "val", "0");
+        }
+        removeDirectChildren(rPr, "caps");
+        setAlignment(stylesDoc, pPr, "left");
+        if (rule.spaceAfterPt === 0 && (!styleHasNumPr || !findDirectChild(pPr, "spacing"))) {
+          setSpacing(stylesDoc, pPr, lineTwip, 0, 0);
+        }
+      };
+
+      if (styleId === "Heading2") {
+        setHeadingRunStyle(true, false);
+        if (!styleHasNumPr) {
+          setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+        }
+        const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+        setWAttr(ol, "val", "1");
+      } else if (styleId === "Heading3") {
+        setHeadingRunStyle(true, isH3Italic);
+        if (!styleHasNumPr) {
+          setIndent(stylesDoc, pPr, {
+            left: !isH3Italic && !isApaHierarchy && rule.headings.indentSubheadings ? 340 : 0,
+            firstLine: 0,
+          });
+        }
+        const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+        setWAttr(ol, "val", "2");
+      } else if (styleId === "Heading4") {
+        setHeadingRunStyle(!(!isApaHierarchy && rule.headings.indentSubheadings), false);
+        if (!styleHasNumPr) {
+          setIndent(stylesDoc, pPr, {
+            left: !isApaHierarchy && rule.headings.indentSubheadings ? 680 : 0,
+            firstLine: isApaHierarchy ? apaIndentTwip : 0,
+          });
+        }
+        const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+        setWAttr(ol, "val", "3");
+      } else {
+        setHeadingRunStyle(true, true);
+        if (!styleHasNumPr) {
+          setIndent(stylesDoc, pPr, {
+            left: 0,
+            firstLine: isApaHierarchy ? apaIndentTwip : 0,
+          });
+        }
+        const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
+        setWAttr(ol, "val", "4");
+      }
+    } else if (styleId === "Caption") {
+      const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
+      removeWAttr(b, "val");
+      const existingCapIt = findDirectChild(rPr, "i");
+      const existingCapItVal = existingCapIt
+        ? (getWAttr(existingCapIt, "val") ?? "").toLowerCase()
+        : null;
+      const hadItalicCaptionStyle =
+        existingCapIt !== null && existingCapItVal !== "0" && existingCapItVal !== "false";
+      if (isApaCap || !hadItalicCaptionStyle) {
+        const it = getOrCreateOrderedChild(stylesDoc, rPr, "i", RPR_SEQUENCE);
+        setWAttr(it, "val", "0");
+      }
+      setAlignment(stylesDoc, pPr, isApaCap ? "left" : "center");
+      setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
+      if (isApaCap) {
+        setSpacing(stylesDoc, pPr, lineTwip, 0, 0);
+      }
+    }
+    sortChildrenBySequence(pPr, PPR_SEQUENCE);
+    sortChildrenBySequence(rPr, RPR_SEQUENCE);
+    sortChildrenBySequence(st, STYLE_SEQUENCE);
+  }
+}
+
+/**
+ * Self-Healing XML Verifier universal pasca-generasi sebelum XML ditulis ke ZIP .docx:
+ * 1. Menjamin word/styles.xml sinkron dengan preset/template aktif (lineSpacing, spaceAfter, firstLine, H1 align/size).
+ * 2. Menjaga layout <w:cols> multi-kolom (IEEE/ACM 2-kolom) & melarang lowerRoman pada artikel tunggal non-Roman.
+ * 3. Memastikan tidak ada pageBreakBefore ganda setelah sectPr/br=page & tidak ada Heading1/pageBreakBefore di zona Daftar Pustaka.
+ * 4. Menjaga urutan skema PPR_SEQUENCE dan SECTPR_SEQUENCE ISO/IEC 29500.
+ */
+export function verifyAndHealDocxXml(
+  doc: Document,
+  stylesDoc: Document | null,
+  rule: FormatRule,
+  options?: { autoCorrect?: boolean; mode?: ProcessingMode | "legacy" }
+): void {
+  const autoCorrect = options?.autoCorrect ?? rule.autoCorrectStructure !== false;
+  if (!autoCorrect) return;
+
+  const isStandardMode = options?.mode === "standard";
+  const body = doc.getElementsByTagNameNS(W_NS, "body")[0];
+  if (!body) return;
+
+  // 1. Pastikan style Normal & Heading1 pada styles.xml mematuhi constraint preset / template aktif
+  if (stylesDoc) {
+    const lineTwip = Math.round(rule.lineSpacing * 240);
+    const spaceAfterTwip = Math.round(rule.spaceAfterPt * 20);
+    const firstLineTwip = cmToTwip(rule.firstLineIndentCm);
+    const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
+    const styles = stylesDoc.getElementsByTagNameNS(W_NS, "style");
+    for (let i = 0; i < styles.length; i++) {
+      const st = styles[i];
+      const sid = getWAttr(st, "styleId");
+      if (sid === "Normal") {
+        const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+        setSpacing(stylesDoc, pPr, lineTwip, 0, spaceAfterTwip);
+        setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
+        setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
+        sortChildrenBySequence(pPr, PPR_SEQUENCE);
+      } else if (sid === "Heading1") {
+        const pPr = getOrCreateOrderedChild(stylesDoc, st, "pPr", STYLE_SEQUENCE);
+        const rPr = getOrCreateOrderedChild(stylesDoc, st, "rPr", STYLE_SEQUENCE);
+        setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+        const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
+        setWAttr(sz, "val", String(h1HalfPt));
+        const szCs = getOrCreateOrderedChild(stylesDoc, rPr, "szCs", RPR_SEQUENCE);
+        setWAttr(szCs, "val", String(h1HalfPt));
+        sortChildrenBySequence(pPr, PPR_SEQUENCE);
+        sortChildrenBySequence(rPr, RPR_SEQUENCE);
+      }
+    }
+  }
+
+  // 2. Validasi seluruh <w:sectPr>: jaga kolom multi-kolom & cegah Roman spurious di artikel non-Roman
+  const sectPrs = Array.from(doc.getElementsByTagNameNS(W_NS, "sectPr"));
+  const pnCfg = resolvePageNumberingMode(rule);
+  const colGapTwip = cmToTwip(rule.columnGapCm ?? 0.64);
+  for (let sIdx = 0; sIdx < sectPrs.length; sIdx++) {
+    const sp = sectPrs[sIdx];
+    const isLastBodySect = sIdx === sectPrs.length - 1;
+    if (isLastBodySect && rule.columns === 2) {
+      const cols = getOrCreateOrderedChild(doc, sp, "cols", SECTPR_SEQUENCE);
+      setWAttr(cols, "num", "2");
+      if (!getWAttr(cols, "space")) {
+        setWAttr(cols, "space", String(colGapTwip));
+      }
+    }
+    if (!pnCfg.frontMatterRoman && rule.hasCoverPage === false) {
+      const pnt = findDirectChild(sp, "pgNumType");
+      if (pnt && getWAttr(pnt, "fmt") === "lowerRoman") {
+        setWAttr(pnt, "fmt", "decimal");
+      }
+    }
+    sortChildrenBySequence(sp, SECTPR_SEQUENCE);
+  }
+
+  // 3. Validasi direct children <w:p> pada <w:body>: zona Bibliography & cegah double page break
+  let inBibZone = false;
+  let prevEndedWithBreak = false;
+  for (const child of Array.from(body.childNodes)) {
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    if (el.localName === "tbl") {
+      prevEndedWithBreak = false;
+      continue;
+    }
+    if (el.localName !== "p") continue;
+
+    const pPr = findDirectChild(el, "pPr");
+    const pStyleVal = getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+    const txt = getParagraphText(el).trim();
+    const isBibHeading = BIB_HEADING_RE.test(txt);
+    const exitsBib =
+      /^LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?\b/i.test(txt) ||
+      /^APPENDIX(?:\s+(?:[A-Z]|\d+))?\b/i.test(txt) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(txt) ||
+      /^(?:BIOGRAFI\s+PENULIS|RIWAYAT\s+HIDUP|AUTHOR\s+BIOGRAPHY)\b/i.test(txt);
+
+    if (exitsBib) {
+      inBibZone = false;
+    }
+
+    if (pPr && !isStandardMode && prevEndedWithBreak && findDirectChild(pPr, "pageBreakBefore")) {
+      removeDirectChildren(pPr, "pageBreakBefore");
+    }
+
+    if (inBibZone && !isBibHeading && !exitsBib && txt.length > 0 && pPr) {
+      if (/^heading\s*1$/i.test(pStyleVal)) {
+        clearHeadingStyle(pPr);
+      }
+      if (findDirectChild(pPr, "pageBreakBefore")) {
+        removeDirectChildren(pPr, "pageBreakBefore");
+      }
+    }
+
+    if (pPr) {
+      sortChildrenBySequence(pPr, PPR_SEQUENCE);
+    }
+
+    if (isBibHeading) {
+      inBibZone = true;
+    }
+
+    const hasSect = Boolean(pPr && findDirectChild(pPr, "sectPr"));
+    let hasBrPage = false;
+    for (const r of getParagraphVisibleRuns(el)) {
+      if (findDirectChildren(r, "br").some((br) => getWAttr(br, "type") === "page")) {
+        hasBrPage = true;
+        break;
+      }
+    }
+    const hasMediaOrMath =
+      hasParagraphDrawing(el) || hasParagraphMath(el) || hasTextboxContent(el);
+    if (hasSect || hasBrPage) {
+      prevEndedWithBreak = true;
+    } else if (txt.length > 0 || hasMediaOrMath) {
+      prevEndedWithBreak = false;
+    }
+  }
+}
+
+export function normalizeHeaderFooterXml(
+  xmlDoc: Document,
+  font: string,
+  sizeHalfPt?: number,
+  markBeginFieldsDirty = false
+): void {
+  const ps = xmlDoc.getElementsByTagNameNS(W_NS, "p");
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i];
+    if (markBeginFieldsDirty) {
+      const flds = p.getElementsByTagNameNS(W_NS, "fldChar");
+      for (let fIdx = 0; fIdx < flds.length; fIdx++) {
+        if (getWAttr(flds[fIdx], "fldCharType") === "begin") {
+          setWAttr(flds[fIdx], "dirty", "true");
+        }
+      }
+    }
+    const pPr = findDirectChild(p, "pPr");
+    const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+    if (pPrRPr) {
+      const rFonts = getOrCreateOrderedChild(xmlDoc, pPrRPr, "rFonts", RPR_SEQUENCE);
+      clearThemeFontAttrs(rFonts);
+      setWAttr(rFonts, "ascii", font);
+      setWAttr(rFonts, "hAnsi", font);
+      setWAttr(rFonts, "cs", font);
+      setWAttr(rFonts, "eastAsia", font);
+      if (sizeHalfPt !== undefined) {
+        const sz = getOrCreateOrderedChild(xmlDoc, pPrRPr, "sz", RPR_SEQUENCE);
+        setWAttr(sz, "val", String(sizeHalfPt));
+        const szCs = getOrCreateOrderedChild(xmlDoc, pPrRPr, "szCs", RPR_SEQUENCE);
+        setWAttr(szCs, "val", String(sizeHalfPt));
+      }
+      sortChildrenBySequence(pPrRPr, RPR_SEQUENCE);
+    }
+    applyRunFormatting(xmlDoc, p, { font, sizeHalfPt });
+  }
+  preserveAllWhitespaceInDoc(xmlDoc);
+}
+
+export function normalizeFootnotesXml(fnDoc: Document, font: string): void {
+  const footnotes = fnDoc.getElementsByTagNameNS(W_NS, "footnote");
+  const normalizeRPrFont = (rPr: Element | null) => {
+    if (!rPr) return;
+    const rFonts = getOrCreateOrderedChild(fnDoc, rPr, "rFonts", RPR_SEQUENCE);
+    clearThemeFontAttrs(rFonts);
+    setWAttr(rFonts, "ascii", font);
+    setWAttr(rFonts, "hAnsi", font);
+    setWAttr(rFonts, "cs", font);
+    setWAttr(rFonts, "eastAsia", font);
+    sortChildrenBySequence(rPr, RPR_SEQUENCE);
+  };
+
+  for (let i = 0; i < footnotes.length; i++) {
+    const fn = footnotes[i];
+    const fnId = Number(getWAttr(fn, "id") ?? "");
+    const fnType = getWAttr(fn, "type") ?? "";
+    if (
+      fnType === "separator" ||
+      fnType === "continuationSeparator" ||
+      Number.isNaN(fnId) ||
+      fnId <= 0
+    ) {
+      continue;
+    }
+    const ps = fn.getElementsByTagNameNS(W_NS, "p");
+    for (let j = 0; j < ps.length; j++) {
+      const p = ps[j];
+      const pPr = findDirectChild(p, "pPr");
+      const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+      normalizeRPrFont(pPrRPr);
+      for (const r of getParagraphVisibleRuns(p)) {
+        const rPr = getOrCreateFirstChild(fnDoc, r, "rPr");
+        normalizeRPrFont(rPr);
+      }
+    }
+  }
+  preserveAllWhitespaceInDoc(fnDoc);
+}
+
+export const SETTINGS_REL_TYPE =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+
+export const SETTINGS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
+
+export async function ensureSettingsUpdateFields(
+  zip: JSZip,
+  parser: DOMParser,
+  serializer: XMLSerializer
+): Promise<void> {
+  const existing = zip.file("word/settings.xml");
+  let settingsDoc: Document;
+  if (existing) {
+    const parsed = parser.parseFromString(await existing.async("text"), "application/xml");
+    settingsDoc =
+      parsed.getElementsByTagName("parsererror").length === 0
+        ? parsed
+        : parser.parseFromString(`<w:settings xmlns:w="${W_NS}"/>`, "application/xml");
+  } else {
+    settingsDoc = parser.parseFromString(
+      `<w:settings xmlns:w="${W_NS}"/>`,
+      "application/xml"
+    );
+  }
+
+  const root = settingsDoc.documentElement;
+  if (root) {
+    const uf = getOrCreateOrderedChild(
+      settingsDoc,
+      root,
+      "updateFields",
+      SETTINGS_SEQUENCE
+    );
+    setWAttr(uf, "val", "true");
+    sortChildrenBySequence(root, SETTINGS_SEQUENCE);
+    zip.file("word/settings.xml", serializer.serializeToString(settingsDoc), {
+      createFolders: false,
+    });
+  }
+
+  // Pastikan relationship & Content-Type untuk word/settings.xml terdaftar
+  const relsFile = zip.file("word/_rels/document.xml.rels");
+  if (relsFile) {
+    const relsDoc = parser.parseFromString(await relsFile.async("text"), "application/xml");
+    if (relsDoc.getElementsByTagName("parsererror").length === 0) {
+      const rels = Array.from(relsDoc.getElementsByTagName("Relationship"));
+      const hasSettingsRel = rels.some(
+        (rel) =>
+          rel.getAttribute("Type") === SETTINGS_REL_TYPE ||
+          /settings\.xml$/i.test(rel.getAttribute("Target") ?? "")
+      );
+      if (!hasSettingsRel) {
+        let maxRid = 0;
+        for (const rel of rels) {
+          const m = /^rId(\d+)$/i.exec(rel.getAttribute("Id") ?? "");
+          if (m) maxRid = Math.max(maxRid, Number(m[1]));
+        }
+        const newRel = relsDoc.createElementNS(RELS_NS, "Relationship");
+        newRel.setAttribute("Id", `rId${maxRid + 1}`);
+        newRel.setAttribute("Type", SETTINGS_REL_TYPE);
+        newRel.setAttribute("Target", "settings.xml");
+        relsDoc.documentElement.appendChild(newRel);
+        zip.file("word/_rels/document.xml.rels", serializer.serializeToString(relsDoc), {
+          createFolders: false,
+        });
+      }
+    }
+  }
+
+  const ctFile = zip.file("[Content_Types].xml");
+  if (ctFile) {
+    const ctDoc = parser.parseFromString(await ctFile.async("text"), "application/xml");
+    if (ctDoc.getElementsByTagName("parsererror").length === 0) {
+      const overrides = Array.from(ctDoc.getElementsByTagName("Override"));
+      const hasSettingsOv = overrides.some(
+        (ov) => ov.getAttribute("PartName") === "/word/settings.xml"
+      );
+      if (!hasSettingsOv) {
+        const ov = ctDoc.createElementNS(CT_NS, "Override");
+        ov.setAttribute("PartName", "/word/settings.xml");
+        ov.setAttribute("ContentType", SETTINGS_CONTENT_TYPE);
+        ctDoc.documentElement.appendChild(ov);
+        zip.file("[Content_Types].xml", serializer.serializeToString(ctDoc), {
+          createFolders: false,
+        });
+      }
+    }
+  }
+}
