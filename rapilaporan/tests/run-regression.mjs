@@ -54,12 +54,19 @@ const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, cleanCopyPasteArt
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
 const { classifyDocumentBlocks, parseNumberingMap } = require(path.join(PROJECT_ROOT, "src/lib/docxClassifier.ts"));
 const { findForeignSpans, isIndonesianText, isValidAiItalicCandidate } = require(path.join(PROJECT_ROOT, "src/lib/foreignDetector.ts"));
-const { analyzeDocumentWithAi } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
+const {
+  analyzeDocumentWithAi,
+  buildPass2BatchesWithContext,
+  MAX_PASS2_CONTEXT_WINDOW,
+  MAX_PASS2_CONTEXT_CHARS,
+} = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
 const {
   buildAiStatusPillSummary,
   dedupeEditorialWarnings,
+  hasHighConfidenceTypoEvidence,
   isSafeTextPatch,
   recordRateLimitAttempt,
+  sanitizeContextParagraphs,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
@@ -4598,9 +4605,9 @@ async function verifyTwoPassAiAndVerifier() {
         );
       }
 
-      // Final batch (2nd adaptive Pass 2 batch on -lite, starting >= index 90) fails hard on all models to verify partial batch retention (1/2)!
+      // Final batch (3rd recall-safe Pass 2 batch on -lite, starting >= index 75) fails hard on all models to verify partial batch retention (2/3)!
       const firstIdx = userJson.paragraphs?.[0]?.index ?? 0;
-      if (firstIdx >= 90) {
+      if (firstIdx >= 75) {
         return new Response(
           JSON.stringify({ error: { status: "INTERNAL", message: "Simulated partial batch outage" } }),
           { status: 500 }
@@ -4620,8 +4627,8 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(partialRes.source, "ai", "Partial batch failure must preserve AI results from successful batches instead of 0 heading/struktur fallback");
     assert.equal(partialRes.winningModel, "gemini-3.5-flash-lite");
     assert.equal(partialRes.modelUsed, "gemini-3.5-flash-lite");
-    assert.equal(partialRes.batchesCompleted, 1, `Expected 1/2 adaptive batches completed, got ${partialRes.batchesCompleted}`);
-    assert.equal(partialRes.batchesTotal, 2, `Expected adaptive -lite batchesTotal=2 for 110 paras, got ${partialRes.batchesTotal}`);
+    assert.equal(partialRes.batchesCompleted, 2, `Expected 2/3 recall-safe batches completed, got ${partialRes.batchesCompleted}`);
+    assert.equal(partialRes.batchesTotal, 3, `Expected recall-safe -lite batchesTotal=3 for 110 paras (<=38/batch), got ${partialRes.batchesTotal}`);
     assert.ok(partialRes.fallbackReason?.includes("gemini-3.7-flash: Timeout"), `Expected concise Timeout in fallbackReason, got ${partialRes.fallbackReason}`);
 
     const pass2SuccessCalls = upstreamBatchModelsByPhase.filter(
@@ -5483,10 +5490,10 @@ async function verifyUniversalArchetypesAndSelfHealing() {
 
       const res300 = await analyzeDocumentWithAi(longFile, longBlocks, undefined, idSkripsiRule);
       assert.ok(
-        pass2Lengths.length >= 4 && pass2Lengths.length <= 6,
-        `410-paragraph doc on gemini-3.5-flash-lite must fit in 4-6 Pass 2 batches (got ${pass2Lengths.length}: ${JSON.stringify(pass2Lengths)})`
+        pass2Lengths.length >= 10 && pass2Lengths.length <= 12,
+        `410-paragraph doc on gemini-3.5-flash-lite must split into 10-12 recall-safe Pass 2 batches (got ${pass2Lengths.length}: ${JSON.stringify(pass2Lengths)})`
       );
-      assert.equal(Math.max(...pass2Lengths) <= 90, true, `Each -lite batch must be <=90 paragraphs; got ${JSON.stringify(pass2Lengths)}`);
+      assert.equal(Math.max(...pass2Lengths) <= 38, true, `Each -lite batch must be <=38 paragraphs; got ${JSON.stringify(pass2Lengths)}`);
       assert.equal(res300.batchesCompleted, pass2Lengths.length);
       assert.equal(res300.batchesTotal, pass2Lengths.length);
       assert.ok(
@@ -6519,7 +6526,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         };
 
         const mixedAiRes = await analyzeDocumentWithAi(mixedFile, mixedBlocks, undefined, idSkripsiRule);
-        assert.ok(mixedBatchCount <= 4, `500 code/SQL + 300 prose must pack into <=4 Pass 2 batches (got ${mixedBatchCount})`);
+        assert.ok(mixedBatchCount <= 10, `500 code/SQL + 300 prose must pack into <=10 Pass 2 batches at 38/batch (got ${mixedBatchCount})`);
         assert.ok(pass2UploadedCount <= 310, `All 500 code/SQL + TOC/math lines must be excluded from Pass 2 (uploaded ${pass2UploadedCount})`);
         assert.equal(
           uploadedPass2Texts.some((t) => /SQL Query Block|SELECT framework_id|CREATE TABLE|INSERT INTO|Persamaan 1\.1|BAB II METODE\.{5}/i.test(t)),
@@ -6589,7 +6596,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
           `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
         ];
-        for (let i = 0; i < 190; i++) {
+        for (let i = 0; i < 80; i++) {
           cdParts.push(`<w:p><w:r><w:t>Paragraf uji cooldown ke-${i + 1} pada dokumen akademik.</w:t></w:r></w:p>`);
         }
         cooldownZip.file(
@@ -6882,7 +6889,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         `<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
         `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
       ];
-      for (let i = 0; i < 470; i++) {
+      for (let i = 0; i < 200; i++) {
         ovParts.push(
           `<w:p><w:r><w:t>Paragraf uji pemulihan server padat ke-${i + 1} pada aplikasi berbasis cloud.</w:t></w:r></w:p>`
         );
@@ -6928,9 +6935,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           const count = (attemptCountByFirstIdx.get(firstIdx) ?? 0) + 1;
           attemptCountByFirstIdx.set(firstIdx, count);
 
-          // Simulate batches 4..6 (firstIdx >= 270) failing initial pass + client retries + inline cooldowns (first 4 attempts each),
+          // Simulate batches 4..6 (firstIdx >= 114 for 38/batch) failing initial pass + client retries + inline cooldowns (first 4 attempts each),
           // then recovering cleanly on the end-of-Pass-2 sweep (attempt >= 5 / later retry)!
-          if (firstIdx >= 270 && count <= 4) {
+          if (firstIdx >= 114 && count <= 4) {
             return new Response(
               JSON.stringify({
                 error: "AI_UPSTREAM_ERROR",
@@ -6970,7 +6977,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           { cooldownMs: 25 }
         );
         assert.equal(ovRes.source, "ai");
-        assert.equal(ovRes.batchesTotal, 6, `Expected 6 Pass 2 batches for 472 paras; got ${ovRes.batchesTotal}`);
+        assert.equal(ovRes.batchesTotal, 6, `Expected 6 Pass 2 batches for 202 paras (<=38/batch); got ${ovRes.batchesTotal}`);
         assert.equal(
           ovRes.batchesCompleted,
           6,
@@ -7038,7 +7045,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         rrZip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
         rrZip.file("word/styles.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
         const rrParts = [`<w:p><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`, `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`];
-        for (let i = 0; i < 420; i++) {
+        for (let i = 0; i < 160; i++) {
           rrParts.push(`<w:p><w:r><w:t>Paragraf uji distribusi key ke-${i + 1} pada dokumen.</w:t></w:r></w:p>`);
         }
         rrZip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${rrParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`);
@@ -8897,6 +8904,318 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       freshAuditNoAi.passedChecks,
       freshAuditNoAi.totalChecks,
       `Fresh re-upload must pass all checks (${freshAuditNoAi.passedChecks}/${freshAuditNoAi.totalChecks})`
+    );
+  }
+
+  console.log("Test 26: AI Pass 2 sparse output, 38-para/11k sliding context window, rate-limit headroom & hard blueprint verifier...");
+  {
+    const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    assert.ok(skripsiRule, "skripsi-4433 preset must exist");
+
+    // 1. Sliding context window unit verification: max 38 paras / 11k chars, max 2 before/after <= 200 chars, zero overlap
+    assert.equal(MAX_PASS2_CONTEXT_WINDOW, 2);
+    assert.equal(MAX_PASS2_CONTEXT_CHARS, 200);
+    const syntheticAll = Array.from({ length: 85 }, (_, idx) => ({
+      index: idx,
+      text: `${"A".repeat(260)} paragraf ke-${idx}`,
+      localRole: idx === 0 || idx === 40 ? "h1" : "body",
+    }));
+    const targetSubset = syntheticAll.filter((p) => p.index !== 0 && p.index !== 40 && p.index !== 84);
+    const windowed = buildPass2BatchesWithContext(targetSubset, syntheticAll, 38, 11_000);
+    assert.ok(windowed.length >= 3, `Expected >= 3 recall-safe batches, got ${windowed.length}`);
+    for (const batch of windowed) {
+      assert.ok(batch.paragraphs.length <= 38, `Batch exceeded 38 paragraphs: ${batch.paragraphs.length}`);
+      const charSum = batch.paragraphs.reduce((acc, p) => acc + p.text.length, 0);
+      assert.ok(charSum <= 11_000, `Batch exceeded 11,000 chars: ${charSum}`);
+      assert.ok(batch.contextBefore.length <= 2, `contextBefore exceeded 2: ${batch.contextBefore.length}`);
+      assert.ok(batch.contextAfter.length <= 2, `contextAfter exceeded 2: ${batch.contextAfter.length}`);
+      const targetSet = new Set(batch.paragraphs.map((p) => p.index));
+      const minT = Math.min(...batch.paragraphs.map((p) => p.index));
+      const maxT = Math.max(...batch.paragraphs.map((p) => p.index));
+      for (const ctx of batch.contextBefore) {
+        assert.equal(targetSet.has(ctx.index), false, "contextBefore must never overlap batch target indices");
+        assert.ok(ctx.index < minT, "contextBefore index must strictly precede batch target");
+        assert.ok(ctx.text.length <= 200, `contextBefore text must cap at 200 chars, got ${ctx.text.length}`);
+      }
+      for (const ctx of batch.contextAfter) {
+        assert.equal(targetSet.has(ctx.index), false, "contextAfter must never overlap batch target indices");
+        assert.ok(ctx.index > maxT, "contextAfter index must strictly follow batch target");
+        assert.ok(ctx.text.length <= 200, `contextAfter text must cap at 200 chars, got ${ctx.text.length}`);
+      }
+    }
+    const cleanCtx = sanitizeContextParagraphs(
+      [{ index: 5, text: "overlap" }, { index: 2, text: "B".repeat(250), localRole: "caption" }, { index: 1, text: "before" }, { index: 0, text: "excess" }],
+      new Set([5]),
+      2,
+      200
+    );
+    assert.equal(cleanCtx.length, 2);
+    assert.equal(cleanCtx.some((c) => c.index === 5), false, "sanitizeContextParagraphs must strip target indices");
+    assert.equal(cleanCtx[0].text.length, 200, "sanitizeContextParagraphs must truncate to 200 chars");
+
+    // 2. End-to-end Pass 2 sparse output ([] allowed on clean batch!), context-only index stripping & contextual typo fixes
+    const sparseZip = new JSZip();
+    sparseZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    sparseZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    sparseZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    const sParts = [
+      `<w:p><w:r><w:t>SKRIPSI ANALISIS</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+    ];
+    for (let i = 0; i < 42; i++) {
+      const txt =
+        i === 40
+          ? "Sistem melakukan pencatatan ncatatan transaksi menggunakan proses ses 4.0 secara rutin."
+          : `Paragraf bersih ke-${i + 1} menjelaskan analisis sistem informasi akademik terstruktur dengan baik.`;
+      sParts.push(`<w:p><w:r><w:t>${txt}</w:t></w:r></w:p>`);
+    }
+    sparseZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${sParts.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+    );
+    const sparseFile = new File([await sparseZip.generateAsync({ type: "nodebuffer" })], "sparse-window.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const sparseBlocks = await classifyDocxBlocksForAnalysis(sparseFile, skripsiRule);
+
+    const prevFetchSparse = globalThis.fetch;
+    process.env.GEMINI_API_KEY = "dummy-test-key";
+    delete process.env.GEMINI_MODEL;
+    const seenPass2Batches = [];
+    try {
+      globalThis.fetch = async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr === "/api/ai-analyze") {
+          return aiAnalyzePost(
+            new Request("http://localhost/api/ai-analyze", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.9.99" },
+              body: init?.body,
+            })
+          );
+        }
+        const upstreamReq = JSON.parse(String(init?.body ?? "{}"));
+        const userJson = JSON.parse(upstreamReq.contents[0].parts[0].text);
+        if (Array.isArray(userJson.outline)) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", coverRange: [0, 0], frontMatterRange: null, tocRange: null, bab1StartIndex: 1, bibliographyHeadingIndex: null, appendixHeadingIndex: null, chapterIndices: [1], detectedProperNouns: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+
+        seenPass2Batches.push({
+          count: userJson.paragraphs.length,
+          before: userJson.contextBefore ?? [],
+          after: userJson.contextAfter ?? [],
+        });
+
+        const isCleanFirstBatch = userJson.paragraphs.some((p) => p.index === 1);
+        const strayContextIdx =
+          (userJson.contextBefore && userJson.contextBefore[0]?.index) ??
+          (userJson.contextAfter && userJson.contextAfter[0]?.index) ??
+          null;
+
+        const decisions = isCleanFirstBatch
+          ? [
+              // Clean batch returns [] except an intentional stray contextAfter index that MUST be dropped!
+              ...(strayContextIdx !== null
+                ? [{ index: strayContextIdx, role: "heading2", italicTerms: ["sistem"] }]
+                : []),
+            ]
+          : [
+              {
+                index: 42, // i=40 (0=cover,1=BAB I,2..=body => 2+40=42)
+                textPatches: [
+                  { find: "pencatatan ncatatan", replace: "pencatatan", reason: "Hapus suku kata ganda" },
+                  { find: "proses ses 4.0", replace: "proses 4.0", reason: "Perbaiki fragmen kata ganda" },
+                ],
+              },
+            ];
+
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ documentLanguage: "id", detectedProperNouns: [], bab1StartIndex: 1, paragraphDecisions: decisions, editorialWarnings: [] }) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const sparseAiRes = await analyzeDocumentWithAi(sparseFile, sparseBlocks, undefined, skripsiRule);
+      assert.equal(sparseAiRes.source, "ai");
+      assert.equal(sparseAiRes.batchesTotal, 2, `44 paras with 38/batch must yield 2 batches, got ${sparseAiRes.batchesTotal}`);
+      assert.equal(sparseAiRes.batchesCompleted, 2);
+      assert.equal(seenPass2Batches.length, 2, "Empty [] batch 1 must NOT trigger any retry");
+      assert.equal(seenPass2Batches[0].count, 38);
+      assert.equal(seenPass2Batches[0].after.length, 2, "Batch 1 must receive 2 contextAfter items");
+      assert.equal(seenPass2Batches[1].before.length, 2, "Batch 2 must receive 2 contextBefore items");
+      assert.equal(
+        sparseAiRes.paragraphDecisions.some((d) => d.index !== 42),
+        false,
+        `Stray context-index decision & empty batch must leave only idx 42; got ${JSON.stringify(sparseAiRes.paragraphDecisions)}`
+      );
+
+      const sparseFixedBlob = await autoFixDocx(sparseFile, skripsiRule, {
+        mode: "ai",
+        aiAnalysis: sparseAiRes,
+      });
+      const sparseFixedDoc = parser.parseFromString(
+        await (await JSZip.loadAsync(await sparseFixedBlob.arrayBuffer())).file("word/document.xml").async("text"),
+        "application/xml"
+      );
+      const sparseFixedText = Array.from(sparseFixedDoc.getElementsByTagNameNS(W_NS, "t"))
+        .map((n) => n.textContent ?? "")
+        .join(" ");
+      assert.ok(
+        sparseFixedText.includes("melakukan pencatatan transaksi") &&
+          sparseFixedText.includes("proses 4.0"),
+        `Sparse typo patches must apply cleanly while clean omitted paras stay intact; got snippet=${sparseFixedText.slice(-180)}`
+      );
+    } finally {
+      globalThis.fetch = prevFetchSparse;
+      delete process.env.GEMINI_API_KEY;
+    }
+
+    // 3. Direct rate-limit IP loop: 25+ sequential Pass 2 batches (+ Pass 1) never hit 429 on single IP
+    const rlMap = new Map();
+    const rlNow = 5_000_000;
+    for (let i = 0; i < 60; i++) {
+      assert.equal(
+        recordRateLimitAttempt(rlMap, "203.0.113.10", rlNow + i * 200, 60_000, 120, 2_000).allowed,
+        true,
+        `Batch call #${i + 1} for large 100-page document must be allowed under 120/min window`
+      );
+    }
+
+    // 4. Direct verifyAndConstrainAiBlueprint invariant checks (code/equation/toc-entry immutability, mandatory pageBreakBefore, >25% rewrite blocking & high-confidence typo pass, KBBI + 2-letter strip)
+    assert.equal(hasHighConfidenceTypoEvidence("pencatatan ncatatan", "pencatatan"), true);
+    assert.equal(hasHighConfidenceTypoEvidence("proses ses 4.0", "proses 4.0"), true);
+    assert.equal(hasHighConfidenceTypoEvidence("melakukan analisis sistem lama", "mengubah aplikasi baru"), false);
+    assert.equal(isSafeTextPatch("Smith (2020)", "Smit (2021)", "Menurut Smith (2020), hasil valid."), false);
+    assert.equal(isSafeTextPatch("1:N", "1:M", "Kardinalitas relasi 1:N pada tabel."), false);
+    assert.equal(isSafeTextPatch("SELECT * FROM users", "SELECT id FROM users", "SELECT * FROM users WHERE id = 1;"), false);
+    assert.equal(isSafeTextPatch("2024", "2025", "Data tahun 2024 telah direkap."), false);
+
+    const invDoc = parser.parseFromString(
+      `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}"><w:body>` +
+        `<w:p><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>SELECT framework_id FROM users WHERE id = 1;</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>E = m * c^2</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t xml:space="preserve">BAB I PENDAHULUAN\t1</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>BAB II TINJAUAN PUSTAKA</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Prototipe sistem autentikasi id menurut Smith (2020) memakai pencatatan ncatatan pada website tahun 2024 dengan diagram.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Analisis sistem menggunakan pendekatan kualitatif dalam mengolah semua data pengguna.</w:t></w:r></w:p>` +
+        `</w:body></w:document>`,
+      "application/xml"
+    );
+    const invPs = directChildren(invDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    const invBlocks = [
+      { index: 0, el: invPs[0], role: "h1", sectionIndex: 0, text: "BAB I PENDAHULUAN", tabText: "BAB I PENDAHULUAN", pStyleVal: "Heading1", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 1, el: invPs[1], role: "code", sectionIndex: 0, text: "SELECT framework_id FROM users WHERE id = 1;", tabText: "SELECT framework_id FROM users WHERE id = 1;", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 2, el: invPs[2], role: "equation", sectionIndex: 0, text: "E = m * c^2", tabText: "E = m * c^2", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 3, el: invPs[3], role: "toc-entry", sectionIndex: 0, text: "BAB I PENDAHULUAN\t1", tabText: "BAB I PENDAHULUAN\t1", pStyleVal: "TOC1", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 4, el: invPs[4], role: "h1", sectionIndex: 0, text: "BAB II TINJAUAN PUSTAKA", tabText: "BAB II TINJAUAN PUSTAKA", pStyleVal: "Heading1", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 5, el: invPs[5], role: "body", sectionIndex: 0, text: "Prototipe sistem autentikasi id menurut Smith (2020) memakai pencatatan ncatatan pada website tahun 2024 dengan diagram.", tabText: "Prototipe sistem autentikasi id menurut Smith (2020) memakai pencatatan ncatatan pada website tahun 2024 dengan diagram.", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+      { index: 6, el: invPs[6], role: "body", sectionIndex: 0, text: "Analisis sistem menggunakan pendekatan kualitatif dalam mengolah semua data pengguna.", tabText: "Analisis sistem menggunakan pendekatan kualitatif dalam mengolah semua data pengguna.", pStyleVal: "", hasSoftBreak: false, hasPageBreak: false, precededBySectionBreak: false },
+    ];
+    const invIdxMap = new WeakMap();
+    invPs.forEach((pEl, i) => invIdxMap.set(pEl, [i]));
+    const invSpecialMap = new WeakMap();
+    invSpecialMap.set(invPs[1], "body");
+    invSpecialMap.set(invPs[2], "body");
+    invSpecialMap.set(invPs[3], "body");
+    const invDecMap = new WeakMap();
+    invDecMap.set(invPs[1], {
+      index: 1,
+      role: "body",
+      textPatches: [{ find: "users", replace: "pengguna" }],
+      italicTerms: ["SELECT"],
+    });
+    invDecMap.set(invPs[2], {
+      index: 2,
+      role: "body",
+      textPatches: [{ find: "c^2", replace: "c^3" }],
+      italicTerms: ["c"],
+    });
+    invDecMap.set(invPs[3], {
+      index: 3,
+      role: "body",
+      italicTerms: ["Pendahuluan"],
+    });
+    invDecMap.set(invPs[4], {
+      index: 4,
+      role: "heading1",
+      pageBreakBefore: false,
+      italicTerms: [],
+    });
+    invDecMap.set(invPs[5], {
+      index: 5,
+      role: "body",
+      italicTerms: ["prototipe", "autentikasi", "diagram", "id", "ui", "website"],
+      textPatches: [
+        { find: "Smith (2020)", replace: "Smit (2021)" },
+        { find: "2024", replace: "2025" },
+        { find: "pencatatan ncatatan", replace: "pencatatan" },
+      ],
+    });
+    invDecMap.set(invPs[6], {
+      index: 6,
+      role: "body",
+      italicTerms: [],
+      textPatches: [
+        { find: "pendekatan kualitatif dalam mengolah semua data", replace: "metode baru" },
+      ],
+    });
+
+    verifyAndConstrainAiBlueprint(
+      invBlocks,
+      invIdxMap,
+      {
+        documentLanguage: "id",
+        detectedProperNouns: [],
+        bab1StartIndex: 0,
+        paragraphDecisions: [],
+        roleSuggestions: [],
+        source: "ai",
+      },
+      skripsiRule,
+      invSpecialMap,
+      invDecMap
+    );
+
+    assert.equal(invBlocks[1].role, "code", "Code block role must remain immutable");
+    assert.equal(invBlocks[2].role, "equation", "Equation block role must remain immutable");
+    assert.equal(invBlocks[3].role, "toc-entry", "TOC entry role must remain immutable");
+    assert.equal(invSpecialMap.has(invPs[1]), false, "Code block must never have special AI 'body' override");
+    assert.equal(invSpecialMap.has(invPs[2]), false, "Equation block must never have special AI 'body' override");
+    assert.equal(invSpecialMap.has(invPs[3]), false, "TOC entry must never have special AI 'body' override");
+    assert.equal(invDecMap.get(invPs[1]).textPatches?.length ?? 0, 0, "Code block patches must be stripped");
+    assert.equal(invDecMap.get(invPs[1]).italicTerms?.length ?? 0, 0, "Code block italicTerms must be stripped");
+    assert.equal(invDecMap.get(invPs[4]).pageBreakBefore, true, "Mandatory chapter pageBreakBefore must not be suppressed by AI");
+    assert.deepEqual(
+      invDecMap.get(invPs[5]).italicTerms,
+      ["website"],
+      "KBBI safelist words (prototipe, autentikasi, diagram) and 2-letter tokens (id, ui) must be stripped from italicTerms"
+    );
+    assert.deepEqual(
+      invDecMap.get(invPs[5]).textPatches,
+      [{ find: "pencatatan ncatatan", replace: "pencatatan" }],
+      "Only safe high-confidence duplicated-syllable typo patch should survive; citation & year mutations blocked"
+    );
+    assert.equal(
+      invDecMap.get(invPs[6]).textPatches?.length ?? 0,
+      0,
+      "Speculative >25% paragraph rewrite without high-confidence typo evidence must be blocked"
     );
   }
 }

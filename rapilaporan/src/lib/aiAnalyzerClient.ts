@@ -5,6 +5,7 @@ import {
   dedupeEditorialWarnings,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
+  type AiContextParagraph,
   type AiDocumentAnalysis,
   type AiDocumentMap,
   type AiEditorialWarning,
@@ -31,10 +32,12 @@ import {
 
 const MAX_SINGLE_CALL_PARAGRAPHS = 20;
 const MAX_SINGLE_CALL_CHARS = 7_000;
-const MAX_LITE_BATCH_PARAGRAPHS = 90;
-const MAX_LITE_BATCH_CHARS = 24_000;
+const MAX_LITE_BATCH_PARAGRAPHS = 38;
+const MAX_LITE_BATCH_CHARS = 11_000;
 const MAX_THINKING_BATCH_PARAGRAPHS = 25;
 const MAX_THINKING_BATCH_CHARS = 8_000;
+export const MAX_PASS2_CONTEXT_WINDOW = 2;
+export const MAX_PASS2_CONTEXT_CHARS = 200;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
@@ -471,6 +474,66 @@ function buildAdaptiveBatches(
   }
   if (currentBatch.length > 0) out.push(currentBatch);
   return out;
+}
+
+export interface Pass2BatchWithContext {
+  paragraphs: AiParagraphInput[];
+  contextBefore: AiContextParagraph[];
+  contextAfter: AiContextParagraph[];
+}
+
+function toReadOnlyContextParagraph(item: AiParagraphInput): AiContextParagraph {
+  return {
+    index: item.index,
+    text: item.text.replace(/\s+/g, " ").trim().slice(0, MAX_PASS2_CONTEXT_CHARS),
+    localRole: item.localRole,
+    ...(item.styleId ? { styleId: item.styleId } : {}),
+  };
+}
+
+/**
+ * Packs target Pass 2 paragraphs into recall-safe batches (<= maxParagraphs / <= maxChars)
+ * and attaches up to 2 read-only preceding/following context items per batch without overlap.
+ */
+export function buildPass2BatchesWithContext(
+  pass2Inputs: AiParagraphInput[],
+  allInputs: AiParagraphInput[],
+  maxParagraphs: number,
+  maxChars: number
+): Pass2BatchWithContext[] {
+  const targetBatches = buildAdaptiveBatches(pass2Inputs, maxParagraphs, maxChars);
+  const sortedPool = allInputs.slice().sort((a, b) => a.index - b.index);
+
+  return targetBatches.map((paragraphs) => {
+    if (paragraphs.length === 0) {
+      return { paragraphs, contextBefore: [], contextAfter: [] };
+    }
+    const targetIndices = new Set(paragraphs.map((p) => p.index));
+    let minIdx = paragraphs[0].index;
+    let maxIdx = paragraphs[0].index;
+    for (const p of paragraphs) {
+      if (p.index < minIdx) minIdx = p.index;
+      if (p.index > maxIdx) maxIdx = p.index;
+    }
+    const before: AiContextParagraph[] = [];
+    for (let i = sortedPool.length - 1; i >= 0; i--) {
+      const candidate = sortedPool[i];
+      if (candidate.index >= minIdx || targetIndices.has(candidate.index)) continue;
+      before.unshift(toReadOnlyContextParagraph(candidate));
+      if (before.length >= MAX_PASS2_CONTEXT_WINDOW) break;
+    }
+    const after: AiContextParagraph[] = [];
+    for (const candidate of sortedPool) {
+      if (candidate.index <= maxIdx || targetIndices.has(candidate.index)) continue;
+      after.push(toReadOnlyContextParagraph(candidate));
+      if (after.length >= MAX_PASS2_CONTEXT_WINDOW) break;
+    }
+    return {
+      paragraphs,
+      contextBefore: before,
+      contextAfter: after,
+    };
+  });
 }
 
 function readJsonModelField(
@@ -966,9 +1029,10 @@ export async function analyzeDocumentWithAi(
       }
     }
 
-    // Hybrid 2-Model Routing & Adaptive Batch Sizing:
-    // - gemini-3.5-flash-lite memakai kapasitas besar (<= 65 paragraf / <= 20.000 karakter) agar hemat RPM/RPD.
-    // - Model thinking (gemini-3.8-flash / 3.7-flash) memakai batch ringkas (<= 25 paragraf / <= 8.000 karakter).
+    // Hybrid 2-Model Routing & Recall-Focused Batch Sizing:
+    // - gemini-3.5-flash-lite memakai batch ringkas (<= 38 paragraf / <= 11.000 karakter) agar tidak mengalami lost-in-the-middle.
+    // - Model thinking (gemini-3.8-flash / 3.7-flash) memakai batch <= 25 paragraf / <= 8.000 karakter.
+    // - Setiap batch dilengkapi sliding window read-only max 2 paragraf sebelum/sesudah (maks 200 karakter/item).
     let pass2PreferredModel: string | undefined =
       winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
     if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
@@ -977,10 +1041,16 @@ export async function analyzeDocumentWithAi(
     const isThinkingPass2Model = Boolean(
       pass2PreferredModel && !/-lite(?:-|$)/i.test(pass2PreferredModel)
     );
-    const batches: AiParagraphInput[][] = useSingleCombinedCall
-      ? [pass2Inputs]
-      : buildAdaptiveBatches(
+    const batches: Pass2BatchWithContext[] = useSingleCombinedCall
+      ? buildPass2BatchesWithContext(
           pass2Inputs,
+          inputs,
+          Math.max(1, pass2Inputs.length),
+          Number.MAX_SAFE_INTEGER
+        )
+      : buildPass2BatchesWithContext(
+          pass2Inputs,
+          inputs,
           isThinkingPass2Model
             ? MAX_THINKING_BATCH_PARAGRAPHS
             : MAX_LITE_BATCH_PARAGRAPHS,
@@ -1011,7 +1081,7 @@ export async function analyzeDocumentWithAi(
     });
 
     const executeBatchRequest = async (
-      batch: AiParagraphInput[],
+      batch: Pass2BatchWithContext,
       preferredModelPref?: string
     ): Promise<
       | { ok: true; json: Record<string, unknown> }
@@ -1028,7 +1098,13 @@ export async function analyzeDocumentWithAi(
         const res = await postAiAnalyzeWithRetry(
           {
             mode: "pass2-audit",
-            paragraphs: batch,
+            paragraphs: batch.paragraphs,
+            ...(batch.contextBefore.length > 0
+              ? { contextBefore: batch.contextBefore }
+              : {}),
+            ...(batch.contextAfter.length > 0
+              ? { contextAfter: batch.contextAfter }
+              : {}),
             ...(documentMap ? { documentMap } : {}),
             ...(activeRules ? { activeRules } : {}),
             ...(preferredModelPref && !exhaustedModels.has(preferredModelPref.toLowerCase())
@@ -1081,7 +1157,9 @@ export async function analyzeDocumentWithAi(
       batchIdx: number,
       json: Record<string, unknown>
     ) => {
-      const allowedIndices = new Set(batches[batchIdx].map((p) => p.index));
+      const allowedIndices = new Set(
+        batches[batchIdx].paragraphs.map((p) => p.index)
+      );
       const clean = sanitizeRawAiResponse(
         json,
         allowedIndices,

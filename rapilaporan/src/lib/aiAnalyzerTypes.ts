@@ -36,6 +36,56 @@ export interface AiParagraphInput {
   hasProtectedMedia?: boolean;
 }
 
+export interface AiContextParagraph {
+  index: number;
+  text: string;
+  localRole: string;
+  styleId?: string | null;
+}
+
+export function sanitizeContextParagraphs(
+  raw: unknown,
+  excludeIndices?: Set<number>,
+  maxItems = 2,
+  maxChars = 200
+): AiContextParagraph[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AiContextParagraph[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.index !== "number" ||
+      !Number.isInteger(rec.index) ||
+      rec.index < 0 ||
+      typeof rec.text !== "string"
+    ) {
+      continue;
+    }
+    if (excludeIndices?.has(rec.index) || seen.has(rec.index)) continue;
+    const text = rec.text.replace(/\s+/g, " ").trim().slice(0, maxChars);
+    if (!text) continue;
+    seen.add(rec.index);
+    const localRole =
+      typeof rec.localRole === "string" && rec.localRole.trim()
+        ? rec.localRole.trim().slice(0, 32)
+        : "body";
+    const styleId =
+      typeof rec.styleId === "string" && rec.styleId.trim()
+        ? rec.styleId.trim().slice(0, 48)
+        : undefined;
+    out.push({
+      index: rec.index,
+      text,
+      localRole,
+      ...(styleId ? { styleId } : {}),
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 export interface AiActiveRulesSummary {
   presetName: string;
   fontFamily: string;
@@ -326,6 +376,56 @@ export function isLatinAcademicTermForEnglishDoc(term: string): boolean {
 const PROTECTED_PATCH_SPAN_RE =
   /https?:\/\/\S+|www\.\S+|\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+|\.\.\.|(?:\.\.[\/\\])+[\w.\-\/\\]*|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g;
 
+const PATCH_CODE_OR_NOTATION_RE =
+  /\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|WHERE|JOIN|GROUP\s+BY|ORDER\s+BY|PRIMARY\s+KEY|FOREIGN\s+KEY)\b|\b(?:PK|FK)\b|\b\d+\s*:\s*[A-Za-z0-9*]+\b|\b[A-Za-z*]+\s*:\s*\d+\b|\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+\b|[{};]|<=|>=|<>|!=|=>|::/;
+
+const CITATION_SPAN_IN_TEXT_RE =
+  /(?:\b[A-Z][A-Za-z.'-]+(?:\s+(?:et\s+al\.?|&|\bdan\b|\band\b)\s*[A-Z][A-Za-z.'-]+){0,2}\s*\(\s*(?:19|20)\d{2}[a-z]?(?:[^()]{0,40})?\)|\([^()]{1,90}\b(?:19|20)\d{2}[a-z]?[^()]{0,30}\)|\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\])/g;
+
+export function hasHighConfidenceTypoEvidence(
+  find: string,
+  replace: string
+): boolean {
+  const cleanFind = find.trim();
+  const cleanReplace = replace.trim();
+  if (!cleanFind || !cleanReplace || cleanFind === cleanReplace) return false;
+
+  const stripSpacePunct = (s: string) =>
+    s.replace(/[\s.,;:!?]+/g, "").toLowerCase();
+  if (stripSpacePunct(cleanFind) === stripSpacePunct(cleanReplace)) {
+    return true;
+  }
+
+  const findTokens = cleanFind.split(/\s+/);
+  const replaceTokens = cleanReplace.split(/\s+/);
+  if (findTokens.length >= 2 && replaceTokens.length < findTokens.length) {
+    for (let i = 0; i < findTokens.length - 1; i++) {
+      const w1 = findTokens[i].replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+      const w2 = findTokens[i + 1].replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+      if (
+        w1.length >= 2 &&
+        w2.length >= 2 &&
+        (w1 === w2 || w1.endsWith(w2) || w2.startsWith(w1) || w2.endsWith(w1))
+      ) {
+        const collapsed = [
+          ...findTokens.slice(0, i),
+          w1.length >= w2.length ? findTokens[i] : findTokens[i + 1],
+          ...findTokens.slice(i + 2),
+        ].join(" ");
+        if (collapsed.toLowerCase() === cleanReplace.toLowerCase()) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return (
+    findTokens.length <= 2 &&
+    replaceTokens.length <= 2 &&
+    computeTokenCharSimilarity(cleanFind, cleanReplace) >= 0.72
+  );
+}
+
 export function isSafeTextPatch(
   find: string,
   replace: string,
@@ -341,8 +441,13 @@ export function isSafeTextPatch(
     /https?:\/\/|www\.|@/i.test(find) ||
     /[A-Za-z0-9]+_[A-Za-z0-9]+/.test(find) ||
     /[a-z][A-Z]/.test(find) ||
-    /\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+|\.\.\.|(?<![.])\.\.[\/\\]/.test(find)
+    /\b[0-9a-zA-Z]+\.\.[0-9a-zA-Z*]+|\.\.\.|(?<![.])\.\.[\/\\]/.test(find) ||
+    PATCH_CODE_OR_NOTATION_RE.test(find) ||
+    PATCH_CODE_OR_NOTATION_RE.test(replace)
   ) {
+    return false;
+  }
+  if (find.replace(/\D/g, "") !== replace.replace(/\D/g, "")) {
     return false;
   }
   const findWords = find.trim().split(/\s+/);
@@ -364,6 +469,15 @@ export function isSafeTextPatch(
       const pStart = protMatch.index;
       const pEnd = pStart + protMatch[0].length;
       if (matchIdx < pEnd && matchEnd > pStart) {
+        return false;
+      }
+    }
+    CITATION_SPAN_IN_TEXT_RE.lastIndex = 0;
+    let citeMatch: RegExpExecArray | null;
+    while ((citeMatch = CITATION_SPAN_IN_TEXT_RE.exec(originalText)) !== null) {
+      const cStart = citeMatch.index;
+      const cEnd = cStart + citeMatch[0].length;
+      if (matchIdx < cEnd && matchEnd > cStart) {
         return false;
       }
     }

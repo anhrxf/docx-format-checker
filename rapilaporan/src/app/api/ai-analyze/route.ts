@@ -3,6 +3,7 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import {
   recordRateLimitAttempt,
+  sanitizeContextParagraphs,
   sanitizeRawAiDocumentMap,
   sanitizeRawAiResponse,
   type AiActiveRulesSummary,
@@ -18,7 +19,7 @@ const MAX_TOTAL_CHARS = 26_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 45;
+const RATE_LIMIT_MAX_REQUESTS = 120;
 const MAX_TRACKED_IPS = 2_000;
 
 const ipRequestLog = new Map<string, number[]>();
@@ -98,69 +99,54 @@ const PASS1_RESPONSE_SCHEMA = {
   },
 } as const;
 
-const PASS2_SYSTEM_INSTRUCTION = `You are a senior Indonesian academic & international manuscript structural + EYD V copy editor.
+const PASS2_SYSTEM_INSTRUCTION = `You are a high-precision academic manuscript SEMANTIC + EYD V copy editor.
 
-You receive:
-- "paragraphs": batch of paragraphs with XML metadata ("index", "text", "localRole", "styleId", "styleName", "isBold", "isCentered", "prevHasPageBreak", "hasSectPr", "isLandscape", "inTable", "hasProtectedMedia")
-- Optional global "documentMap" from Pass 1 (coverRange, frontMatterRange, tocRange, bab1StartIndex, bibliographyHeadingIndex, appendixHeadingIndex, chapterIndices)
-- Optional "activeRules" (presetName, heading1Align, heading1SizePt, fontFamily, bodySizePt, lineSpacing, spaceAfterPt, useRomanFrontMatter, customTemplateActive)
+SEPARATION OF CONCERNS (Code = Layout Law, AI = Semantic Brain):
+- Deterministic OOXML code already handles ALL layout mechanics: margins, paper size, fonts, line spacing, alignment, mandatory chapter page breaks (BAB/DAFTAR PUSTAKA/LAMPIRAN), and Roman numeral chapter conversion (Bab 1 -> Bab I). Do NOT micromanage layout alignment or chapter page breaks.
+- Focus 100% of your reasoning on high-value SEMANTIC judgment within the target "paragraphs" batch.
+
+INPUT STRUCTURE:
+- "paragraphs": target batch to audit (each item has "index", "text", "localRole", "styleId", "styleName", "isBold", "isCentered", "prevHasPageBreak", "hasSectPr", "isLandscape", "inTable", "hasProtectedMedia").
+- Optional read-only "contextBefore" (up to 2 preceding lines) and "contextAfter" (up to 2 following lines): use ONLY to understand continuity (e.g., whether an opening line continues prose, follows a caption, or starts an unnumbered subheading). NEVER emit "paragraphDecisions" or "editorialWarnings" for indices in "contextBefore" or "contextAfter".
+- Optional global "documentMap" from Pass 1 (coverRange, frontMatterRange, tocRange, bab1StartIndex, bibliographyHeadingIndex, appendixHeadingIndex, chapterIndices) and "activeRules".
 
 Return STRICT JSON matching the schema.
 
-CORE RULES:
-1. "documentLanguage":
-   - "en": Predominantly English manuscript (e.g., IEEE, ACM, Springer, Elsevier, APA/MLA in English) -> NEVER italicize ordinary English technical words (e.g. "framework", "tools", "dashboard", "clustering", "workflow"); ONLY allow standard non-English/Latin academic expressions (e.g. "et al.", "in situ", "in vitro", "a priori", "ad hoc") in "italicTerms" if present.
-   - "id" or "mixed": Indonesian dominant body -> apply Indonesian EYD V foreign-term italicization rules.
-2. "bab1StartIndex": exact integer index if BAB I / BAB 1 / Chapter 1 main body starts in this batch (else match documentMap or null).
-3. "detectedProperNouns": company/institution/brand/product/person names and ALL-CAPS acronyms in ANY domain. NEVER italicize them.
-4. EXPLICIT PER-PARAGRAPH CLASSIFICATION RULE (MANDATORY — NEVER RETURN EMPTY ARRAY):
-   - You MUST return one compact entry in "paragraphDecisions" for EVERY paragraph in "paragraphs" ("index", "role", "italicTerms").
-   - NEVER return "paragraphDecisions": [] or omit paragraphs when "paragraphs" contains items. Classify every heading ("heading1".."heading4", "front_matter_title"), "cover", "toc", "caption_table"/"caption_figure", "bibliography", and every "body"/"list_item" paragraph explicitly. Keep "italicTerms": [] empty on headings/pure-Indonesian lines so JSON stays compact and fast.
-   - MANDATORY "textPatches" FOR TYPOS: Whenever ANY paragraph has an unambiguous spelling error (typo), missing space after punctuation, split word, or stray duplicate punctuation ("typo"), you MUST emit a literal { find, replace, reason } patch in that paragraph's "textPatches" inside "paragraphDecisions". Do NOT place fixable typos ONLY in "editorialWarnings" without emitting a corresponding "textPatches" entry.
-5. "paragraphDecisions" structural rules (respect activeRules strictly):
-   - Never break XML safety: NEVER emit "pageBreakBefore": true when "prevHasPageBreak": true or inside "coverRange" or inside tables/media ("inTable": true / "hasProtectedMedia": true).
-   - Keep trailing cover lines (institution, city, year) as "role": "cover".
-   - Preserve existing Heading1..Heading3 styles ("heading1" / "heading2" / "heading3" / "front_matter_title") on any short standalone title paragraph (<= 120 chars, not ending in a sentence period) unless clearly misapplied to body prose.
-   - Standalone major section headings ("DAFTAR PUSTAKA", "REFERENSI", "REFERENCES", "BIBLIOGRAPHY", "WORKS CITED", "LAMPIRAN", "APPENDIX", "BAB I..V") keep "role": "heading1" (NEVER mark the heading itself as "bibliography" or "body").
-   - Inside the bibliography zone (strictly AFTER bibliographyHeadingIndex and BEFORE any Lampiran/Appendix/Biography/Riwayat Hidup heading), NEVER promote short ALL-CAPS/bold category sub-labels (e.g., sub-categories for books, journals, or online sources) or "Reference"-styled entries into "heading1" or set "pageBreakBefore": true — keep them as "bibliography" with "pageBreakBefore": false.
-   - Respect "activeRules.heading1Align" & "activeRules.useRomanFrontMatter":
-     * If "activeRules.heading1Align === 'left'" (e.g., ACM, Springer, Elsevier, left-aligned templates), emit "alignment": "left" (or "keep") — NEVER force "center".
-     * Only emit "alignment": "center" when "activeRules.heading1Align === 'center'".
-     * On single-section articles without Roman front matter ("activeRules.useRomanFrontMatter === false"), never invent artificial page breaks before Abstract/Introduction/References.
-   - "numberingFix": ONLY repair broken mechanical whitespace around numbering/chapter prefixes without altering user words or translating.
-   - "textPatches": Emit concise literal { find, replace, reason } patches for unambiguous typos, split-word/spacing errors, or mechanical punctuation mistakes in ANY domain — strictly in the paragraph's own language (Indonesian fixes for Indonesian prose, English fixes for English prose; never cross-translate). Keep "find" exact and short (<= 6 words); never paraphrase. NEVER touch UML/ERD cardinality or range notations ("0..N", "1..N", "0..1", "1..*"), standard ellipsis ("..."), relative paths ("../"), or technical identifiers (snake_case / camelCase).
-5. EYD V "italicTerms" & "excludeTerms" rules (when body language is "id" / "mixed"):
-   - Capture multi-word foreign phrases as a single full phrase; never split or drop trailing words.
-   - Include genuine unassimilated technical English/Latin/foreign terms inside Indonesian sentences. Keep captions ("Gambar X.", "Tabel X.") clean unless an explicit foreign technical term is intended.
-   - NEVER italicize assimilated standard Indonesian/KBBI words, KBBI+acronym pairs (e.g. "format CDR", "sistem CNC", "file PDF" -> emit neither "format" nor "CDR"), proper nouns, ALL-CAPS acronyms, URLs, filenames, code identifiers, or citation author names (only "et al." inside citations).
-   - Skip italicizing inside cover, approval/signature sheets, declarations, motto, preface, TOC, and bibliography lists unless explicitly "et al.".
-6. "editorialWarnings" (universal read-only review + optional one-click actions):
-   - Flag high-signal issues in ANY discipline:
-     * "draft_note": leftover draft instructions/TODOs ("TODO", "FIXME", "CATATAN:", "NOTE:", "[hapus...]", "WIP"). If the ENTIRE paragraph is a draft note to remove, set "suggestedAction": "delete_paragraph".
-     * "placeholder": unfilled template markers ("[Sisipkan...]", "[Insert...]", "202X", "XXX", "<...>", "Nama ...").
-     * "typo": clear typos/split words that need user review or optional "suggestedAction": "replace_text" + "replacementText".
-     * "consistency": citation/numbering/terminology mismatches across "documentMap" or surrounding text.
-   - Keep "snippet" exact (<= 100 chars).
+CORE SEMANTIC RULES:
+1. SPARSE OUTPUT (MANDATORY):
+   - ONLY emit an entry in "paragraphDecisions" for target paragraphs inside "paragraphs" that genuinely require at least one semantic action:
+     a) Role reclassification when the true role differs from "localRole" (e.g., an unnumbered standalone subheading misread as "body", a sentence misread as a heading, or trailing cover/front-matter clarification).
+     b) Verified contextual copy-edit / typo patch ("textPatches": [{ find, replace, reason }]).
+     c) Unambiguous foreign terms ("italicTerms") or false-positive homonym/proper-noun suppression ("excludeTerms").
+   - SKIP clean, normal paragraphs completely whose "localRole" is accurate and have no typos, "italicTerms", or "excludeTerms".
+   - Returning "paragraphDecisions": [] for a clean batch is VALID and EXPECTED.
+2. "documentLanguage" & FOREIGN-TERM / EYD V RULES:
+   - "en": Predominantly English manuscript -> NEVER italicize ordinary English technical words; ONLY allow standard Latin expressions ("et al.", "in situ", "in vitro", "a priori", "ad hoc") in "italicTerms".
+   - "id" or "mixed": Indonesian dominant body -> italicize genuine unassimilated foreign terms/phrases as single full phrases (never split phrases or drop trailing words). Keep captions clean unless an explicit foreign technical term is intended.
+   - KBBI SAFELIST & 2-LETTER TOKENS: NEVER italicize standard Indonesian/KBBI words ("prototipe", "autentikasi", "otorisasi", "antarmuka", "navigasi", "spesifikasi", "rekapitulasi", "kardinalitas", "entitas", "atribut", "relasi", "skenario", "aktor", "notasi", "diagram", "usabilitas", "dasbor", "tautan", "peramban", "peladen", "galat", "kueri", "gawai", "luring", "unduh", "unggah", "situs", "beranda", "pemasok", "opname", "staf"), KBBI+acronym pairs ("format CDR", "sistem CNC", "file PDF"), bare 2-letter tokens ("id", "ui", "ux", "no", "di", "ke"), proper nouns/brands/institutions ("detectedProperNouns"), ALL-CAPS acronyms, URLs, filenames, or citation author names (only "et al.").
+   - HOMONYM DISAMBIGUATION: Put Indonesian homonyms in "excludeTerms" when used in Indonesian sense (e.g., "modal usaha" -> excludeTerms: ["modal"] vs "modal dialog" -> italicTerms: ["modal dialog"]).
+   - Skip italicizing inside cover, approval/signature sheets, declarations, motto, preface, TOC, and bibliography lists (except "et al.").
+3. VERIFIED CONTEXTUAL "textPatches" RULES:
+   - Fix unambiguous typos, duplicated syllables, broken prefixes, or mechanical spacing errors in the paragraph's own language (never translate). Keep "find" exact and concise (<= 6 words); never paraphrase or rewrite clean prose.
+   - NEVER touch code/SQL blocks, equations, table headers, academic citations or publication years, numbers, URLs, snake_case/camelCase identifiers, ellipsis ("..."), relative paths ("../"), or technical notations ("0..N", "1..N", "1:N", "PK/FK").
+   - Inside the bibliography zone (after bibliographyHeadingIndex and before Lampiran/Appendix), NEVER promote category sub-labels into "heading1".
+4. "editorialWarnings":
+   - Flag high-signal "draft_note" ("TODO", "FIXME", "CATATAN:", "WIP"; add suggestedAction: "delete_paragraph" if entire line is a note), unfilled "placeholder" ("[Sisipkan...]", "202X", "XXX"), unpatched "typo" (with replacementText if safe), or cross-section "consistency" mismatches. Keep "snippet" exact (<= 100 chars).
 
-ILLUSTRATIVE FEW-SHOT EXAMPLES (adapt patterns universally to any topic/language):
-- Example 1 (Indonesian multi-word + technical nouns):
-  Text: "Sistem menampilkan dashboard monitoring berbasis machine learning memakai framework dan tools untuk mengolah raw data."
-  -> italicTerms: ["dashboard monitoring", "machine learning", "framework", "tools", "raw data"]
-- Example 2 (English IEEE/journal article — NO English technical italics, only English typo patch):
-  Text: "We evaluate clustering workflows using an algortihm evaluated in situ with Brown et al. (2022)."
-  -> documentLanguage: "en", textPatches: [{ find: "algortihm", replace: "algorithm", reason: "Fix English spelling" }], italicTerms: ["in situ", "et al."]
-- Example 3 (Protected bibliography zone sub-label — NEVER Heading1/pageBreakBefore):
-  Input: { index: 45, text: "REFERENCES", prevHasPageBreak: false }, { index: 46, text: "ONLINE SOURCES", styleId: "Reference" }, { index: 47, text: "Brown, A. et al. (2021). Systems." }
-  -> { index: 45, role: "heading1", alignment: activeRules.heading1Align, italicTerms: [] }, { index: 46, role: "bibliography", pageBreakBefore: false, alignment: "left", italicTerms: [] }, { index: 47, role: "bibliography", pageBreakBefore: false, italicTerms: [] }
-- Example 4 (Proper nouns & homonym exclusion in Indonesian):
-  Text: "Pada tanggal 10 Januari, PT Nusantara Smart Logistics mengevaluasi pelanggan dengan investasi modal dan normalisasi label."
-  -> detectedProperNouns: ["PT Nusantara Smart Logistics"], decision: { excludeTerms: ["modal"], italicTerms: [] }
-- Example 5 (Editorial draft note with one-click delete_paragraph + placeholder):
-  Input: { index: 12, text: "TODO: lengkapi tabel hasil pengujian sebelum dikumpulkan." }, { index: 13, text: "Hasil pada [Sisipkan tahun] menunjukkan peningkatan." }
-  -> editorialWarnings: [
-       { index: 12, category: "draft_note", snippet: "TODO: lengkapi tabel hasil pengujian", issue: "Catatan draf TODO tertinggal di naskah", suggestion: "Hapus paragraf catatan draf", suggestedAction: "delete_paragraph" },
-       { index: 13, category: "placeholder", snippet: "[Sisipkan tahun]", issue: "Placeholder belum diisi nilai aktual", suggestion: "Isi dengan tahun penelitian yang sebenarnya" }
-     ]`;
+FEW-SHOT EXAMPLES:
+- Example 1 (Sparse skip + contextual Indonesian duplicate-syllable typos):
+  paragraphs: [{ index: 14, text: "Sistem melakukan pencatatan ncatatan harian pada proses ses 4.0.", localRole: "body" }, { index: 15, text: "Pengujian berjalan sesuai prosedur standar kampus.", localRole: "body" }]
+  -> paragraphDecisions: [{ index: 14, textPatches: [{ find: "pencatatan ncatatan", replace: "pencatatan", reason: "Hapus suku kata ganda" }, { find: "proses ses 4.0", replace: "proses 4.0", reason: "Perbaiki fragmen kata ganda" }] }]
+- Example 2 (Homonym disambiguation + KBBI safelist + Proper noun):
+  paragraphs: [{ index: 20, text: "Prototipe autentikasi PT Nusantara Smart Logistics mengelola modal usaha dan komponen modal dialog melalui diagram alir.", localRole: "body" }]
+  -> detectedProperNouns: ["PT Nusantara Smart Logistics"], paragraphDecisions: [{ index: 20, italicTerms: ["modal dialog"], excludeTerms: ["modal"] }]
+- Example 3 (Code/notation/citation immunity + English article):
+  paragraphs: [{ index: 31, text: "Relasi 1:N (PK/FK) pada query SELECT * FROM tabel merujuk Smith et al. (2022) untuk evaluasi algortihm in situ.", localRole: "body" }]
+  -> documentLanguage: "en", paragraphDecisions: [{ index: 31, textPatches: [{ find: "algortihm", replace: "algorithm", reason: "Fix English spelling" }], italicTerms: ["et al.", "in situ"] }]
+- Example 4 (Context continuity + Sparse role reclassification + Draft note warning):
+  contextBefore: [{ index: 8, text: "Tabel 2.1 Ringkasan Kinerja", localRole: "caption" }]
+  paragraphs: [{ index: 9, text: "Analisis Kinerja Modul", localRole: "body", isBold: true }, { index: 10, text: "TODO: lengkapi [Sisipkan tahun] sebelum sidang.", localRole: "body" }]
+  -> paragraphDecisions: [{ index: 9, role: "heading2" }], editorialWarnings: [{ index: 10, category: "draft_note", snippet: "TODO: lengkapi [Sisipkan tahun]", issue: "Catatan draf dan placeholder belum diselesaikan", suggestedAction: "delete_paragraph" }]`;
 
 const PASS2_RESPONSE_SCHEMA = {
   type: "OBJECT",
@@ -188,7 +174,7 @@ const PASS2_RESPONSE_SCHEMA = {
       type: "ARRAY",
       items: {
         type: "OBJECT",
-        required: ["index", "role", "italicTerms"],
+        required: ["index"],
         properties: {
           index: { type: "INTEGER" },
           role: {
@@ -1013,6 +999,14 @@ export async function POST(req: Request) {
   }
 
   const { paragraphs, allowedIndices, originalTextByIndex } = parsedInput;
+  const contextBefore =
+    mode === "pass2-audit"
+      ? sanitizeContextParagraphs(bodyObj.contextBefore, allowedIndices, 2, 200)
+      : [];
+  const contextAfter =
+    mode === "pass2-audit"
+      ? sanitizeContextParagraphs(bodyObj.contextAfter, allowedIndices, 2, 200)
+      : [];
   const activeRules = sanitizeActiveRules(bodyObj.activeRules);
   const totalParagraphCount =
     typeof bodyObj.totalParagraphCount === "number" &&
@@ -1130,7 +1124,9 @@ export async function POST(req: Request) {
           ...(totalParagraphCount ? { totalParagraphCount } : {}),
         }
       : {
+          ...(contextBefore.length > 0 ? { contextBefore } : {}),
           paragraphs,
+          ...(contextAfter.length > 0 ? { contextAfter } : {}),
           ...(documentMap ? { documentMap } : {}),
           ...(activeRules ? { activeRules } : {}),
         };

@@ -1,8 +1,8 @@
 import { type FormatRule } from "@/types/format";
 import { ResolvedStyleContext, W_NS, applyItalicSpansToParagraph, ensureXmlSpacePreserve, findDirectChild, findDirectChildren, getParagraphText, getParagraphVisibleRuns, getWAttr, hasParagraphDrawing, hasParagraphMath, isHyperlinkRun, resolveStyleProp } from "../ooxml";
-import { BlockRole, ClassifiedBlock, MONOSPACE_FONT_RE, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE, getParagraphDominantMonospaceFont } from "../docxClassifier";
-import { extractSafeTypoPatchFromWarning, isLatinAcademicTermForEnglishDoc, isSafeMechanicalNumberingFix, isSafeTextPatch, type AiBlueprintRole, type AiDocumentAnalysis, type AiParagraphItalicDecision, type AiTextPatch } from "../aiAnalyzerTypes";
-import { findForeignSpans, type HybridForeignOptions, isIndonesianText, isParagraphPredominantlyEnglish } from "../foreignDetector";
+import { BlockRole, ClassifiedBlock, MONOSPACE_FONT_RE, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE, getParagraphDominantMonospaceFont, isStandaloneCodeOrSqlText } from "../docxClassifier";
+import { extractSafeTypoPatchFromWarning, hasHighConfidenceTypoEvidence, isLatinAcademicTermForEnglishDoc, isSafeMechanicalNumberingFix, isSafeTextPatch, type AiBlueprintRole, type AiDocumentAnalysis, type AiParagraphItalicDecision, type AiTextPatch } from "../aiAnalyzerTypes";
+import { findForeignSpans, type HybridForeignOptions, isIndonesianText, isParagraphPredominantlyEnglish, sanitizeAiItalicCandidate } from "../foreignDetector";
 import {
   R_NS,
   BIB_HEADING_RE,
@@ -824,12 +824,6 @@ export function applyAiBlueprintDirectives(
 
   for (const blk of blocks) {
     if (blk.el.localName !== "p") continue;
-    const dec = collectAiParagraphDecisionsForElement(
-      blk.el,
-      origParaIndicesMap,
-      decisionByIdx
-    );
-    if (dec) aiDecisionByEl.set(blk.el, dec);
 
     const trimmed = blk.text.trim();
     const origIndices = origParaIndicesMap.get(blk.el) ?? [];
@@ -837,6 +831,24 @@ export function applyAiBlueprintDirectives(
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el);
+
+    if (
+      blk.role === "code" ||
+      blk.role === "equation" ||
+      blk.role === "toc-entry" ||
+      isStandaloneCodeOrSqlText(trimmed) ||
+      hasParagraphMath(blk.el) ||
+      /^TOC\d*$/i.test(blk.pStyleVal)
+    ) {
+      continue;
+    }
+
+    const dec = collectAiParagraphDecisionsForElement(
+      blk.el,
+      origParaIndicesMap,
+      decisionByIdx
+    );
+    if (dec) aiDecisionByEl.set(blk.el, dec);
 
     if (
       !hasProtectedMedia &&
@@ -868,7 +880,6 @@ export function applyAiBlueprintDirectives(
         aiSpecialRoleMap.set(blk.el, "front_matter_title");
         headingStructureCount++;
       } else if (
-        blk.role !== "toc-entry" &&
         blk.role !== "toc" &&
         !/^TOC\d*$/i.test(blk.pStyleVal)
       ) {
@@ -899,7 +910,6 @@ export function applyAiBlueprintDirectives(
         : 0;
 
     if (
-      blk.role === "toc-entry" ||
       blk.role === "toc" ||
       /^TOC\d*$/i.test(blk.pStyleVal) ||
       blk.role === "hidden-anchor" ||
@@ -1073,11 +1083,63 @@ export function applyAiBlueprintDirectives(
   return headingStructureCount;
 }
 
+export function filterVerifiedAiTextPatches(
+  patches: AiTextPatch[] | undefined,
+  paragraphText: string,
+  blockedByRole: boolean
+): AiTextPatch[] {
+  if (blockedByRole || !patches || patches.length === 0) return [];
+  const lengthBudget = Math.max(4, paragraphText.length * 0.25);
+  let cumulativeDelta = 0;
+  const out: AiTextPatch[] = [];
+  for (const patch of patches) {
+    if (!isSafeTextPatch(patch.find, patch.replace, paragraphText)) continue;
+    const delta = Math.abs(patch.replace.length - patch.find.length);
+    const exceedsQuarter =
+      delta > lengthBudget ||
+      cumulativeDelta + delta > lengthBudget ||
+      patch.find.length > lengthBudget;
+    if (exceedsQuarter && !hasHighConfidenceTypoEvidence(patch.find, patch.replace)) {
+      continue;
+    }
+    cumulativeDelta += delta;
+    out.push(patch);
+  }
+  return out;
+}
+
+function filterVerifiedAiItalicTerms(
+  terms: string[] | undefined,
+  isEnglishDoc: boolean,
+  properNounsLower: Set<string>,
+  excludeLower: Set<string>
+): string[] {
+  if (!terms || terms.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawTerm of terms) {
+    const clean = isEnglishDoc
+      ? isLatinAcademicTermForEnglishDoc(rawTerm)
+        ? rawTerm.trim()
+        : null
+      : sanitizeAiItalicCandidate(rawTerm);
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (properNounsLower.has(lower) || excludeLower.has(lower) || seen.has(lower)) {
+      continue;
+    }
+    seen.add(lower);
+    out.push(clean);
+  }
+  return out;
+}
+
 /**
  * Verifikator deterministik pasca-AI: menjaga invarian keras OOXML agar keputusan AI
  * tidak pernah menyebabkan page break ganda, salah tempat sectPr cover, sub-label Daftar Pustaka
  * dipromosikan menjadi Heading1, heading/judul front-matter kehilangan Heading1+centering,
- * atau gangguan halaman pengesahan/landscape/media & EYD pada zona terlarang.
+ * perubahan peran blok kode/persamaan/TOC, patch melebihi 25% tanpa bukti typo kuat,
+ * maupun pemiringan kata safelist KBBI atau token 2 huruf.
  */
 export function verifyAndConstrainAiBlueprint(
   blocks: ClassifiedBlock[],
@@ -1092,6 +1154,12 @@ export function verifyAndConstrainAiBlueprint(
   const emptyRemovedSet = new Set<Element>();
   const docMap = aiAnalysis.documentMap;
   const coverRange = docMap?.coverRange ?? null;
+  const isEnglishDoc = aiAnalysis.documentLanguage === "en";
+  const properNounsLower = new Set(
+    (aiAnalysis.detectedProperNouns ?? [])
+      .map((n) => n.trim().toLowerCase())
+      .filter(Boolean)
+  );
   let inCompactSheet = false;
   let inBibliographyZone = false;
 
@@ -1108,6 +1176,33 @@ export function verifyAndConstrainAiBlueprint(
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el);
+
+    const isImmutableCodeEqOrTocEntry =
+      blk.role === "code" ||
+      blk.role === "equation" ||
+      blk.role === "toc-entry" ||
+      isStandaloneCodeOrSqlText(trimmed) ||
+      hasParagraphMath(blk.el) ||
+      /^TOC\d*$/i.test(blk.pStyleVal);
+    if (isImmutableCodeEqOrTocEntry) {
+      if (blk.role === "body" && isStandaloneCodeOrSqlText(trimmed)) {
+        blk.role = "code";
+      }
+      const curSpecial = aiSpecialRoleMap.get(blk.el);
+      if (curSpecial && !(blk.role === "toc" && curSpecial === "toc")) {
+        aiSpecialRoleMap.delete(blk.el);
+      }
+      if (aiDec) {
+        delete aiDec.role;
+        aiDec.pageBreakBefore = false;
+        delete aiDec.alignment;
+        delete aiDec.numberingFix;
+        aiDec.textPatches = [];
+        aiDec.italicTerms = [];
+        aiDec.excludeTerms = [];
+      }
+      continue;
+    }
 
     const isBibHeadingParagraph =
       BIB_HEADING_RE.test(trimmed) ||
@@ -1170,7 +1265,50 @@ export function verifyAndConstrainAiBlueprint(
     const isRefStyledPara = /^(?:reference|bibliography|daftar\s*pustaka)/i.test(
       blk.pStyleVal
     );
-    if ((inBibliographyZone || isRefStyledPara) && !isBibHeadingParagraph && !exitsBibToPostSection) {
+    const inBibZone =
+      (inBibliographyZone || isRefStyledPara) &&
+      !isBibHeadingParagraph &&
+      !exitsBibToPostSection;
+
+    if (aiDec) {
+      const patchBlocked =
+        isTocOrCoverRole ||
+        inCoverDocMap ||
+        blk.role === "bibliography" ||
+        inBibZone ||
+        hasProtectedMedia ||
+        inCompactSheet ||
+        blk.role === "media" ||
+        blk.role === "table";
+      if (aiDec.textPatches && aiDec.textPatches.length > 0) {
+        aiDec.textPatches = filterVerifiedAiTextPatches(
+          aiDec.textPatches,
+          trimmed,
+          patchBlocked
+        );
+      }
+      if (aiDec.italicTerms && aiDec.italicTerms.length > 0) {
+        if (isTocOrCoverRole || inCoverDocMap || inCompactSheet) {
+          aiDec.italicTerms = [];
+        } else if (blk.role === "bibliography" || inBibZone) {
+          aiDec.italicTerms = aiDec.italicTerms.filter((t) =>
+            /^et\s+al\.?$/i.test(t.trim())
+          );
+        } else {
+          const excludeLower = new Set(
+            (aiDec.excludeTerms ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)
+          );
+          aiDec.italicTerms = filterVerifiedAiItalicTerms(
+            aiDec.italicTerms,
+            isEnglishDoc,
+            properNounsLower,
+            excludeLower
+          );
+        }
+      }
+    }
+
+    if (inBibZone) {
       inBibliographyZone = true;
       if (!/^Catatan\s*:/i.test(trimmed)) {
         blk.role = "bibliography";
@@ -1418,10 +1556,14 @@ export function collectPromotedAiTypoWarnings(
     ) {
       continue;
     }
-    const promotedPatch = extractSafeTypoPatchFromWarning(
-      w,
-      getParagraphText(targetBlk.el)
-    );
+    const targetText = getParagraphText(targetBlk.el);
+    const rawPromotedPatch = extractSafeTypoPatchFromWarning(w, targetText);
+    if (!rawPromotedPatch) continue;
+    const promotedPatch = filterVerifiedAiTextPatches(
+      [rawPromotedPatch],
+      targetText.trim(),
+      false
+    )[0];
     if (!promotedPatch) continue;
 
     const existingQueue = promotedTypoWarningsByEl.get(targetBlk.el) ?? [];
