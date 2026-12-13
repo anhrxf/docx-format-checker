@@ -8570,6 +8570,33 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     const singleImported = parseImportedPresetsJson(JSON.stringify(sharedSourceRule));
     assert.equal(singleImported.length, 1, "Single FormatRule JSON object must import cleanly");
 
+    // Exhaustive round-trip over ALL 14 FORMAT_PRESETS + custom classic zero-space/zero-indent + BOM + wrapper variants
+    const classicZeroRule = {
+      ...kampusPreset,
+      name: "Skripsi Klasik Zero Space Indent",
+      spaceAfterPt: 0,
+      firstLineIndentCm: 0,
+      pageNumbering: {
+        ...kampusPreset.pageNumbering,
+        mode: "kampus",
+        position: "chapter-bottom-else-top-right",
+      },
+      toc: { includeSelfHeading: true },
+    };
+    delete classicZeroRule.id;
+    delete classicZeroRule.description;
+    for (const presetItem of [...FORMAT_PRESETS, classicZeroRule]) {
+      const jsonOut = exportPresetsToJson([presetItem]);
+      const parsedBack = parseImportedPresetsJson(`\uFEFF${jsonOut}`);
+      assert.equal(parsedBack.length, 1, `Export/Import round-trip must succeed for preset '${presetItem.name}'`);
+      assert.equal(parsedBack[0].name, presetItem.name);
+      assert.equal(parsedBack[0].spaceAfterPt, presetItem.spaceAfterPt);
+      assert.equal(parsedBack[0].firstLineIndentCm, presetItem.firstLineIndentCm);
+      assert.equal(parsedBack[0].pageNumbering?.position, presetItem.pageNumbering?.position);
+    }
+    assert.equal(parseImportedPresetsJson(JSON.stringify({ preset: classicZeroRule })).length, 1, "{ preset } wrapper must import cleanly");
+    assert.equal(parseImportedPresetsJson(JSON.stringify({ rule: classicZeroRule })).length, 1, "{ rule } wrapper must import cleanly");
+
     assert.deepEqual(parseImportedPresetsJson("{not valid json"), [], "Malformed JSON must be rejected cleanly");
     assert.equal(sanitizeImportedFormatRule({ foo: "bar" }), null);
     const partialRejectBundle = parseImportedPresetsJson(

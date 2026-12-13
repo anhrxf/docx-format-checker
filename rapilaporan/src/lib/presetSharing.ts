@@ -226,14 +226,22 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     }
   }
 
+  const mode =
+    raw.pageNumbering &&
+    isPlainRecord(raw.pageNumbering) &&
+    (raw.pageNumbering.mode === "kampus" ||
+      raw.pageNumbering.mode === "international" ||
+      raw.pageNumbering.mode === "standard")
+      ? raw.pageNumbering.mode
+      : raw.pageNumbering && isPlainRecord(raw.pageNumbering)
+        ? raw.pageNumbering.position === "chapter-bottom-else-top-right"
+          ? "kampus"
+          : raw.pageNumbering.position === "top-right"
+            ? "international"
+            : "standard"
+        : undefined;
   let pageNumbering: FormatRule["pageNumbering"] | undefined;
   if (isPlainRecord(raw.pageNumbering)) {
-    const mode =
-      raw.pageNumbering.mode === "kampus" ||
-      raw.pageNumbering.mode === "international" ||
-      raw.pageNumbering.mode === "standard"
-        ? raw.pageNumbering.mode
-        : undefined;
     const position =
       raw.pageNumbering.position === "bottom-center" ||
       raw.pageNumbering.position === "top-right" ||
@@ -317,7 +325,7 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
       : {}),
     toleranceCm:
       raw.toleranceCm !== undefined
-        ? readFiniteInRange(raw.toleranceCm, 0.05, 1.0, false) ?? 0.15
+        ? readFiniteInRange(raw.toleranceCm, 0, 1.0, false) ?? 0.15
         : 0.15,
   };
 
@@ -508,17 +516,17 @@ export function computePresetSignature(rule: FormatRule): string {
  * membuang entri rusak / di luar batas aman secara ketat.
  */
 export function parseImportedPresetsJson(rawJson: string): FormatRule[] {
-  if (
-    typeof rawJson !== "string" ||
-    rawJson.trim().length === 0 ||
-    rawJson.length > MAX_IMPORT_JSON_BYTES
-  ) {
+  if (typeof rawJson !== "string" || rawJson.length > MAX_IMPORT_JSON_BYTES) {
+    return [];
+  }
+  const cleanedJson = rawJson.replace(/^\uFEFF/, "").trim();
+  if (!cleanedJson) {
     return [];
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(cleanedJson);
   } catch {
     return [];
   }
@@ -527,9 +535,15 @@ export function parseImportedPresetsJson(rawJson: string): FormatRule[] {
     ? parsed
     : isPlainRecord(parsed) && Array.isArray(parsed.presets)
       ? parsed.presets
-      : isPlainRecord(parsed)
-        ? [parsed]
-        : [];
+      : isPlainRecord(parsed) && isPlainRecord(parsed.preset)
+        ? [parsed.preset]
+        : isPlainRecord(parsed) && isPlainRecord(parsed.rule)
+          ? [parsed.rule]
+          : isPlainRecord(parsed) && parsed.v === 1 && isPlainRecord(parsed.r)
+            ? [parsed.r]
+            : isPlainRecord(parsed)
+              ? [parsed]
+              : [];
 
   const accepted: FormatRule[] = [];
   const seenSigs = new Set<string>();
