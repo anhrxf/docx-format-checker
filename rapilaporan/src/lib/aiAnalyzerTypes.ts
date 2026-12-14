@@ -1056,3 +1056,62 @@ export function recordRateLimitAttempt(
   }
   return { allowed: true };
 }
+
+export const MODEL_OVERLOAD_COOLDOWN_MS = 60_000;
+export const MAX_TRACKED_COOLDOWN_MODELS = 32;
+export const modelCooldownUntil = new Map<string, number>();
+
+export function pruneExpiredModelCooldowns(
+  cooldownMap: Map<string, number>,
+  now = Date.now(),
+  maxTracked = MAX_TRACKED_COOLDOWN_MODELS
+): void {
+  for (const [modelKey, until] of cooldownMap) {
+    if (!Number.isFinite(until) || until <= now) {
+      cooldownMap.delete(modelKey);
+    }
+  }
+  while (cooldownMap.size > maxTracked) {
+    const oldestKey = cooldownMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    cooldownMap.delete(oldestKey);
+  }
+}
+
+export function markModelCooldown(
+  cooldownMap: Map<string, number>,
+  model: string,
+  now = Date.now(),
+  cooldownMs = MODEL_OVERLOAD_COOLDOWN_MS,
+  maxTracked = MAX_TRACKED_COOLDOWN_MODELS
+): void {
+  const key = model.trim().toLowerCase();
+  if (!key) return;
+  pruneExpiredModelCooldowns(cooldownMap, now, maxTracked);
+  cooldownMap.delete(key);
+  cooldownMap.set(key, now + Math.max(1_000, cooldownMs));
+  while (cooldownMap.size > maxTracked) {
+    const oldestKey = cooldownMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    cooldownMap.delete(oldestKey);
+  }
+}
+
+export function orderModelsWithCooldown(
+  cooldownMap: Map<string, number>,
+  models: string[],
+  now = Date.now()
+): { ordered: string[]; cooled: string[] } {
+  pruneExpiredModelCooldowns(cooldownMap, now);
+  const healthy: string[] = [];
+  const cooled: string[] = [];
+  for (const m of models) {
+    const until = cooldownMap.get(m.toLowerCase()) ?? 0;
+    if (until > now) {
+      cooled.push(m);
+    } else {
+      healthy.push(m);
+    }
+  }
+  return { ordered: [...healthy, ...cooled], cooled };
+}

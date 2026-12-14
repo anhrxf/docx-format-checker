@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import {
+  markModelCooldown,
+  modelCooldownUntil,
+  orderModelsWithCooldown,
   recordRateLimitAttempt,
   sanitizeContextParagraphs,
   sanitizeRawAiDocumentMap,
@@ -290,13 +293,12 @@ FOCUSED VERIFICATION TASKS:
    - Emit safe literal "textPatches" ({ find, replace, reason }) for clear typos without altering SQL/code, numbers, citations, or technical notations ("0..N", "1:N", "PK/FK").
 
 Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for target indices requiring changes (empty [] if all are false positives).`;
-const TOTAL_SERVER_BUDGET_MS = 52_000;
-const PASS1_PRO_TIMEOUT_MS = 18_000;
-const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
-const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
-const LITE_TIMEOUT_MS = 22_000;
-const MAX_LITE_503_RETRIES = 2;
-const LITE_503_RETRY_DELAYS_MS = [1_500, 2_500] as const;
+const TOTAL_SERVER_BUDGET_MS = 56_000;
+const PASS1_TIMEOUT_MS = 35_000;
+const PASS2_TIMEOUT_MS = 25_000;
+const VERIFY_FIX_TIMEOUT_MS = 30_000;
+const LITE_TIMEOUT_MS = 18_000;
+const MAX_KEY_ROTATIONS_PER_MODEL = 3;
 
 function sanitizeApiKeyToken(value: string): string {
   return value.trim().replace(/^["']+|["']+$/g, "").trim();
@@ -305,14 +307,25 @@ function sanitizeApiKeyToken(value: string): string {
 type GeminiApiProvider = "vertex" | "ai-studio";
 const MAX_AQ_PROVIDER_CACHE = 128;
 const aqKeyProviderCache = new Map<string, GeminiApiProvider>();
+let vertexCircuitBroken = false;
+
+function isVertexEnabledForEnv(): boolean {
+  return (
+    !vertexCircuitBroken &&
+    (process.env.GEMINI_USE_VERTEX ?? "").trim().toLowerCase() === "true"
+  );
+}
 
 function resolveInitialProviderForKey(apiKey: string): GeminiApiProvider {
-  if (!apiKey.startsWith("AQ.")) return "ai-studio";
+  if (!apiKey.startsWith("AQ.") || !isVertexEnabledForEnv()) {
+    return "ai-studio";
+  }
   return aqKeyProviderCache.get(apiKey) ?? "vertex";
 }
 
 function setCachedAqProvider(apiKey: string, provider: GeminiApiProvider): void {
   if (!apiKey.startsWith("AQ.")) return;
+  if (provider === "vertex" && !isVertexEnabledForEnv()) return;
   if (
     aqKeyProviderCache.size >= MAX_AQ_PROVIDER_CACHE &&
     !aqKeyProviderCache.has(apiKey)
@@ -323,6 +336,20 @@ function setCachedAqProvider(apiKey: string, provider: GeminiApiProvider): void 
     }
   }
   aqKeyProviderCache.set(apiKey, provider);
+}
+
+function isVertexForbiddenError(
+  status: number,
+  errorStatus: string,
+  errorReason: string,
+  errorMetadata: string,
+  fullErrorMessage: string
+): boolean {
+  if (status !== 403) return false;
+  const combined = `${errorStatus} ${errorReason} ${errorMetadata} ${fullErrorMessage}`;
+  return /SERVICE_DISABLED|PERMISSION_DENIED|BILLING_DISABLED|API_KEY_SERVICE_BLOCKED|has not been used in project|is disabled/i.test(
+    combined
+  );
 }
 
 function shouldSwitchAqProviderOnError(
@@ -387,6 +414,7 @@ function syncParentEnvInDev(): void {
       "GEMINI_API_TIER",
       "GEMINI_STRUCTURAL_MODEL",
       "GEMINI_BATCH_MODEL",
+      "GEMINI_USE_VERTEX",
       "GEMINI_MODEL",
     ]) {
       const nextVal = parsed.get(managedKey);
@@ -1172,7 +1200,14 @@ export async function POST(req: Request) {
     }
   }
 
-  const activeModels = modelChain.filter(
+  const { ordered: cooledOrderedChain, cooled: cooledModels } =
+    orderModelsWithCooldown(modelCooldownUntil, modelChain);
+  if (cooledModels.length > 0) {
+    console.warn(
+      `[ai-analyze] Cooldown active mode=${mode} demoted=[${cooledModels.join(",")}] chain=[${cooledOrderedChain.join(" -> ")}]`
+    );
+  }
+  const activeModels = cooledOrderedChain.filter(
     (m) => !exhaustedModels.has(m.toLowerCase())
   );
   if (activeModels.length === 0) {
@@ -1218,7 +1253,8 @@ export async function POST(req: Request) {
           ...(activeRules ? { activeRules } : {}),
         };
 
-  const deadlineAt = Date.now() + TOTAL_SERVER_BUDGET_MS;
+  const routeStartedAt = Date.now();
+  const deadlineAt = routeStartedAt + TOTAL_SERVER_BUDGET_MS;
   const attemptErrors: string[] = [];
   const diagnosticTrace: string[] = [];
   let lastStatus = 502;
@@ -1246,7 +1282,6 @@ export async function POST(req: Request) {
     rawPrefKeyIdx < apiKeys.length
       ? rawPrefKeyIdx
       : 0;
-  const exhaustedKeyIndexes = new Set<number>();
   const invalidKeyIndexes = new Set<number>();
   let currentKeyIdx = initialKeyIdx;
 
@@ -1265,25 +1300,30 @@ export async function POST(req: Request) {
     }
 
     const modelFailedKeyIndexes = new Set<number>();
-    const rateLimitedKeyIndexesForModel = new Set<number>();
-    const overloadKeyIndexesForModel = new Set<number>();
+    const remainingFallbackModels = activeModels.length - 1 - mIdx;
+    const fallbackReserveMs =
+      remainingFallbackModels > 0
+        ? Math.min(10_000, remainingFallbackModels * 5_000)
+        : 0;
 
     const isProModel = /-pro(?:-|$)/i.test(model);
     const isLiteModel = /-lite(?:-|$)/i.test(model);
-    const perModelTimeoutMs = isProModel
-      ? PASS1_PRO_TIMEOUT_MS
-      : isLiteModel
-        ? LITE_TIMEOUT_MS
-        : mode === "pass1-map"
-          ? PASS1_PRIMARY_TIMEOUT_MS
-          : PASS2_PRIMARY_TIMEOUT_MS;
-    const supportsLowThinking =
+    const perModelTimeoutMs = isLiteModel
+      ? LITE_TIMEOUT_MS
+      : mode === "pass1-map"
+        ? PASS1_TIMEOUT_MS
+        : mode === "verify-fix"
+          ? VERIFY_FIX_TIMEOUT_MS
+          : PASS2_TIMEOUT_MS;
+    const supportsThinkingLevel =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
+    const targetThinkingLevel: "MINIMAL" | "LOW" =
+      mode === "pass2-audit" && !isProModel ? "MINIMAL" : "LOW";
 
-    let omitThinkingConfig = !supportsLowThinking;
+    let omitThinkingConfig = !supportsThinkingLevel;
     let retriedThinking400 = false;
-    let lite503Retries = 0;
+    let keyRotationsUsed = 0;
     let retriedLite429 = false;
     let vertexApiVersion: "v1" | "v1beta1" = "v1";
     let retriedVertexBeta404 = false;
@@ -1304,17 +1344,26 @@ export async function POST(req: Request) {
       recordDiagnostic(pendingProviderDiag.entry, pendingProviderDiag.detail);
       pendingProviderDiag = null;
     };
-    const maxAttempts = Math.min(48, Math.max(6, apiKeys.length * 3 + 6));
+    const maxAttempts = Math.min(16, Math.max(4, MAX_KEY_ROTATIONS_PER_MODEL + 4));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const remainingMs = deadlineAt - Date.now();
-      if (remainingMs < 3_500) {
+      const minRequiredMs = remainingFallbackModels === 0 ? 2_500 : 3_500;
+      if (remainingMs < minRequiredMs) {
         flushPendingProviderDiag();
-        attemptErrors.push(`${model}: Timeout`);
+        markModelCooldown(modelCooldownUntil, model);
+        const timeoutEntry = `${model}: Timeout`;
+        attemptErrors.push(timeoutEntry);
+        recordDiagnostic(timeoutEntry);
         lastError = "AI_TIMEOUT";
         lastStatus = 504;
         lastReason = attemptErrors.join(" | ");
-        stopChain = true;
+        console.warn(
+          `[ai-analyze] Budget exhausted on ${model} mode=${mode} remaining=${remainingMs}ms elapsed=${Date.now() - routeStartedAt}ms`
+        );
+        if (remainingFallbackModels === 0 || remainingMs < 2_500) {
+          stopChain = true;
+        }
         break;
       }
 
@@ -1336,16 +1385,21 @@ export async function POST(req: Request) {
         temperature: 0,
         maxOutputTokens: 8192,
         ...(!omitThinkingConfig
-          ? { thinkingConfig: { thinkingLevel: "LOW" } }
+          ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } }
           : {}),
         responseMimeType: "application/json",
         responseSchema,
       };
 
+      const budgetForCurrentModelMs =
+        remainingFallbackModels > 0
+          ? Math.max(4_000, remainingMs - fallbackReserveMs)
+          : Math.max(2_500, remainingMs);
       const attemptTimeoutMs = Math.min(
         perModelTimeoutMs,
-        Math.max(4_000, remainingMs)
+        budgetForCurrentModelMs
       );
+      const attemptStartedAt = Date.now();
 
       try {
         const geminiRes = await fetch(endpoint, {
@@ -1367,6 +1421,8 @@ export async function POST(req: Request) {
         });
 
         if (!geminiRes.ok) {
+          const attemptElapsedMs = Date.now() - attemptStartedAt;
+          const totalElapsedMs = Date.now() - routeStartedAt;
           const status = geminiRes.status;
           const {
             errorStatus,
@@ -1379,19 +1435,51 @@ export async function POST(req: Request) {
           } = await parseGeminiErrorBody(geminiRes, apiKeys);
           const keyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
           const providerTag = isVertexEndpoint ? "vertex" : "ai-studio";
-          const serverFullDetail = `[${providerTag}] ${model}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${status}${errorStatus ? ` status=${errorStatus}` : ""}${errorReason ? ` reason=${errorReason}` : ""}${errorMetadata ? ` meta=(${errorMetadata})` : ""}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""}`;
+          const serverFullDetail = `[${providerTag}] ${model}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${status}${errorStatus ? ` status=${errorStatus}` : ""}${errorReason ? ` reason=${errorReason}` : ""}${errorMetadata ? ` meta=(${errorMetadata})` : ""}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""} elapsed=${attemptElapsedMs}ms`;
 
-          if (
-            isAqKey &&
-            !triedAqProviderSwitch &&
-            deadlineAt - Date.now() > 4_000 &&
-            shouldSwitchAqProviderOnError(
+          const vertexForbidden =
+            isVertexEndpoint &&
+            isVertexForbiddenError(
               status,
               errorStatus,
               errorReason,
               errorMetadata,
               fullErrorMessage
-            )
+            );
+          if (vertexForbidden) {
+            vertexCircuitBroken = true;
+            for (const [cachedKey, cachedProv] of aqKeyProviderCache.entries()) {
+              if (cachedProv === "vertex") aqKeyProviderCache.delete(cachedKey);
+            }
+            console.warn(
+              redactApiKeys(
+                `[ai-analyze] Vertex circuit breaker tripped: ${model}${keyLabel} HTTP ${status} (${errorReason || errorStatus || "PERMISSION_DENIED"}) elapsed=${attemptElapsedMs}ms -> permanently disabled for process lifetime`,
+                apiKeys
+              )
+            );
+          }
+
+          if (
+            isAqKey &&
+            !triedAqProviderSwitch &&
+            deadlineAt - Date.now() > 4_000 &&
+            (isVertexEndpoint
+              ? vertexForbidden ||
+                shouldSwitchAqProviderOnError(
+                  status,
+                  errorStatus,
+                  errorReason,
+                  errorMetadata,
+                  fullErrorMessage
+                )
+              : isVertexEnabledForEnv() &&
+                shouldSwitchAqProviderOnError(
+                  status,
+                  errorStatus,
+                  errorReason,
+                  errorMetadata,
+                  fullErrorMessage
+                ))
           ) {
             aqKeyProviderCache.delete(activeApiKey);
             pendingProviderDiag = {
@@ -1452,14 +1540,22 @@ export async function POST(req: Request) {
             status === 400 &&
             !omitThinkingConfig &&
             !retriedThinking400 &&
-            /thinking/i.test(`${errorStatus} ${errorMessage}`) &&
+            /thinking/i.test(`${errorStatus} ${errorMessage} ${fullErrorMessage}`) &&
             deadlineAt - Date.now() > 4_000
           ) {
+            console.warn(
+              redactApiKeys(
+                `[ai-analyze] [${providerTag}] ${model}${keyLabel} mode=${mode} HTTP 400 thinking unsupported (${targetThinkingLevel}) elapsed=${attemptElapsedMs}ms -> retrying same model without thinkingConfig`,
+                apiKeys
+              )
+            );
             retriedThinking400 = true;
             omitThinkingConfig = true;
             continue;
           }
 
+          // Error per-key (401/403/429): rotasi maksimal MAX_KEY_ROTATIONS_PER_MODEL (3) key pada model yang sama,
+          // lalu segera lanjut ke model berikutnya agar fallback safety-net tetap punya cukup waktu.
           if (status === 401 || status === 403 || status === 429) {
             flushPendingProviderDiag();
             const perKeyDiag = formatConciseAttemptError(
@@ -1474,51 +1570,23 @@ export async function POST(req: Request) {
 
             modelFailedKeyIndexes.add(currentKeyIdx);
             if (status === 401) invalidKeyIndexes.add(currentKeyIdx);
-            if (status === 429) {
-              exhaustedKeyIndexes.add(currentKeyIdx);
-              rateLimitedKeyIndexesForModel.add(currentKeyIdx);
-            }
 
-            const nextKeyIdx = findNextAvailableKeyIndex(
-              new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
-              apiKeys.length,
-              currentKeyIdx
-            );
+            const canRotateKey =
+              keyRotationsUsed < MAX_KEY_ROTATIONS_PER_MODEL &&
+              (remainingFallbackModels === 0 ||
+                deadlineAt - Date.now() > fallbackReserveMs + 2_500);
+            const nextKeyIdx = canRotateKey
+              ? findNextAvailableKeyIndex(
+                  new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
+                  apiKeys.length,
+                  currentKeyIdx
+                )
+              : -1;
             if (nextKeyIdx !== -1) {
+              keyRotationsUsed++;
               currentKeyIdx = nextKeyIdx;
               resetPerKeyAttemptState(currentKeyIdx);
               continue;
-            }
-
-            if (
-              status === 429 &&
-              isLiteModel &&
-              overloadKeyIndexesForModel.size > 0 &&
-              lite503Retries < MAX_LITE_503_RETRIES
-            ) {
-              const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
-              if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
-                const blocked = new Set([
-                  ...rateLimitedKeyIndexesForModel,
-                  ...invalidKeyIndexes,
-                ]);
-                const retry503KeyIdx = findNextAvailableKeyIndex(
-                  blocked,
-                  apiKeys.length,
-                  currentKeyIdx
-                );
-                if (retry503KeyIdx !== -1) {
-                  lite503Retries++;
-                  modelFailedKeyIndexes.clear();
-                  for (const idx of rateLimitedKeyIndexesForModel) {
-                    modelFailedKeyIndexes.add(idx);
-                  }
-                  currentKeyIdx = retry503KeyIdx;
-                  resetPerKeyAttemptState(currentKeyIdx);
-                  await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
-                  continue;
-                }
-              }
             }
 
             if (
@@ -1533,20 +1601,25 @@ export async function POST(req: Request) {
                 5_000,
                 Math.max(500, retryDelayMs ?? 4_000)
               );
-              if (deadlineAt - Date.now() > waitMs + 4_000) {
+              if (deadlineAt - Date.now() > waitMs + fallbackReserveMs + 2_500) {
                 modelFailedKeyIndexes.delete(currentKeyIdx);
-                exhaustedKeyIndexes.delete(currentKeyIdx);
                 retriedLite429 = true;
                 await new Promise((resolve) => setTimeout(resolve, waitMs));
                 continue;
               }
             }
 
-            const mostlyOverload =
-              status === 429 &&
-              overloadKeyIndexesForModel.size >=
-                Math.max(1, rateLimitedKeyIndexesForModel.size);
-            if (status === 429 && !mostlyOverload) {
+            // Mulai model berikutnya pada key yang belum gagal di model ini (jika tersedia)
+            const nextModelStartKey = findNextAvailableKeyIndex(
+              new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
+              apiKeys.length,
+              currentKeyIdx
+            );
+            if (nextModelStartKey !== -1) {
+              currentKeyIdx = nextModelStartKey;
+            }
+
+            if (status === 429) {
               exhaustedModels.add(modelLower);
               if (clientRetryAfterMs !== undefined) {
                 lastClientRetryAfterMs = Math.max(
@@ -1555,79 +1628,37 @@ export async function POST(req: Request) {
                 );
               }
             }
-            const reportedStatus = mostlyOverload ? 503 : status;
-            attemptErrors.push(
-              formatConciseAttemptError(
-                model,
-                reportedStatus,
-                errorStatus,
-                errorMessage,
-                errorReason
-              )
+            const fallbackReasonStr = formatConciseAttemptError(
+              model,
+              status,
+              errorStatus,
+              errorMessage,
+              errorReason
             );
+            attemptErrors.push(fallbackReasonStr);
             lastError = "AI_UPSTREAM_ERROR";
-            lastStatus = reportedStatus;
+            lastStatus = status;
             lastReason = attemptErrors.join(" | ");
 
             if (status === 401 && invalidKeyIndexes.size >= apiKeys.length) {
               stopChain = true;
+            } else if (mIdx + 1 < activeModels.length) {
+              console.warn(
+                redactApiKeys(
+                  `[ai-analyze] Fallback mode=${mode} ${model} -> ${activeModels[mIdx + 1]} reason="${fallbackReasonStr}" elapsed=${attemptElapsedMs}ms total=${totalElapsedMs}ms`,
+                  apiKeys
+                )
+              );
             }
             break;
           }
 
-          // Pada HTTP 503: putar dulu seluruh API key yang belum dicoba untuk model ini (250ms),
-          // baru lakukan backoff temporal (1500ms, 2500ms) pada -lite bila semua key sama-sama padat.
-          if (status === 503) {
-            modelFailedKeyIndexes.add(currentKeyIdx);
-            overloadKeyIndexesForModel.add(currentKeyIdx);
-            const untriedKeyIdx =
-              apiKeys.length > 1
-                ? findNextAvailableKeyIndex(
-                    new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
-                    apiKeys.length,
-                    currentKeyIdx
-                  )
-                : -1;
-            if (untriedKeyIdx !== -1 && deadlineAt - Date.now() > 4_000) {
-              flushPendingProviderDiag();
-              recordDiagnostic(
-                formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel),
-                serverFullDetail
-              );
-              currentKeyIdx = untriedKeyIdx;
-              resetPerKeyAttemptState(currentKeyIdx);
-              await new Promise((resolve) => setTimeout(resolve, 250));
-              continue;
-            }
-            if (isLiteModel && lite503Retries < MAX_LITE_503_RETRIES) {
-              const retryWaitMs = LITE_503_RETRY_DELAYS_MS[lite503Retries] ?? 2_500;
-              if (deadlineAt - Date.now() > retryWaitMs + 3_700) {
-                flushPendingProviderDiag();
-                recordDiagnostic(
-                  formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason, keyLabel),
-                  serverFullDetail
-                );
-                lite503Retries++;
-                modelFailedKeyIndexes.clear();
-                for (const idx of rateLimitedKeyIndexesForModel) {
-                  modelFailedKeyIndexes.add(idx);
-                }
-                const nextBackoffKeyIdx = findNextAvailableKeyIndex(
-                  new Set([...modelFailedKeyIndexes, ...invalidKeyIndexes]),
-                  apiKeys.length,
-                  currentKeyIdx
-                );
-                if (nextBackoffKeyIdx !== -1) {
-                  currentKeyIdx = nextBackoffKeyIdx;
-                  resetPerKeyAttemptState(currentKeyIdx);
-                }
-                await new Promise((resolve) => setTimeout(resolve, retryWaitMs));
-                continue;
-              }
-            }
-          }
-
+          // Error level-model (503/500/502/504/404/400): JANGAN rotasi key pada model yang sama!
+          // Segera keluar dari loop model ini, tandai cooldown bila 503/504, dan pindah ke model berikutnya.
           flushPendingProviderDiag();
+          if (status === 503 || status === 504) {
+            markModelCooldown(modelCooldownUntil, model);
+          }
           const modelDiag = formatConciseAttemptError(
             model,
             status,
@@ -1637,16 +1668,30 @@ export async function POST(req: Request) {
             keyLabel
           );
           recordDiagnostic(modelDiag, serverFullDetail);
-          attemptErrors.push(
-            formatConciseAttemptError(model, status, errorStatus, errorMessage, errorReason)
+          const modelAttemptSummary = formatConciseAttemptError(
+            model,
+            status,
+            errorStatus,
+            errorMessage,
+            errorReason
           );
+          attemptErrors.push(modelAttemptSummary);
           lastError = "AI_UPSTREAM_ERROR";
-          lastStatus = status === 503 ? 503 : 502;
+          lastStatus = status === 503 ? 503 : status === 504 ? 504 : 502;
           lastReason = attemptErrors.join(" | ");
+          if (mIdx + 1 < activeModels.length) {
+            console.warn(
+              redactApiKeys(
+                `[ai-analyze] Fallback mode=${mode} ${model} -> ${activeModels[mIdx + 1]} reason="${modelAttemptSummary}" elapsed=${attemptElapsedMs}ms total=${totalElapsedMs}ms`,
+                apiKeys
+              )
+            );
+          }
           break;
         }
 
         pendingProviderDiag = null;
+        modelCooldownUntil.delete(modelLower);
         if (isAqKey) {
           setCachedAqProvider(activeApiKey, aqProvider);
         }
@@ -1687,6 +1732,14 @@ export async function POST(req: Request) {
           attemptErrors.length > 0
             ? redactApiKeys(attemptErrors.join(" | "), apiKeys)
             : undefined;
+        if (fallbackOccurred) {
+          console.warn(
+            redactApiKeys(
+              `[ai-analyze] Fallback succeeded mode=${mode} requested=${requestedModel} modelUsed=${model} elapsed=${Date.now() - attemptStartedAt}ms total=${Date.now() - routeStartedAt}ms${fallbackReason ? ` reason="${fallbackReason}"` : ""}`,
+              apiKeys
+            )
+          );
+        }
 
         if (mode === "pass1-map") {
           const sanitizedMap = sanitizeRawAiDocumentMap(
@@ -1735,11 +1788,16 @@ export async function POST(req: Request) {
           source: "ai" as const,
         });
       } catch (err) {
+        const attemptElapsedMs = Date.now() - attemptStartedAt;
+        const totalElapsedMs = Date.now() - routeStartedAt;
         flushPendingProviderDiag();
         const isTimeout =
           err instanceof Error &&
           (err.name === "TimeoutError" || err.name === "AbortError");
         const isJsonErr = err instanceof SyntaxError;
+        if (isTimeout) {
+          markModelCooldown(modelCooldownUntil, model);
+        }
         const catchEntry = isTimeout
           ? `${model}: Timeout`
           : isJsonErr
@@ -1751,11 +1809,23 @@ export async function POST(req: Request) {
         lastStatus = isTimeout ? 504 : 502;
         lastReason = attemptErrors.join(" | ");
 
-        if (mIdx + 1 < activeModels.length && deadlineAt - Date.now() > 4_400) {
+        if (mIdx + 1 < activeModels.length && deadlineAt - Date.now() >= 2_500) {
+          console.warn(
+            redactApiKeys(
+              `[ai-analyze] ${isTimeout ? "Timeout" : "Attempt error"} mode=${mode} ${model} -> ${activeModels[mIdx + 1]} reason="${catchEntry}" elapsed=${attemptElapsedMs}ms total=${totalElapsedMs}ms`,
+              apiKeys
+            )
+          );
           if (!isTimeout) {
             await new Promise((resolve) => setTimeout(resolve, 250));
           }
         } else {
+          console.warn(
+            redactApiKeys(
+              `[ai-analyze] ${isTimeout ? "Timeout" : "Attempt error"} mode=${mode} ${model} (chain stopped) reason="${catchEntry}" elapsed=${attemptElapsedMs}ms total=${totalElapsedMs}ms`,
+              apiKeys
+            )
+          );
           stopChain = true;
         }
         break;
@@ -1763,12 +1833,23 @@ export async function POST(req: Request) {
     }
   }
 
+  const dedupedModelAttempts: string[] = [];
+  for (const entry of attemptErrors) {
+    if (!dedupedModelAttempts.includes(entry)) {
+      dedupedModelAttempts.push(entry);
+    }
+  }
+  // Pertahankan rincian per-key untuk penolakan key 401/403 (mis. BILLING_DISABLED vs SERVICE_DISABLED),
+  // namun untuk kegagalan model/kuota tampilkan 1 ringkasan per model unik agar seluruh rantai model terlihat jelas.
   const finalDiagSource =
-    diagnosticTrace.length > attemptErrors.length ? diagnosticTrace : attemptErrors;
+    (lastStatus === 401 || lastStatus === 403) &&
+    diagnosticTrace.length > dedupedModelAttempts.length
+      ? diagnosticTrace
+      : dedupedModelAttempts;
   const safeAttemptErrors = finalDiagSource.map((e) => redactApiKeys(e, apiKeys));
   const safeReason = redactApiKeys(
     safeAttemptErrors.length > 0
-      ? summarizeConciseFallbackReasons(safeAttemptErrors, 3)
+      ? summarizeConciseFallbackReasons(safeAttemptErrors, Math.max(3, activeModels.length))
       : lastReason,
     apiKeys
   );
