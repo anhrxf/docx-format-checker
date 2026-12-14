@@ -261,13 +261,13 @@ const FREE_STRUCTURAL_FALLBACK_CHAIN = [
   "gemini-3.5-flash-lite",
 ] as const;
 const FREE_BATCH_FALLBACK_CHAIN = [
-  "gemini-3.7-flash",
   "gemini-3.5-flash-lite",
+  "gemini-3.7-flash",
 ] as const;
 const PAID_STRUCTURAL_FALLBACK_CHAIN = [
   "gemini-3.8-pro",
-  "gemini-3.8-flash",
   "gemini-3.7-flash",
+  "gemini-3.8-flash",
 ] as const;
 const PAID_BATCH_FALLBACK_CHAIN = [
   "gemini-3.7-flash",
@@ -292,9 +292,9 @@ FOCUSED VERIFICATION TASKS:
 
 Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for target indices requiring changes (empty [] if all are false positives).`;
 const TOTAL_SERVER_BUDGET_MS = 56_000;
-const PASS1_TIMEOUT_MS = 35_000;
+const PASS1_TIMEOUT_MS = 32_000;
 const PASS2_TIMEOUT_MS = 20_000;
-const VERIFY_FIX_TIMEOUT_MS = 30_000;
+const VERIFY_FIX_TIMEOUT_MS = 28_000;
 const LITE_TIMEOUT_MS = 18_000;
 const MAX_KEY_ROTATIONS_PER_MODEL = 3;
 
@@ -1281,12 +1281,19 @@ export async function POST(req: Request) {
       ? rawPrefKeyIdx
       : 0;
   const invalidKeyIndexes = new Set<number>();
+  const attemptedModelsInRequest = new Set<string>();
   let currentKeyIdx = initialKeyIdx;
 
   for (let mIdx = 0; mIdx < activeModels.length && !stopChain; mIdx++) {
     const model = activeModels[mIdx];
     const modelLower = model.toLowerCase();
-    if (exhaustedModels.has(modelLower)) continue;
+    if (
+      exhaustedModels.has(modelLower) ||
+      attemptedModelsInRequest.has(modelLower)
+    ) {
+      continue;
+    }
+    attemptedModelsInRequest.add(modelLower);
     if (invalidKeyIndexes.has(currentKeyIdx)) {
       const validKeyIdx = findNextAvailableKeyIndex(
         invalidKeyIndexes,
@@ -1323,7 +1330,7 @@ export async function POST(req: Request) {
         : isGemini37 && !isProModel
           ? mode === "pass2-audit"
             ? [{ thinkingBudget: 0 }, { thinkingLevel: "MINIMAL" }, undefined]
-            : [{ thinkingBudget: 1024 }, { thinkingLevel: "LOW" }, undefined]
+            : [{ thinkingBudget: 512 }, { thinkingLevel: "LOW" }, undefined]
           : mode === "pass2-audit" && !isProModel
             ? [{ thinkingLevel: "MINIMAL" }, undefined]
             : [{ thinkingLevel: "LOW" }, undefined];

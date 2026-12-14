@@ -2619,18 +2619,18 @@ async function verifyHybridAiMode() {
     );
     assert.equal(res200.status, 200, `Expected 200 from /api/ai-analyze, got ${res200.status}`);
     assert.ok(
-      capturedGeminiUrls[0].includes("gemini-3.7-flash:generateContent"),
-      `Expected free tier default model gemini-3.7-flash when env overrides unset, got ${capturedGeminiUrls[0]}`
+      capturedGeminiUrls[0].includes("gemini-3.5-flash-lite:generateContent"),
+      `Expected free tier default pass2 model gemini-3.5-flash-lite when env overrides unset, got ${capturedGeminiUrls[0]}`
     );
     assert.equal(capturedConfigs[0]?.headers?.["x-goog-api-key"], "dummy-test-key");
-    assert.equal(capturedConfigs[0]?.generationConfig?.thinkingConfig?.thinkingBudget, 0, "pass2-audit on gemini-3.7-flash must use thinkingBudget: 0");
+    assert.equal(capturedConfigs[0]?.generationConfig?.thinkingConfig, undefined, "pass2-audit on gemini-3.5-flash-lite must omit thinkingConfig");
     assert.equal(capturedConfigs[0]?.generationConfig?.temperature, 0, "generationConfig must use temperature: 0");
     assert.equal(capturedConfigs[0]?.generationConfig?.maxOutputTokens, 8192, "generationConfig must set maxOutputTokens: 8192");
 
     const json200 = await res200.json();
     assert.equal(json200.tier, "free");
-    assert.equal(json200.modelUsed, "gemini-3.7-flash");
-    assert.equal(json200.winningModel, "gemini-3.7-flash");
+    assert.equal(json200.modelUsed, "gemini-3.5-flash-lite");
+    assert.equal(json200.winningModel, "gemini-3.5-flash-lite");
     assert.equal(json200.batchesCompleted, 1);
     assert.equal(json200.batchesTotal, 1);
     assert.equal(json200.fallbackOccurred, false);
@@ -2720,19 +2720,17 @@ async function verifyHybridAiMode() {
     assert.equal(resFallback200.status, 200, "Immediate 503->lite fallback must return 200");
     assert.equal(
       capturedGeminiUrls.length,
-      3,
-      `Expected 3 attempts (3.8 -> 3.7 -> 3.5-flash-lite), got ${capturedGeminiUrls.length}`
+      2,
+      `Expected 2 attempts (3.8 -> 3.5-flash-lite), got ${capturedGeminiUrls.length}`
     );
     assert.ok(capturedGeminiUrls[0].includes("gemini-3.8-flash"));
-    assert.ok(capturedGeminiUrls[1].includes("gemini-3.7-flash"));
-    assert.ok(capturedGeminiUrls[2].includes("gemini-3.5-flash-lite"));
+    assert.ok(capturedGeminiUrls[1].includes("gemini-3.5-flash-lite"));
     assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingLevel, "MINIMAL", "pass2-audit on 3.8-flash must use MINIMAL thinking");
     assert.equal(capturedConfigs[0]?.temperature, 0);
     assert.equal(capturedConfigs[0]?.maxOutputTokens, 8192);
-    assert.equal(capturedConfigs[1]?.thinkingConfig?.thinkingBudget, 0, "pass2-audit on 3.7-flash must use thinkingBudget: 0");
-    assert.equal(capturedConfigs[2]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
-    assert.equal(capturedConfigs[2]?.temperature, 0);
-    assert.equal(capturedConfigs[2]?.maxOutputTokens, 8192);
+    assert.equal(capturedConfigs[1]?.thinkingConfig, undefined, "gemini-3.5-flash-lite fallback MUST omit thinkingConfig");
+    assert.equal(capturedConfigs[1]?.temperature, 0);
+    assert.equal(capturedConfigs[1]?.maxOutputTokens, 8192);
     const jsonFallback200 = await resFallback200.json();
     assert.equal(jsonFallback200.requestedModel, "gemini-3.8-flash");
     assert.equal(jsonFallback200.modelUsed, "gemini-3.5-flash-lite");
@@ -3059,7 +3057,7 @@ async function verifyHybridAiMode() {
       `Subsequent batch must skip exhausted gemini-3.5-flash-lite immediately; got ${JSON.stringify(quota429Urls)}`
     );
 
-    // Invalid GEMINI_BATCH_MODEL defaults cleanly to gemini-3.7-flash; Pass 1 with GEMINI_STRUCTURAL_MODEL=gemini-3.7-flash + HTTP 400 /thinking/i falls back thinkingBudget: 1024 -> thinkingLevel: LOW -> omit
+    // Invalid GEMINI_BATCH_MODEL defaults cleanly to gemini-3.5-flash-lite; Pass 1 with GEMINI_STRUCTURAL_MODEL=gemini-3.7-flash + HTTP 400 /thinking/i falls back thinkingBudget: 512 -> thinkingLevel: LOW -> omit
     process.env.GEMINI_BATCH_MODEL = "not a valid model!";
     delete process.env.GEMINI_STRUCTURAL_MODEL;
     capturedGeminiUrls = [];
@@ -3074,7 +3072,7 @@ async function verifyHybridAiMode() {
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     };
-    const res37Default = await aiAnalyzePost(
+    const resLiteDefault = await aiAnalyzePost(
       new Request("http://localhost/api/ai-analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.0.6" },
@@ -3083,10 +3081,10 @@ async function verifyHybridAiMode() {
         }),
       })
     );
-    assert.equal(res37Default.status, 200);
-    assert.ok(capturedGeminiUrls[0].includes("gemini-3.7-flash"));
+    assert.equal(resLiteDefault.status, 200);
+    assert.ok(capturedGeminiUrls[0].includes("gemini-3.5-flash-lite"));
     assert.equal(capturedConfigs[0]?.temperature, 0);
-    assert.equal(capturedConfigs[0]?.thinkingConfig?.thinkingBudget, 0);
+    assert.equal(capturedConfigs[0]?.thinkingConfig, undefined);
 
     delete process.env.GEMINI_BATCH_MODEL;
     process.env.GEMINI_STRUCTURAL_MODEL = "gemini-3.7-flash";
@@ -3127,7 +3125,7 @@ async function verifyHybridAiMode() {
     assert.equal(resThinking400Healed.status, 200, "HTTP 400 matching /thinking/i must auto-retry same model cleanly");
     assert.equal(thinking400Urls.length, 3);
     assert.ok(thinking400Urls.every((u) => u.includes("gemini-3.7-flash")));
-    assert.equal(thinking400Configs[0]?.thinkingConfig?.thinkingBudget, 1024);
+    assert.equal(thinking400Configs[0]?.thinkingConfig?.thinkingBudget, 512);
     assert.equal(thinking400Configs[1]?.thinkingConfig?.thinkingLevel, "LOW");
     assert.equal(thinking400Configs[2]?.thinkingConfig, undefined);
     const jsonThinkingHealed = await resThinking400Healed.json();
@@ -3202,7 +3200,7 @@ async function verifyHybridAiMode() {
     assert.equal(res429.status, 429);
     const json429 = await res429.json();
     assert.ok(
-      json429.reason.includes("gemini-3.7-flash: 429 (kuota)") &&
+      json429.reason.includes("gemini-3.5-flash-lite: 429 (kuota)") &&
         !json429.reason.includes("https://"),
       `Expected concise 429 reason without URL dump, got ${json429.reason}`
     );
@@ -3222,7 +3220,7 @@ async function verifyHybridAiMode() {
     assert.equal(resTimeout.status, 504);
     const jsonTimeout = await resTimeout.json();
     assert.ok(
-      jsonTimeout.reason.includes("gemini-3.7-flash: Timeout"),
+      jsonTimeout.reason.includes("gemini-3.5-flash-lite: Timeout"),
       `Expected concise per-model timeout diagnostic, got ${jsonTimeout.reason}`
     );
     assert.equal(jsonTimeout.batchesCompleted, 0);
@@ -4248,7 +4246,7 @@ async function verifyTwoPassAiAndVerifier() {
     assert.equal(pass1Urls.length, 2, `Expected 2 attempts (3.7 -> 3.5-lite), got ${pass1Urls.length}`);
     assert.ok(pass1Urls[0].includes("gemini-3.7-flash"));
     assert.ok(pass1Urls[1].includes("gemini-3.5-flash-lite"));
-    assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingBudget, 1024);
+    assert.equal(pass1Configs[0]?.thinkingConfig?.thinkingBudget, 512);
     assert.equal(pass1Configs[1]?.thinkingConfig, undefined, "Lite fallback MUST omit thinkingConfig on Pass 1");
     const jsonPass1 = await resPass1.json();
     assert.equal(jsonPass1.requestedModel, "gemini-3.7-flash");
@@ -6448,7 +6446,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       assert.equal(
         aqSwitchCalls[2].url,
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash:generateContent"
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
       );
       assert.equal(aqSwitchCalls[2].xGoogKey, "AQ.FreshPoolKeyAfterBreaker99");
     } finally {
@@ -9476,8 +9474,8 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(vJson.modelUsed, "gemini-3.7-flash");
       assert.equal(
         capturedBodies[0]?.generationConfig?.thinkingConfig?.thinkingBudget,
-        1024,
-        "verify-fix on gemini-3.7-flash must pass thinkingBudget 1024"
+        512,
+        "verify-fix on gemini-3.7-flash must pass thinkingBudget 512"
       );
       assert.equal(vJson.paragraphDecisions?.[0]?.italicTerms?.[0], "General Manager");
 
@@ -9941,13 +9939,14 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       assert.equal(resOver30kBody.status, 400, "Serialized request > 30,000 chars must return 400");
 
-      // 2. Default tier === "free": Pass 2 chain [3.7-flash -> 3.5-flash-lite] falls back immediately on TimeoutError without stalling
+      // 2. Default tier === "free" Hybrid Routing:
+      //    pass2-audit chain is [gemini-3.5-flash-lite -> gemini-3.7-flash] (fast 1-2s batches first, falls back cleanly on TimeoutError)
       const freePass2Trace = [];
       const freeFallStart = Date.now();
       globalThis.fetch = async (url) => {
         const u = String(url);
         freePass2Trace.push(u);
-        if (u.includes("gemini-3.7-flash")) {
+        if (u.includes("gemini-3.5-flash-lite")) {
           const timeoutErr = new Error("Upstream timeout");
           timeoutErr.name = "TimeoutError";
           throw timeoutErr;
@@ -9986,15 +9985,15 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       const elapsedMs = Date.now() - freeFallStart;
       assert.equal(resFreeFallback.status, 200);
-      assert.equal(freePass2Trace.length, 2, `Expected exact 2-hop free chain (3.7 -> 3.5-lite), got ${JSON.stringify(freePass2Trace)}`);
-      assert.ok(freePass2Trace[0].includes("gemini-3.7-flash"));
-      assert.ok(freePass2Trace[1].includes("gemini-3.5-flash-lite"));
+      assert.equal(freePass2Trace.length, 2, `Expected exact 2-hop free pass2 chain (3.5-lite -> 3.7-flash), got ${JSON.stringify(freePass2Trace)}`);
+      assert.ok(freePass2Trace[0].includes("gemini-3.5-flash-lite"));
+      assert.ok(freePass2Trace[1].includes("gemini-3.7-flash"));
       assert.ok(elapsedMs < 1000, `Free tier Pass 2 timeout fallback must not stall; took ${elapsedMs}ms`);
       const jsonFreeFallback = await resFreeFallback.json();
       assert.equal(jsonFreeFallback.tier, "free");
-      assert.equal(jsonFreeFallback.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonFreeFallback.modelUsed, "gemini-3.7-flash");
 
-      // 3. GEMINI_API_TIER="paid": pass1/verify-fix start at gemini-3.8-pro -> 3.8-flash -> 3.7-flash; pass2 starts at 3.7-flash -> 3.8-flash -> 3.5-flash-lite
+      // 3. GEMINI_API_TIER="paid": pass1/verify-fix start at gemini-3.8-pro -> 3.7-flash -> 3.8-flash; pass2 starts at 3.7-flash -> 3.8-flash -> 3.5-flash-lite
       modelCooldownUntil.clear();
       process.env.GEMINI_API_TIER = "paid";
       const paidModelsHit = [];
@@ -10084,6 +10083,33 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(jsonPaidPass2.modelUsed, "gemini-3.7-flash");
       assert.deepEqual(paidModelsHit, ["gemini-3.8-pro", "gemini-3.8-pro", "gemini-3.7-flash"]);
 
+      // Paid structural chain order trace: 3.8-pro -> 3.7-flash -> 3.8-flash
+      modelCooldownUntil.clear();
+      const paidStructuralTrace = [];
+      globalThis.fetch = async (url) => {
+        const match = String(url).match(/models\/([^:]+):generateContent/);
+        if (match) paidStructuralTrace.push(match[1]);
+        return new Response(
+          JSON.stringify({ error: { status: "NOT_FOUND", message: "Trace paid structural" } }),
+          { status: 404 }
+        );
+      };
+      await aiAnalyzePost(
+        new Request("http://127.0.0.1/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "127.0.29.6b" },
+          body: JSON.stringify({
+            mode: "pass1-map",
+            outline: [{ index: 0, text: "BAB I", localRole: "h1" }],
+          }),
+        })
+      );
+      assert.deepEqual(
+        paidStructuralTrace,
+        ["gemini-3.8-pro", "gemini-3.7-flash", "gemini-3.8-flash"],
+        "Paid structural chain must follow [3.8-pro, 3.7-flash, 3.8-flash]"
+      );
+
       // 4. Deduplicated trimmed env overrides: GEMINI_STRUCTURAL_MODEL & GEMINI_BATCH_MODEL
       modelCooldownUntil.clear();
       process.env.GEMINI_API_TIER = "free";
@@ -10142,7 +10168,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         "GEMINI_BATCH_MODEL must be first and deduplicated in free pass2 chain"
       );
 
-      // 5. Default AI Studio routing + 8-key pool per-key 429 cap (max 3 rotations per model -> advances to 3.5-flash-lite on key#5)
+      // 5. Default AI Studio routing + 8-key pool per-key 429 cap on free pass2-audit (3.5-flash-lite x 4 -> 3.7-flash on key#5)
       modelCooldownUntil.clear();
       delete process.env.GEMINI_USE_VERTEX;
       delete process.env.GEMINI_STRUCTURAL_MODEL;
@@ -10158,7 +10184,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         const u = String(url);
         const xKey = init?.headers?.["x-goog-api-key"] ?? "";
         eightKeyCalls.push({ url: u, xKey });
-        if (u.includes("gemini-3.7-flash")) {
+        if (u.includes("gemini-3.5-flash-lite")) {
           return new Response(
             JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota 429 on pool key" } }),
             { status: 429 }
@@ -10198,12 +10224,12 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       assert.equal(resEightKeys.status, 200);
       assert.equal(
-        eightKeyCalls.filter((c) => c.url.includes("gemini-3.7-flash")).length,
+        eightKeyCalls.filter((c) => c.url.includes("gemini-3.5-flash-lite")).length,
         4,
-        `Expected max 1 + 3 key rotations (4 attempts) on 3.7-flash with 429, got ${JSON.stringify(eightKeyCalls)}`
+        `Expected max 1 + 3 key rotations (4 attempts) on 3.5-flash-lite with 429, got ${JSON.stringify(eightKeyCalls)}`
       );
-      assert.equal(eightKeyCalls.length, 5, "Attempt #5 must move to gemini-3.5-flash-lite with Key #5");
-      assert.ok(eightKeyCalls[4].url.includes("gemini-3.5-flash-lite"));
+      assert.equal(eightKeyCalls.length, 5, "Attempt #5 must move to gemini-3.7-flash with Key #5");
+      assert.ok(eightKeyCalls[4].url.includes("gemini-3.7-flash"));
       assert.equal(eightKeyCalls[4].xKey, "AQ.PoolEightKey_5_Token");
       assert.equal(
         eightKeyCalls.some((c) => c.url.includes("aiplatform.googleapis.com")),
@@ -10212,11 +10238,11 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       const jsonEightKeys = await resEightKeys.json();
       assert.equal(jsonEightKeys.keyCount, 8);
-      assert.equal(jsonEightKeys.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonEightKeys.modelUsed, "gemini-3.7-flash");
       assert.equal(jsonEightKeys.activeKeyIndex, 4);
       modelCooldownUntil.clear();
 
-      // 6. Mode-tuned thinkingConfig (thinkingBudget 0 on pass2, thinkingBudget 1024->LOW on pass1/verify) + AbortSignal.timeout budgets
+      // 6. Mode-tuned thinkingConfig (thinkingBudget 0 on 3.7 pass2, thinkingBudget 512->LOW on pass1/verify) + AbortSignal.timeout budgets
       delete process.env.GEMINI_API_KEYS;
       process.env.GEMINI_API_KEY = "AIzaSyTimeoutThinkingTestKey29";
       const origAbortTimeout = AbortSignal.timeout;
@@ -10231,6 +10257,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
 
       try {
         // 6a. Pass 2 on gemini-3.7-flash sends thinkingBudget: 0; 400 fallback -> thinkingLevel: MINIMAL; timeout = 20_000ms
+        process.env.GEMINI_BATCH_MODEL = "gemini-3.7-flash";
         const p2Configs = [];
         globalThis.fetch = async (_url, init) => {
           const genCfg = JSON.parse(String(init?.body ?? "{}")).generationConfig;
@@ -10260,17 +10287,22 @@ async function verifyUniversalArchetypesAndSelfHealing() {
             }),
           })
         );
+        delete process.env.GEMINI_BATCH_MODEL;
         assert.equal(resP2BudgetFallback.status, 200);
         assert.equal(p2Configs.length, 2);
         assert.equal(p2Configs[0]?.thinkingConfig?.thinkingBudget, 0);
         assert.equal(p2Configs[1]?.thinkingConfig?.thinkingLevel, "MINIMAL");
-        assert.equal(recordedTimeouts[0], 20_000, `pass2 timeout must be 20_000ms, got ${recordedTimeouts[0]}`);
+        assert.equal(recordedTimeouts[0], 20_000, `pass2 3.7-flash timeout must be 20_000ms, got ${recordedTimeouts[0]}`);
 
-        // 6b. pass1-map (35_000ms, thinkingBudget: 1024), verify-fix (30_000ms, thinkingBudget: 1024), flash-lite fallback (18_000ms) & elapsed ms warn log
+        // 6b. pass1-map (32_000ms, thinkingBudget: 512), verify-fix (28_000ms, thinkingBudget: 512), flash-lite fallback (18_000ms) & same-request non-repeat check
         recordedTimeouts.length = 0;
         capturedWarnLogs.length = 0;
-        globalThis.fetch = async (url) => {
+        const seenPass1Urls = [];
+        const seenPass1Budgets = [];
+        globalThis.fetch = async (url, init) => {
           const u = String(url);
+          seenPass1Urls.push(u);
+          seenPass1Budgets.push(JSON.parse(String(init?.body ?? "{}")).generationConfig?.thinkingConfig?.thinkingBudget);
           if (u.includes("gemini-3.7-flash")) {
             const te = new Error("Timed out");
             te.name = "TimeoutError";
@@ -10322,9 +10354,10 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         );
         assert.deepEqual(
           recordedTimeouts.slice(0, 2),
-          [35_000, 18_000],
-          `pass1 free timeouts must be 35_000ms (3.7) -> 18_000ms (lite); got ${JSON.stringify(recordedTimeouts)}`
+          [32_000, 18_000],
+          `pass1 free timeouts must be 32_000ms (3.7) -> 18_000ms (lite); got ${JSON.stringify(recordedTimeouts)}`
         );
+        assert.equal(seenPass1Budgets[0], 512, "pass1-map on gemini-3.7-flash must send thinkingBudget: 512");
         assert.ok(
           capturedWarnLogs.some((l) => /elapsed=\d+ms/.test(l) && l.includes("Timeout")),
           `console.warn must log elapsed ms on timeout/fallback; got ${JSON.stringify(capturedWarnLogs)}`
@@ -10332,6 +10365,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
 
         modelCooldownUntil.clear();
         recordedTimeouts.length = 0;
+        seenPass1Budgets.length = 0;
         await aiAnalyzePost(
           new Request("http://127.0.0.1/api/ai-analyze", {
             method: "POST",
@@ -10344,31 +10378,32 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         );
         assert.deepEqual(
           recordedTimeouts.slice(0, 2),
-          [30_000, 18_000],
-          `verify-fix free timeouts must be 30_000ms (3.7) -> 18_000ms (lite); got ${JSON.stringify(recordedTimeouts)}`
+          [28_000, 18_000],
+          `verify-fix free timeouts must be 28_000ms (3.7) -> 18_000ms (lite); got ${JSON.stringify(recordedTimeouts)}`
         );
+        assert.equal(seenPass1Budgets[0], 512, "verify-fix on gemini-3.7-flash must send thinkingBudget: 512");
       } finally {
         AbortSignal.timeout = origAbortTimeout;
         console.warn = origWarn;
       }
 
-      // 7. Model overload cooldown unit + integration policy:
+      // 7. Model overload cooldown unit + integration policy + same-request non-repeat guarantee:
       // 7a. Cooldown unit helpers demote overloaded models for 60s, preserve last-resort fallback, recover cleanly & prune expired
       const unitCdMap = new Map();
-      markModelCooldown(unitCdMap, "gemini-3.7-flash", 10_000, 60_000);
+      markModelCooldown(unitCdMap, "gemini-3.5-flash-lite", 10_000, 60_000);
       const duringCooldown = orderModelsWithCooldown(
         unitCdMap,
-        ["gemini-3.7-flash", "gemini-3.5-flash-lite"],
+        ["gemini-3.5-flash-lite", "gemini-3.7-flash"],
         35_000
       );
-      assert.deepEqual(duringCooldown.ordered, ["gemini-3.5-flash-lite", "gemini-3.7-flash"]);
-      assert.deepEqual(duringCooldown.cooled, ["gemini-3.7-flash"]);
+      assert.deepEqual(duringCooldown.ordered, ["gemini-3.7-flash", "gemini-3.5-flash-lite"]);
+      assert.deepEqual(duringCooldown.cooled, ["gemini-3.5-flash-lite"]);
       const afterExpiry = orderModelsWithCooldown(
         unitCdMap,
-        ["gemini-3.7-flash", "gemini-3.5-flash-lite"],
+        ["gemini-3.5-flash-lite", "gemini-3.7-flash"],
         71_000
       );
-      assert.deepEqual(afterExpiry.ordered, ["gemini-3.7-flash", "gemini-3.5-flash-lite"]);
+      assert.deepEqual(afterExpiry.ordered, ["gemini-3.5-flash-lite", "gemini-3.7-flash"]);
       assert.deepEqual(afterExpiry.cooled, []);
       for (let k = 0; k < 40; k++) {
         markModelCooldown(unitCdMap, `gemini-dummy-${k}`, 100_000, 60_000, 32);
@@ -10376,8 +10411,8 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       pruneExpiredModelCooldowns(unitCdMap, 100_001, 32);
       assert.ok(unitCdMap.size <= 32, `Cooldown map must stay bounded <= 32; got ${unitCdMap.size}`);
 
-      // 7b. 8-key pool with 503 on gemini-3.7-flash MUST try 3.7-flash ONLY ONCE, immediately serve on 3.5-flash-lite,
-      // and demote 3.7-flash on subsequent request so 3.5-flash-lite is hit first cleanly.
+      // 7b. 8-key pool with 503 on free pass2 model #1 (gemini-3.5-flash-lite) MUST try it ONLY ONCE,
+      // immediately serve on gemini-3.7-flash, and demote -lite on subsequent request so 3.7-flash is hit first cleanly.
       modelCooldownUntil.clear();
       delete process.env.GEMINI_API_KEY;
       process.env.GEMINI_API_KEYS = Array.from({ length: 8 }, (_, i) => `AIzaPool503_${i + 1}_Key`).join(",");
@@ -10386,9 +10421,9 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         const u = String(url);
         const xKey = init?.headers?.["x-goog-api-key"] ?? "";
         calls503Pool.push({ url: u, xKey });
-        if (u.includes("gemini-3.7-flash")) {
+        if (u.includes("gemini-3.5-flash-lite")) {
           return new Response(
-            JSON.stringify({ error: { status: "UNAVAILABLE", message: "3.7 overloaded globally" } }),
+            JSON.stringify({ error: { status: "UNAVAILABLE", message: "lite overloaded globally" } }),
             { status: 503 }
           );
         }
@@ -10412,12 +10447,12 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       assert.equal(res503First.status, 200);
       assert.equal(
-        calls503Pool.filter((c) => c.url.includes("gemini-3.7-flash")).length,
+        calls503Pool.filter((c) => c.url.includes("gemini-3.5-flash-lite")).length,
         1,
-        `503 on gemini-3.7-flash MUST NOT rotate across 8 keys; got ${JSON.stringify(calls503Pool)}`
+        `503 on gemini-3.5-flash-lite MUST NOT rotate across 8 keys; got ${JSON.stringify(calls503Pool)}`
       );
       assert.equal(calls503Pool.length, 2);
-      assert.ok(calls503Pool[1].url.includes("gemini-3.5-flash-lite"));
+      assert.ok(calls503Pool[1].url.includes("gemini-3.7-flash"));
 
       const res503Second = await aiAnalyzePost(
         new Request("http://127.0.0.1/api/ai-analyze", {
@@ -10425,7 +10460,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
           headers: { "Content-Type": "application/json", "x-forwarded-for": "127.0.29.14" },
           body: JSON.stringify({
             mode: "pass2-audit",
-            paragraphs: [{ index: 0, text: "Batch lanjutan saat 3.7-flash masih cooldown.", localRole: "body" }],
+            paragraphs: [{ index: 0, text: "Batch lanjutan saat 3.5-flash-lite masih cooldown.", localRole: "body" }],
           }),
         })
       );
@@ -10433,18 +10468,23 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       assert.equal(
         calls503Pool.length,
         3,
-        `Subsequent batch must hit cooled-prioritized 3.5-flash-lite directly in 1 call; got ${JSON.stringify(calls503Pool)}`
+        `Subsequent batch must hit cooled-prioritized 3.7-flash directly in 1 call; got ${JSON.stringify(calls503Pool)}`
       );
-      assert.ok(calls503Pool[2].url.includes("gemini-3.5-flash-lite"));
+      assert.ok(calls503Pool[2].url.includes("gemini-3.7-flash"));
 
-      // 7c. All-model failure summary (paid 3-model chain) lists ALL 3 distinct models cleanly without repeating model[key#1..#3]
+      // 7c. All-model failure summary (paid 3-model chain) + same-request non-repeat Timeout guarantee
       modelCooldownUntil.clear();
       process.env.GEMINI_API_TIER = "paid";
       const callsAllFailSummary = [];
       globalThis.fetch = async (url, init) => {
         const u = String(url);
         callsAllFailSummary.push({ url: u, xKey: init?.headers?.["x-goog-api-key"] ?? "" });
-        if (u.includes("gemini-3.7-flash") || u.includes("gemini-3.8-flash")) {
+        if (u.includes("gemini-3.7-flash")) {
+          const te = new Error("Timed out");
+          te.name = "TimeoutError";
+          throw te;
+        }
+        if (u.includes("gemini-3.8-flash")) {
           return new Response(
             JSON.stringify({ error: { status: "UNAVAILABLE", message: "High load" } }),
             { status: 503 }
@@ -10467,12 +10507,22 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       );
       assert.equal(resAllDistinctSummary.status, 429);
       const jsonAllDistinct = await resAllDistinctSummary.json();
+      assert.equal(
+        callsAllFailSummary.filter((c) => c.url.includes("gemini-3.7-flash")).length,
+        1,
+        "A model timing out in a request must NEVER be attempted more than once in the same request"
+      );
       assert.ok(
         callsAllFailSummary.some((c) => c.url.includes("gemini-3.5-flash-lite")),
         "Final safety net gemini-3.5-flash-lite MUST always be attempted"
       );
+      assert.equal(
+        jsonAllDistinct.attemptErrors.filter((e) => e.includes("gemini-3.7-flash: Timeout")).length,
+        1,
+        `Error log must never repeat gemini-3.7-flash: Timeout; got ${JSON.stringify(jsonAllDistinct.attemptErrors)}`
+      );
       assert.ok(
-        jsonAllDistinct.reason.includes("gemini-3.7-flash: 503 (padat)") &&
+        jsonAllDistinct.reason.includes("gemini-3.7-flash: Timeout") &&
           jsonAllDistinct.reason.includes("gemini-3.8-flash: 503 (padat)") &&
           jsonAllDistinct.reason.includes("gemini-3.5-flash-lite: 429 (kuota)") &&
           !/\[key#\d+\]/.test(jsonAllDistinct.reason),
