@@ -13,12 +13,12 @@ import {
 
 export const maxDuration = 60;
 
-const MAX_PARAGRAPHS = 95;
-const MAX_OUTLINE_PARAGRAPHS = 180;
+const MAX_PARAGRAPHS = 60;
+const MAX_OUTLINE_PARAGRAPHS = 60;
 const MAX_VERIFY_FIX_PARAGRAPHS = 12;
-const MAX_TOTAL_CHARS = 26_000;
+const MAX_TOTAL_CHARS = 30_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
-const MAX_RAW_BODY_BYTES = 250_000;
+const MAX_SERIALIZED_BODY_CHARS = 30_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 120;
 const MAX_TRACKED_IPS = 2_000;
@@ -250,18 +250,27 @@ const PASS2_RESPONSE_SCHEMA = {
   },
 } as const;
 
+type GeminiApiTier = "free" | "paid";
+
 const VALID_GEMINI_MODEL_RE = /^gemini-[\w.-]{3,60}$/i;
-const DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
-const FALLBACK_MODEL_CHAIN = [
+const FREE_STRUCTURAL_FALLBACK_CHAIN = [
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
   "gemini-3.5-flash-lite",
-  "gemini-3.7-flash",
-  "gemini-3.8-flash",
-  "gemini-3.5-flash",
 ] as const;
-const VERIFY_FIX_MODEL_CHAIN = [
-  "gemini-3.7-flash",
+const FREE_BATCH_FALLBACK_CHAIN = [
   "gemini-3.8-flash",
-  "gemini-3.5-flash",
+  "gemini-3.7-flash",
+  "gemini-3.5-flash-lite",
+] as const;
+const PAID_STRUCTURAL_FALLBACK_CHAIN = [
+  "gemini-3.8-pro",
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
+] as const;
+const PAID_BATCH_FALLBACK_CHAIN = [
+  "gemini-3.8-flash",
+  "gemini-3.7-flash",
   "gemini-3.5-flash-lite",
 ] as const;
 
@@ -281,7 +290,8 @@ FOCUSED VERIFICATION TASKS:
    - Emit safe literal "textPatches" ({ find, replace, reason }) for clear typos without altering SQL/code, numbers, citations, or technical notations ("0..N", "1:N", "PK/FK").
 
 Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for target indices requiring changes (empty [] if all are false positives).`;
-const TOTAL_SERVER_BUDGET_MS = 50_000;
+const TOTAL_SERVER_BUDGET_MS = 52_000;
+const PASS1_PRO_TIMEOUT_MS = 18_000;
 const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
 const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
 const LITE_TIMEOUT_MS = 22_000;
@@ -374,6 +384,9 @@ function syncParentEnvInDev(): void {
     for (const managedKey of [
       "GEMINI_API_KEYS",
       "GEMINI_API_KEY",
+      "GEMINI_API_TIER",
+      "GEMINI_STRUCTURAL_MODEL",
+      "GEMINI_BATCH_MODEL",
       "GEMINI_MODEL",
     ]) {
       const nextVal = parsed.get(managedKey);
@@ -438,13 +451,16 @@ function findNextAvailableKeyIndex(
   return -1;
 }
 
-function resolveEnvGeminiModel(): string {
-  const raw = process.env.GEMINI_MODEL?.trim() ?? "";
-  return VALID_GEMINI_MODEL_RE.test(raw) ? raw : "";
+function resolveGeminiApiTier(): GeminiApiTier {
+  const raw = (process.env.GEMINI_API_TIER ?? "").trim().toLowerCase();
+  return raw === "paid" ? "paid" : "free";
 }
 
-function resolvePrimaryGeminiModel(): string {
-  return resolveEnvGeminiModel() || DEFAULT_PRIMARY_MODEL;
+function resolveOptionalEnvModel(
+  envKey: "GEMINI_STRUCTURAL_MODEL" | "GEMINI_BATCH_MODEL"
+): string {
+  const raw = (process.env[envKey] ?? "").trim();
+  return VALID_GEMINI_MODEL_RE.test(raw) ? raw : "";
 }
 
 function compactUpstreamErrorMessage(raw: string, maxLen = 120): string {
@@ -807,7 +823,8 @@ function sanitizeActiveRules(raw: unknown): AiActiveRulesSummary | undefined {
 function parseParagraphInputs(
   rawList: unknown[],
   maxItems: number,
-  maxItemChars: number
+  maxItemChars: number,
+  oversizeStatus: 400 | 413 = 400
 ):
   | {
       ok: true;
@@ -819,9 +836,9 @@ function parseParagraphInputs(
   if (rawList.length > maxItems) {
     return {
       ok: false,
-      status: 413,
+      status: oversizeStatus,
       error: "TOO_MANY_PARAGRAPHS",
-      reason: "Jumlah paragraf melebihi batas (413)",
+      reason: `Jumlah paragraf melebihi batas (${oversizeStatus})`,
     };
   }
 
@@ -865,9 +882,9 @@ function parseParagraphInputs(
     if (totalChars > MAX_TOTAL_CHARS) {
       return {
         ok: false,
-        status: 413,
+        status: 400,
         error: "PAYLOAD_TOO_LARGE",
-        reason: "Total karakter melebihi batas (413)",
+        reason: "Total karakter melebihi batas 30.000 karakter (400)",
       };
     }
 
@@ -944,10 +961,13 @@ export async function POST(req: Request) {
     );
   }
 
-  if (rawBody.length > MAX_RAW_BODY_BYTES) {
+  if (rawBody.length > MAX_SERIALIZED_BODY_CHARS) {
     return NextResponse.json(
-      { error: "PAYLOAD_TOO_LARGE", reason: "Ukuran payload melebihi batas (413)" },
-      { status: 413 }
+      {
+        error: "PAYLOAD_TOO_LARGE",
+        reason: "Ukuran payload serial melebihi batas 30.000 karakter (400)",
+      },
+      { status: 400 }
     );
   }
 
@@ -977,17 +997,20 @@ export async function POST(req: Request) {
       ? bodyObj.outline ?? bodyObj.paragraphs
       : bodyObj.paragraphs;
 
-  // Validate size limits before checking API key so oversized requests fail fast (413)
+  // Enforce billing/serverless per-request guardrails before checking API key
   if (Array.isArray(rawInputList)) {
-    const maxItems =
-      mode === "pass1-map"
-        ? MAX_OUTLINE_PARAGRAPHS
-        : mode === "verify-fix"
-          ? MAX_VERIFY_FIX_PARAGRAPHS
-          : MAX_PARAGRAPHS;
-    if (rawInputList.length > maxItems) {
+    if (rawInputList.length > MAX_PARAGRAPHS) {
       return NextResponse.json(
-        { error: "TOO_MANY_PARAGRAPHS", reason: "Jumlah paragraf melebihi batas (413)" },
+        {
+          error: "TOO_MANY_PARAGRAPHS",
+          reason: "Jumlah paragraf melebihi batas maksimal 60 (400)",
+        },
+        { status: 400 }
+      );
+    }
+    if (mode === "verify-fix" && rawInputList.length > MAX_VERIFY_FIX_PARAGRAPHS) {
+      return NextResponse.json(
+        { error: "TOO_MANY_PARAGRAPHS", reason: "Jumlah paragraf verify-fix melebihi batas (413)" },
         { status: 413 }
       );
     }
@@ -1007,8 +1030,8 @@ export async function POST(req: Request) {
     }
     if (preChars > MAX_TOTAL_CHARS) {
       return NextResponse.json(
-        { error: "PAYLOAD_TOO_LARGE", reason: "Total karakter melebihi batas (413)" },
-        { status: 413 }
+        { error: "PAYLOAD_TOO_LARGE", reason: "Total karakter melebihi batas (400)" },
+        { status: 400 }
       );
     }
   }
@@ -1035,7 +1058,8 @@ export async function POST(req: Request) {
       : mode === "verify-fix"
         ? MAX_VERIFY_FIX_PARAGRAPHS
         : MAX_PARAGRAPHS,
-    MAX_PARAGRAPH_CHARS
+    MAX_PARAGRAPH_CHARS,
+    mode === "verify-fix" ? 413 : 400
   );
   if (!parsedInput.ok) {
     return NextResponse.json(
@@ -1065,15 +1089,49 @@ export async function POST(req: Request) {
       ? bodyObj.totalParagraphCount
       : undefined;
 
-  const primaryModel = resolvePrimaryGeminiModel();
+  const tier = resolveGeminiApiTier();
+  const structuralOverride = resolveOptionalEnvModel("GEMINI_STRUCTURAL_MODEL");
+  const batchOverride = resolveOptionalEnvModel("GEMINI_BATCH_MODEL");
+  const preferredModel =
+    typeof bodyObj.preferredModel === "string" &&
+    VALID_GEMINI_MODEL_RE.test(bodyObj.preferredModel.trim())
+      ? bodyObj.preferredModel.trim()
+      : "";
+  const isStructuralMode = mode === "pass1-map" || mode === "verify-fix";
+  const modelChain =
+    tier === "paid"
+      ? isStructuralMode
+        ? dedupeModelChain([
+            preferredModel,
+            structuralOverride || "gemini-3.8-pro",
+            ...PAID_STRUCTURAL_FALLBACK_CHAIN,
+          ])
+        : dedupeModelChain([
+            preferredModel,
+            batchOverride,
+            ...PAID_BATCH_FALLBACK_CHAIN,
+          ])
+      : isStructuralMode
+        ? dedupeModelChain([
+            preferredModel,
+            structuralOverride,
+            ...FREE_STRUCTURAL_FALLBACK_CHAIN,
+          ])
+        : dedupeModelChain([
+            preferredModel,
+            batchOverride,
+            ...FREE_BATCH_FALLBACK_CHAIN,
+          ]);
+  const requestedModel = modelChain[0];
 
   if (paragraphs.length === 0) {
     if (mode === "pass1-map") {
       return NextResponse.json({
         documentMap: sanitizeRawAiDocumentMap({}),
-        requestedModel: primaryModel,
-        modelUsed: primaryModel,
-        winningModel: primaryModel,
+        tier,
+        requestedModel,
+        modelUsed: requestedModel,
+        winningModel: requestedModel,
         batchesCompleted: 1,
         batchesTotal: 1,
         fallbackOccurred: false,
@@ -1087,9 +1145,10 @@ export async function POST(req: Request) {
       paragraphDecisions: [],
       roleSuggestions: [],
       editorialWarnings: [],
-      requestedModel: primaryModel,
-      modelUsed: primaryModel,
-      winningModel: primaryModel,
+      tier,
+      requestedModel,
+      modelUsed: requestedModel,
+      winningModel: requestedModel,
       batchesCompleted: 1,
       batchesTotal: 1,
       fallbackOccurred: false,
@@ -1113,44 +1172,6 @@ export async function POST(req: Request) {
     }
   }
 
-  const preferredModel =
-    typeof bodyObj.preferredModel === "string" &&
-    VALID_GEMINI_MODEL_RE.test(bodyObj.preferredModel.trim())
-      ? bodyObj.preferredModel.trim()
-      : "";
-  const envPrimaryModel = resolveEnvGeminiModel();
-  // Hybrid Routing:
-  // - Pass 1 (pass1-map): GEMINI_MODEL (10s timeout -> fallback -lite).
-  // - Pass 2 (pass2-audit): langsung gemini-3.5-flash-lite agar cepat selesai 2-5 detik/batch.
-  // - Verify-fix (verify-fix): higher-reasoning chain (gemini-3.7-flash / 3.8-flash thinking LOW -> fallback -lite) untuk <=12 paragraf ambigu.
-  const effectivePass2Pref =
-    preferredModel && preferredModel !== "gemini-3.7-flash"
-      ? preferredModel
-      : "gemini-3.5-flash-lite";
-  const modelChain =
-    mode === "pass1-map"
-      ? dedupeModelChain([
-          preferredModel,
-          ...(preferredModel ? [] : [envPrimaryModel]),
-          ...FALLBACK_MODEL_CHAIN,
-        ])
-      : mode === "verify-fix"
-        ? dedupeModelChain([
-            preferredModel,
-            ...VERIFY_FIX_MODEL_CHAIN,
-          ])
-        : dedupeModelChain([
-            effectivePass2Pref,
-            ...FALLBACK_MODEL_CHAIN,
-            envPrimaryModel,
-          ]);
-  const requestedModel =
-    mode === "pass1-map"
-      ? preferredModel || primaryModel
-      : mode === "verify-fix"
-        ? preferredModel || VERIFY_FIX_MODEL_CHAIN[0]
-        : effectivePass2Pref;
-
   const activeModels = modelChain.filter(
     (m) => !exhaustedModels.has(m.toLowerCase())
   );
@@ -1163,6 +1184,7 @@ export async function POST(req: Request) {
         error: "AI_UPSTREAM_ERROR",
         status: 429,
         reason: quotaReason,
+        tier,
         requestedModel,
         exhaustedModels: Array.from(exhaustedModels),
         attemptErrors: modelChain.map((m) => `${m}: 429 (kuota)`),
@@ -1246,12 +1268,15 @@ export async function POST(req: Request) {
     const rateLimitedKeyIndexesForModel = new Set<number>();
     const overloadKeyIndexesForModel = new Set<number>();
 
+    const isProModel = /-pro(?:-|$)/i.test(model);
     const isLiteModel = /-lite(?:-|$)/i.test(model);
-    const perModelTimeoutMs = isLiteModel
-      ? LITE_TIMEOUT_MS
-      : mode === "pass1-map"
-        ? PASS1_PRIMARY_TIMEOUT_MS
-        : PASS2_PRIMARY_TIMEOUT_MS;
+    const perModelTimeoutMs = isProModel
+      ? PASS1_PRO_TIMEOUT_MS
+      : isLiteModel
+        ? LITE_TIMEOUT_MS
+        : mode === "pass1-map"
+          ? PASS1_PRIMARY_TIMEOUT_MS
+          : PASS2_PRIMARY_TIMEOUT_MS;
     const supportsLowThinking =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
@@ -1496,7 +1521,14 @@ export async function POST(req: Request) {
               }
             }
 
-            if (status === 429 && apiKeys.length === 1 && isLiteModel && !retriedLite429) {
+            if (
+              status === 429 &&
+              apiKeys.length === 1 &&
+              isLiteModel &&
+              !retriedLite429 &&
+              (mIdx + 1 >= activeModels.length ||
+                (retryDelayMs !== undefined && retryDelayMs <= 1_000))
+            ) {
               const waitMs = Math.min(
                 5_000,
                 Math.max(500, retryDelayMs ?? 4_000)
@@ -1666,6 +1698,7 @@ export async function POST(req: Request) {
           );
           return NextResponse.json({
             documentMap: sanitizedMap,
+            tier,
             requestedModel,
             modelUsed: model,
             winningModel: model,
@@ -1688,6 +1721,7 @@ export async function POST(req: Request) {
 
         return NextResponse.json({
           ...sanitized,
+          tier,
           requestedModel,
           modelUsed: model,
           winningModel: model,
@@ -1744,6 +1778,7 @@ export async function POST(req: Request) {
       error: lastError,
       status: lastStatus,
       reason: safeReason,
+      tier,
       requestedModel,
       exhaustedModels: Array.from(exhaustedModels),
       attemptErrors: safeAttemptErrors,

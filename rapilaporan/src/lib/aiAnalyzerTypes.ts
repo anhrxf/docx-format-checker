@@ -169,6 +169,7 @@ export interface AiDocumentAnalysis {
   documentMap?: AiDocumentMap;
   editorialWarnings?: AiEditorialWarning[];
   source: "ai" | "fallback-local";
+  tier?: "free" | "paid";
   requestedModel?: string;
   modelUsed?: string;
   winningModel?: string;
@@ -194,6 +195,7 @@ export interface AiAppliedSummaryStats {
 
 export interface AiStatusPillInput {
   source: "ai" | "fallback-local";
+  tier?: "free" | "paid";
   requestedModel?: string;
   modelUsed?: string;
   winningModel?: string;

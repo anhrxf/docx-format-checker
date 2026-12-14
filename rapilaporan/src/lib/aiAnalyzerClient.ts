@@ -52,7 +52,7 @@ export const MAX_PASS2_CONTEXT_WINDOW = 2;
 export const MAX_PASS2_CONTEXT_CHARS = 200;
 export const MAX_VERIFY_FIX_PARAGRAPHS = 12;
 const MAX_PARAGRAPH_CHARS = 2_000;
-const MAX_OUTLINE_NODES = 160;
+const MAX_OUTLINE_NODES = 56;
 const MAX_OUTLINE_CHARS = 120;
 const PASS2_CONCURRENCY = 1;
 const PASS2_BATCH_GAP_MS = 350;
@@ -887,7 +887,9 @@ export async function analyzeDocumentWithAi(
       totalPass2Chars <= MAX_SINGLE_CALL_CHARS;
 
     let documentMap: AiDocumentMap | undefined;
+    let detectedTier: "free" | "paid" | undefined;
     let requestedModel: string | undefined;
+    let pass2RequestedModel: string | undefined;
     let winningModel: string | undefined;
     let anyFallbackOccurred = false;
     const fallbackReasonParts: string[] = [];
@@ -1012,6 +1014,9 @@ export async function analyzeDocumentWithAi(
         }
 
         const pass1Json = (await pass1Res.json()) as Record<string, unknown>;
+        if (pass1Json?.tier === "free" || pass1Json?.tier === "paid") {
+          detectedTier = pass1Json.tier;
+        }
         mergeExhaustedModels(exhaustedModels, pass1Json?.exhaustedModels);
         advancePreferredKeyIndex(
           pass1Json?.activeKeyIndex,
@@ -1042,12 +1047,13 @@ export async function analyzeDocumentWithAi(
       }
     }
 
-    // Hybrid 2-Model Routing & Recall-Focused Batch Sizing:
-    // - gemini-3.5-flash-lite memakai batch ringkas (<= 38 paragraf / <= 11.000 karakter) agar tidak mengalami lost-in-the-middle.
-    // - Model thinking (gemini-3.8-flash / 3.7-flash) memakai batch <= 25 paragraf / <= 8.000 karakter.
-    // - Setiap batch dilengkapi sliding window read-only max 2 paragraf sebelum/sesudah (maks 200 karakter/item).
+    // Tier-aware Pass 2 routing: hanya teruskan winningModel Pass 1 ke Pass 2 bila terjadi fallback
+    // ke model non-pro (misal ke 3.8-flash atau 3.5-flash-lite) agar -pro dan GEMINI_STRUCTURAL_MODEL
+    // tidak pernah membajak GEMINI_BATCH_MODEL / batch flash chain Pass 2.
     let pass2PreferredModel: string | undefined =
-      winningModel === "gemini-3.7-flash" ? FAST_FALLBACK_MODEL : winningModel;
+      anyFallbackOccurred && winningModel && !/-pro(?:-|$)/i.test(winningModel)
+        ? winningModel
+        : undefined;
     if (pass2PreferredModel && exhaustedModels.has(pass2PreferredModel.toLowerCase())) {
       pass2PreferredModel = undefined;
     }
@@ -1194,8 +1200,14 @@ export async function analyzeDocumentWithAi(
       };
       failedBatchReasonsByIdx.delete(batchIdx);
 
+      if (!pass2RequestedModel && batchRequested) {
+        pass2RequestedModel = batchRequested;
+      }
       if (!requestedModel && batchRequested) {
         requestedModel = batchRequested;
+      }
+      if (json?.tier === "free" || json?.tier === "paid") {
+        detectedTier = json.tier;
       }
       advancePreferredKeyIndex(json?.activeKeyIndex, json?.keyCount);
       if (batchWinningModel) {
@@ -1505,6 +1517,8 @@ export async function analyzeDocumentWithAi(
     ).join(" | ");
     const resolvedModelUsed = winningModel || firstModelUsed;
 
+    const finalRequestedModel = pass2RequestedModel || requestedModel;
+
     return {
       documentLanguage,
       detectedProperNouns: Array.from(properNounSet.values()),
@@ -1514,7 +1528,8 @@ export async function analyzeDocumentWithAi(
         documentLanguage === "en" ? [] : Array.from(suggestionsByIndex.values()),
       ...(documentMap ? { documentMap } : {}),
       editorialWarnings,
-      ...(requestedModel ? { requestedModel } : {}),
+      ...(detectedTier ? { tier: detectedTier } : {}),
+      ...(finalRequestedModel ? { requestedModel: finalRequestedModel } : {}),
       ...(resolvedModelUsed ? { modelUsed: resolvedModelUsed } : {}),
       ...(winningModel ? { winningModel } : {}),
       ...(exhaustedModels.size > 0
