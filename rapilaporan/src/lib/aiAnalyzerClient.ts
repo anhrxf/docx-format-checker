@@ -1,5 +1,5 @@
 import JSZip from "jszip";
-import type { FormatRule } from "../types/format";
+import type { AuditReport, FormatRule } from "../types/format";
 import {
   buildAiActiveRulesSummary,
   dedupeEditorialWarnings,
@@ -17,17 +17,29 @@ import {
   type ClassifiedBlock,
   getParagraphDominantMonospaceFont,
   isStandaloneCodeOrSqlText,
+  parseNumberingMap,
 } from "./docxClassifier";
 import {
+  buildHybridForeignFinder,
+  collectForeignEligibleBlocks,
+  detectDominantBodyLanguage,
+} from "./docx/aiBlueprintApplier";
+import { getClassifiedBlocks } from "./docx/sharedHelpers";
+import {
   W_NS,
+  extractParagraphRunTextMap,
   findDirectChild,
   findDirectChildren,
+  findUnitalicizedSpansInParagraph,
   getParagraphText,
   getParagraphVisibleRuns,
   getRunText,
   getWAttr,
   hasParagraphDrawing,
   hasParagraphMath,
+  isParagraphBold,
+  parseBulletNumKeys,
+  parseStylesContext,
 } from "./ooxml";
 
 const MAX_SINGLE_CALL_PARAGRAPHS = 20;
@@ -38,6 +50,7 @@ const MAX_THINKING_BATCH_PARAGRAPHS = 25;
 const MAX_THINKING_BATCH_CHARS = 8_000;
 export const MAX_PASS2_CONTEXT_WINDOW = 2;
 export const MAX_PASS2_CONTEXT_CHARS = 200;
+export const MAX_VERIFY_FIX_PARAGRAPHS = 12;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_OUTLINE_NODES = 160;
 const MAX_OUTLINE_CHARS = 120;
@@ -1522,5 +1535,352 @@ export async function analyzeDocumentWithAi(
         ? "Timeout koneksi ke server AI"
         : "Server API AI tidak terjangkau";
     return makeFallbackAnalysis(reason);
+  }
+}
+
+function detectAdjacentPartialItalicHint(
+  chunks: Array<{ text: string; effectiveItalic: boolean }>
+): string | null {
+  for (let i = 0; i < chunks.length - 1; i++) {
+    const a = chunks[i];
+    const b = chunks[i + 1];
+    if (a.effectiveItalic === b.effectiveItalic) continue;
+    const leftTrim = a.text.replace(/[ \t]+$/g, "");
+    const rightTrim = b.text.replace(/^[ \t]+/g, "");
+    if (!leftTrim || !rightTrim) continue;
+    const hadSpaceBetween =
+      /\s$/.test(a.text) || /^\s/.test(b.text);
+    if (!hadSpaceBetween) continue;
+    const mLeft = /\b([A-Za-z][A-Za-z-]{1,25})$/.exec(leftTrim);
+    const mRight = /^([A-Za-z][A-Za-z-]{1,25})\b/.exec(rightTrim);
+    if (mLeft && mRight) {
+      return `${mLeft[1]} ${mRight[1]}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Closed-loop verification micro-pass ("verify-fix") atas maksimal 12 paragraf ambigu
+ * yang masih menyisakan temuan pasca-autoFix (foreign-italic, partial-italic, atau short heading ambigu).
+ */
+export async function runVerifyFixMicroPass(
+  originalDocxBlob: Blob,
+  fixedDocxBlob: Blob,
+  rule: FormatRule,
+  priorAiAnalysis: AiDocumentAnalysis,
+  afterReport: AuditReport,
+  signal?: AbortSignal
+): Promise<{ aiAnalysis: AiDocumentAnalysis; appliedVerifyCount: number } | null> {
+  if (signal?.aborted || priorAiAnalysis.source !== "ai") return null;
+
+  const hasRemainingForeign = afterReport.issues.some(
+    (iss) => iss.id === "foreign-italic"
+  );
+  const hasRemainingHeadings = afterReport.issues.some(
+    (iss) => iss.id === "headings"
+  );
+  if (!hasRemainingForeign && !hasRemainingHeadings) {
+    return null;
+  }
+
+  try {
+    const [origZip, fixedZip] = await Promise.all([
+      JSZip.loadAsync(await originalDocxBlob.arrayBuffer()),
+      JSZip.loadAsync(await fixedDocxBlob.arrayBuffer()),
+    ]);
+    throwIfAborted(signal);
+
+    const origDocXml = await origZip.file("word/document.xml")?.async("text");
+    const fixedDocXml = await fixedZip.file("word/document.xml")?.async("text");
+    if (!origDocXml || !fixedDocXml) return null;
+
+    const parser = new DOMParser();
+    const origDoc = parser.parseFromString(origDocXml, "application/xml");
+    const fixedDoc = parser.parseFromString(fixedDocXml, "application/xml");
+    const origBody = origDoc.getElementsByTagNameNS(W_NS, "body")[0];
+    const fixedBody = fixedDoc.getElementsByTagNameNS(W_NS, "body")[0];
+    if (!origBody || !fixedBody) return null;
+
+    const origDirectParas = findDirectChildren(origBody, "p");
+    const origIdxByNormText = new Map<string, number[]>();
+    const origTexts: string[] = origDirectParas.map((pEl, idx) => {
+      const norm = getParagraphText(pEl).replace(/\s+/g, " ").trim();
+      if (norm) {
+        const queue = origIdxByNormText.get(norm) ?? [];
+        queue.push(idx);
+        origIdxByNormText.set(norm, queue);
+      }
+      return norm;
+    });
+    const origConsumeCursor = new Map<string, number>();
+
+    const fixedStylesText = await fixedZip.file("word/styles.xml")?.async("text");
+    const fixedThemeText = await fixedZip.file("word/theme/theme1.xml")?.async("text");
+    const fixedNumberingText = await fixedZip.file("word/numbering.xml")?.async("text");
+    const fixedStylesDoc = fixedStylesText
+      ? parser.parseFromString(fixedStylesText, "application/xml")
+      : null;
+    const fixedThemeDoc = fixedThemeText
+      ? parser.parseFromString(fixedThemeText, "application/xml")
+      : null;
+    const fixedNumberingDoc = fixedNumberingText
+      ? parser.parseFromString(fixedNumberingText, "application/xml")
+      : null;
+
+    const styleCtx = parseStylesContext(fixedStylesDoc, fixedThemeDoc);
+    const bulletNumKeys = parseBulletNumKeys(fixedNumberingDoc);
+    const numberingMap = parseNumberingMap(fixedNumberingDoc);
+    const blocks = getClassifiedBlocks(
+      fixedBody,
+      rule,
+      styleCtx,
+      bulletNumKeys,
+      fixedNumberingDoc
+    );
+
+    const fixedDirectParaMap = new Map<Element, number>();
+    findDirectChildren(fixedBody, "p").forEach((pEl, i) =>
+      fixedDirectParaMap.set(pEl, i)
+    );
+
+    const resolvedOrigIndexByEl = new WeakMap<Element, number[]>();
+    const nonEmptyBlockIdx: number[] = [];
+    const blockNormTexts: string[] = blocks.map((b) =>
+      b.el.localName === "p" ? b.text.replace(/\s+/g, " ").trim() : ""
+    );
+
+    for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+      const blk = blocks[bIdx];
+      if (blk.el.localName !== "p") continue;
+      const norm = blockNormTexts[bIdx];
+      if (!norm) continue;
+      nonEmptyBlockIdx.push(bIdx);
+
+      let mappedOrigIdx = fixedDirectParaMap.get(blk.el);
+      const exactQueue = origIdxByNormText.get(norm);
+      if (exactQueue && exactQueue.length > 0) {
+        const used = origConsumeCursor.get(norm) ?? 0;
+        mappedOrigIdx = exactQueue[Math.min(used, exactQueue.length - 1)];
+        origConsumeCursor.set(norm, used + 1);
+      } else if (mappedOrigIdx !== undefined && norm.length >= 16) {
+        const needlePrefix = norm.slice(0, 28).toLowerCase();
+        const fuzzyIdx = origTexts.findIndex((ot) =>
+          ot.toLowerCase().includes(needlePrefix)
+        );
+        if (fuzzyIdx >= 0) mappedOrigIdx = fuzzyIdx;
+      }
+      if (mappedOrigIdx !== undefined) {
+        resolvedOrigIndexByEl.set(blk.el, [mappedOrigIdx]);
+      }
+    }
+
+    const dominantLang = detectDominantBodyLanguage(blocks, priorAiAnalysis);
+    const foreignEligible = collectForeignEligibleBlocks(
+      blocks,
+      undefined,
+      priorAiAnalysis,
+      resolvedOrigIndexByEl
+    );
+    const foreignEligibleSet = new Set(foreignEligible.map((b) => b.el));
+
+    const suspects: AiParagraphInput[] = [];
+    const originalTextByIndex = new Map<number, string>();
+    const seenTargetIndices = new Set<number>();
+
+    const findNeighborSnippet = (blockPos: number, dir: -1 | 1): string | undefined => {
+      for (let i = blockPos + dir; i >= 0 && i < blocks.length; i += dir) {
+        const cand = blocks[i];
+        if (cand.el.localName !== "p") continue;
+        const t = blockNormTexts[i];
+        if (t) return t.slice(0, 160);
+      }
+      return undefined;
+    };
+
+    for (let bIdx = 0; bIdx < blocks.length && suspects.length < MAX_VERIFY_FIX_PARAGRAPHS; bIdx++) {
+      const blk = blocks[bIdx];
+      if (blk.el.localName !== "p") continue;
+      const norm = blockNormTexts[bIdx];
+      if (!norm) continue;
+      if (blk.role === "code" || blk.role === "equation" || blk.role === "toc-entry") {
+        continue;
+      }
+
+      const origIndices = resolvedOrigIndexByEl.get(blk.el);
+      if (!origIndices || origIndices.length === 0) continue;
+      const targetIndex = origIndices[0];
+      if (seenTargetIndices.has(targetIndex)) continue;
+
+      let issueHint: string | null = null;
+      if (hasRemainingForeign && foreignEligibleSet.has(blk.el)) {
+        const { fullText, chunks } = extractParagraphRunTextMap(
+          blk.el,
+          blk.pStyleVal,
+          styleCtx
+        );
+        const finder = buildHybridForeignFinder(
+          priorAiAnalysis,
+          [targetIndex],
+          dominantLang,
+          blk.role === "caption" || blk.role === "caption-cont"
+        );
+        const unitalicized = findUnitalicizedSpansInParagraph(chunks, finder(fullText));
+        if (unitalicized.length > 0) {
+          const sample = unitalicized
+            .slice(0, 3)
+            .map((u) => u.term)
+            .join(", ");
+          issueHint = `foreign-italic: ${sample}`.slice(0, 120);
+        } else {
+          const partialPhrase = detectAdjacentPartialItalicHint(chunks);
+          if (partialPhrase) {
+            issueHint = `partial-italic: ${partialPhrase}`.slice(0, 120);
+          }
+        }
+      }
+
+      if (!issueHint && hasRemainingHeadings && blk.role === "body") {
+        const cues = readParagraphVisualCues(blk.el);
+        const isUnnumberedShort =
+          norm.length <= 95 &&
+          !/[.!?]$/.test(norm) &&
+          (cues.isBold ||
+            cues.isCentered ||
+            isParagraphBold(blk.el, false)) &&
+          !numberingMap.has(blk.pStyleVal);
+        if (isUnnumberedShort) {
+          issueHint = "ambiguous-short-line";
+        }
+      }
+
+      if (!issueHint) continue;
+
+      seenTargetIndices.add(targetIndex);
+      const clipped = norm.slice(0, MAX_PARAGRAPH_CHARS);
+      originalTextByIndex.set(targetIndex, clipped);
+      const neighborBefore = findNeighborSnippet(bIdx, -1);
+      const neighborAfter = findNeighborSnippet(bIdx, 1);
+      const cues = readParagraphVisualCues(blk.el);
+      suspects.push({
+        index: targetIndex,
+        text: clipped,
+        localRole: blk.role,
+        ...(blk.pStyleVal ? { styleId: blk.pStyleVal } : { styleId: null }),
+        isBold: cues.isBold,
+        isCentered: cues.isCentered,
+        ...(neighborBefore ? { neighborBefore } : {}),
+        ...(neighborAfter ? { neighborAfter } : {}),
+        issueHint,
+      });
+    }
+
+    if (suspects.length === 0) return null;
+
+    const activeRules = buildAiActiveRulesSummary(rule);
+    const res = await postAiAnalyzeWithRetry(
+      {
+        mode: "verify-fix",
+        paragraphs: suspects,
+        ...(priorAiAnalysis.documentMap ? { documentMap: priorAiAnalysis.documentMap } : {}),
+        ...(activeRules ? { activeRules } : {}),
+        ...(priorAiAnalysis.exhaustedModels && priorAiAnalysis.exhaustedModels.length > 0
+          ? { exhaustedModels: priorAiAnalysis.exhaustedModels }
+          : {}),
+      },
+      signal
+    );
+    if (!res.ok) return null;
+
+    const json = (await res.json()) as Record<string, unknown>;
+    const allowedIndices = new Set(suspects.map((s) => s.index));
+    const verifyClean = sanitizeRawAiResponse(
+      json,
+      allowedIndices,
+      originalTextByIndex
+    );
+
+    if (
+      verifyClean.paragraphDecisions.length === 0 &&
+      verifyClean.detectedProperNouns.length === 0 &&
+      (!verifyClean.editorialWarnings || verifyClean.editorialWarnings.length === 0)
+    ) {
+      return null;
+    }
+
+    const nounMap = new Map<string, string>();
+    for (const noun of priorAiAnalysis.detectedProperNouns) {
+      nounMap.set(noun.toLowerCase(), noun);
+    }
+    for (const noun of verifyClean.detectedProperNouns) {
+      const k = noun.toLowerCase();
+      if (!nounMap.has(k)) nounMap.set(k, noun);
+    }
+
+    const decisionByIdx = new Map<number, AiParagraphItalicDecision>();
+    for (const dec of priorAiAnalysis.paragraphDecisions) {
+      decisionByIdx.set(dec.index, {
+        ...dec,
+        italicTerms: [...dec.italicTerms],
+        ...(dec.excludeTerms ? { excludeTerms: [...dec.excludeTerms] } : {}),
+        ...(dec.textPatches ? { textPatches: [...dec.textPatches] } : {}),
+      });
+    }
+
+    for (const vDec of verifyClean.paragraphDecisions) {
+      const prev = decisionByIdx.get(vDec.index);
+      if (!prev) {
+        decisionByIdx.set(vDec.index, vDec);
+        continue;
+      }
+      const mergedExclude = Array.from(
+        new Set([...(prev.excludeTerms ?? []), ...(vDec.excludeTerms ?? [])])
+      );
+      const excludeLower = new Set(mergedExclude.map((t) => t.toLowerCase()));
+      const mergedItalics = Array.from(
+        new Set([...prev.italicTerms, ...vDec.italicTerms])
+      ).filter((t) => !excludeLower.has(t.toLowerCase()));
+      const seenPatch = new Set(
+        (prev.textPatches ?? []).map((p) => `${p.find}\u0000${p.replace}`)
+      );
+      const mergedPatches = [...(prev.textPatches ?? [])];
+      for (const np of vDec.textPatches ?? []) {
+        const k = `${np.find}\u0000${np.replace}`;
+        if (!seenPatch.has(k)) {
+          seenPatch.add(k);
+          mergedPatches.push(np);
+        }
+      }
+      decisionByIdx.set(vDec.index, {
+        ...prev,
+        ...(vDec.role ? { role: vDec.role } : {}),
+        ...(vDec.alignment ? { alignment: vDec.alignment } : {}),
+        ...(vDec.pageBreakBefore !== undefined
+          ? { pageBreakBefore: vDec.pageBreakBefore }
+          : {}),
+        italicTerms: mergedItalics,
+        ...(mergedExclude.length > 0 ? { excludeTerms: mergedExclude } : {}),
+        ...(mergedPatches.length > 0 ? { textPatches: mergedPatches } : {}),
+      });
+    }
+
+    const mergedWarnings = dedupeEditorialWarnings([
+      ...(priorAiAnalysis.editorialWarnings ?? []),
+      ...(verifyClean.editorialWarnings ?? []),
+    ]);
+
+    return {
+      aiAnalysis: {
+        ...priorAiAnalysis,
+        detectedProperNouns: Array.from(nounMap.values()),
+        paragraphDecisions: Array.from(decisionByIdx.values()),
+        editorialWarnings: mergedWarnings,
+      },
+      appliedVerifyCount: verifyClean.paragraphDecisions.length,
+    };
+  } catch (err) {
+    if (signal?.aborted) return null;
+    if (err instanceof Error && err.name === "AbortError") return null;
+    return null;
   }
 }

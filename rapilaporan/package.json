@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node tests/run-regression.mjs"
+    "test": "node tests/run-regression.mjs",
+    "eval:ai": "node scripts/eval-ai.mjs"
   },
   "dependencies": {
     "docx-preview": "^0.4.1",

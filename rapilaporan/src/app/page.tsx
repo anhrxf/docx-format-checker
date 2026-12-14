@@ -27,7 +27,10 @@ import {
   type AutoFixStats,
   type ProcessingMode,
 } from "@/lib/docxEngine";
-import { analyzeDocumentWithAi } from "@/lib/aiAnalyzerClient";
+import {
+  analyzeDocumentWithAi,
+  runVerifyFixMicroPass,
+} from "@/lib/aiAnalyzerClient";
 import {
   buildAiStatusPillSummary,
   type AiDocumentAnalysis,
@@ -121,6 +124,7 @@ export default function HomePage() {
   const [renumberingCaptions, setRenumberingCaptions] = useState(false);
   const [convertingTocFields, setConvertingTocFields] = useState(false);
   const [tocFieldNotice, setTocFieldNotice] = useState<string | null>(null);
+  const [captionRenumberNotice, setCaptionRenumberNotice] = useState<string | null>(null);
   const [sharedPresetBanner, setSharedPresetBanner] = useState<FormatRule | null>(null);
   const [sharedPresetSaved, setSharedPresetSaved] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
@@ -212,6 +216,7 @@ export default function HomePage() {
     setRenumberingCaptions(false);
     setConvertingTocFields(false);
     setTocFieldNotice(null);
+    setCaptionRenumberNotice(null);
     setEditHistory([]);
     setRedoHistory([]);
     setFixedDone(false);
@@ -413,13 +418,17 @@ export default function HomePage() {
     if (!baseBlob || renumberingCaptions) return;
     setRenumberingCaptions(true);
     setError(null);
+    setCaptionRenumberNotice(null);
     try {
-      const { blob: nextBlob, updatedCount } = await renumberCaptions(
-        baseBlob,
-        mode
-      );
-      if (updatedCount > 0) {
+      const { blob: nextBlob, updatedCount, updatedReferencesCount } =
+        await renumberCaptions(baseBlob, mode);
+      if (updatedCount > 0 || updatedReferencesCount > 0) {
         commitHistoryBlobEdit(baseBlob, nextBlob);
+        setCaptionRenumberNotice(
+          updatedReferencesCount > 0
+            ? `${updatedCount} caption & ${updatedReferencesCount} referensi dalam teks disinkronkan.`
+            : `${updatedCount} nomor caption berhasil diurutkan ulang.`
+        );
       }
     } catch (err) {
       setError(
@@ -869,6 +878,75 @@ export default function HomePage() {
           return;
         }
         nextAfterReport = audited;
+
+        if (
+          processingMode === "ai" &&
+          resolvedAiAnalysis?.source === "ai" &&
+          audited.issues.some(
+            (iss) => iss.id === "foreign-italic" || iss.id === "headings"
+          )
+        ) {
+          setFixingLabel("Memverifikasi konsistensi temuan AI tersisa...");
+          const verifyOutcome = await runVerifyFixMicroPass(
+            file,
+            resultBlob,
+            rule,
+            resolvedAiAnalysis,
+            audited,
+            abortController.signal
+          );
+          if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+            return;
+          }
+          if (verifyOutcome) {
+            resolvedAiAnalysis = verifyOutcome.aiAnalysis;
+            lastAiAnalysisRef.current = verifyOutcome.aiAnalysis;
+            let verifiedStats: AutoFixStats = capturedStats ?? {
+              mode: "ai",
+              headingStructureCount: 0,
+              pageBreakCount: 0,
+              numberingFixCount: 0,
+              typoFixedCount: 0,
+              foreignItalicCount: 0,
+            };
+            resultBlob = await autoFixDocx(file, rule, {
+              ...baseAutoCorrect,
+              mode: "ai",
+              aiAnalysis: resolvedAiAnalysis,
+              onStats: (s) => {
+                verifiedStats = s;
+              },
+            });
+            if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+              return;
+            }
+            capturedStats = verifiedStats;
+            setAiResultStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    editorialWarnings:
+                      verifiedStats.remainingEditorialWarnings ??
+                      resolvedAiAnalysis?.editorialWarnings ??
+                      [],
+                    stats: verifiedStats,
+                  }
+                : prev
+            );
+            const refreshedFile = new File([resultBlob], file.name, {
+              type:
+                file.type ||
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            });
+            nextAfterReport = await auditDocx(refreshedFile, rule, {
+              mode: processingMode,
+              aiAnalysis: resolvedAiAnalysis,
+            });
+            if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
+              return;
+            }
+          }
+        }
       } catch {
         nextAfterReport = null;
       }
@@ -905,6 +983,7 @@ export default function HomePage() {
     setCaptionAudit(null);
     setStaticTocSections([]);
     setTocFieldNotice(null);
+    setCaptionRenumberNotice(null);
     setFeedbackOpen(false);
     setError(null);
     setFixedDone(false);
@@ -1306,6 +1385,8 @@ export default function HomePage() {
                       sortingBibliography={sortingBibliography}
                       onRenumberCaptions={handleRenumberCaptions}
                       renumberingCaptions={renumberingCaptions}
+                      captionNotice={captionRenumberNotice}
+                      onDismissCaptionNotice={() => setCaptionRenumberNotice(null)}
                     />
                   </div>
                 ) : (
@@ -1426,7 +1507,8 @@ export default function HomePage() {
                       (captionAudit &&
                         captionAudit.sequenceIssues.length +
                           captionAudit.positionIssues.length >
-                          0)) && (
+                          0) ||
+                      Boolean(captionRenumberNotice)) && (
                       <QualityDiagnosticsCard
                         placeholders={placeholders}
                         citationAudit={citationAudit}
@@ -1437,6 +1519,8 @@ export default function HomePage() {
                         sortingBibliography={sortingBibliography}
                         onRenumberCaptions={handleRenumberCaptions}
                         renumberingCaptions={renumberingCaptions}
+                        captionNotice={captionRenumberNotice}
+                        onDismissCaptionNotice={() => setCaptionRenumberNotice(null)}
                       />
                     )}
                   </div>

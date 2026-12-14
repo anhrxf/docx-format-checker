@@ -1,11 +1,13 @@
 import JSZip from "jszip";
 import { type AuditIssue, type AuditReport, type FormatRule } from "@/types/format";
 import { W_NS, cmToTwip, computeLineSpacingFromElement, extractParagraphRunTextMap, findDirectChild, findDirectChildren, findUnitalicizedSpansInParagraph, getActiveNumPrInfo, getParagraphVisibleRuns, getRunText, getWAttr, hasLeadingIndentTab, hasParagraphMath, isHyperlinkRun, isParagraphBold, parseBulletNumKeys, parseStylesContext, resolveStyleProp, twipToCm } from "../ooxml";
-import { ClassifiedBlock, parseNumberingMap } from "../docxClassifier";
+import { ClassifiedBlock, getParagraphDominantMonospaceFont, isStandaloneCodeOrSqlText, parseNumberingMap } from "../docxClassifier";
 import { type AiDocumentAnalysis } from "../aiAnalyzerTypes";
 import {
   isLikelyTocTable,
   isStrictDataTable,
+  isColonLabelText,
+  isCodeItemTitleText,
   getClassifiedBlocks,
   getHeadingIndentTwips,
   getBodyParagraphLayoutSpec,
@@ -367,6 +369,7 @@ export async function auditDocx(
   const indentExamples: string[] = [];
   let auditPrevWasHeading = false;
   let auditCurrentSectionLeftIndent = 0;
+  let inLampiranCZone = false;
 
   // Style-consistency tracking (vendor-neutral seperti docx_style_auditor.py)
   let lastHeadingLevel: number | null = null;
@@ -450,6 +453,11 @@ export async function auditDocx(
       const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
       if (blk.role === "h1" || blk.role === "toc-heading") {
         auditCurrentSectionLeftIndent = 0;
+        if (/^LAMPIRAN\s+C\b/i.test(blk.text)) {
+          inLampiranCZone = true;
+        } else if (/^(?:BAB\b|LAMPIRAN\b|APPENDIX\b|DAFTAR\b)/i.test(blk.text)) {
+          inLampiranCZone = false;
+        }
       } else if (blk.role === "h2") {
         auditCurrentSectionLeftIndent = headingIndent.visualLeftTwip;
       } else if (blk.role === "h3" || blk.role === "h4" || blk.role === "h5") {
@@ -592,13 +600,26 @@ export async function auditDocx(
         isFirstAfterHeading,
         rule
       );
-      if (spec.checkAlignmentInAudit && jcEff !== spec.align) {
+      const isMonospaceCodePara =
+        getParagraphDominantMonospaceFont(blk.el, pPr, blk.pStyleVal, styleCtx) !==
+          null || isStandaloneCodeOrSqlText(blk.text);
+      const isExemptIndentPara =
+        isColonLabelText(blk.text) ||
+        isCodeItemTitleText(blk.text) ||
+        inLampiranCZone ||
+        isMonospaceCodePara;
+      if (
+        spec.checkAlignmentInAudit &&
+        !inLampiranCZone &&
+        !isMonospaceCodePara &&
+        jcEff !== spec.align
+      ) {
         badAlignCount++;
         if (alignExamples.length < 3) {
           alignExamples.push(blk.text.slice(0, 45));
         }
       }
-      if (spec.checkIndentInAudit) {
+      if (spec.checkIndentInAudit && !isExemptIndentPara) {
         const indEl = pPr ? findDirectChild(pPr, "ind") : null;
         const rawFirstLine = getWAttr(indEl, "firstLine");
         const styleFirstCm = resolveStyleProp(styleCtx, blk.pStyleVal, "firstLineCm");

@@ -11,6 +11,7 @@ import {
   FileWarning,
   ListOrdered,
   Loader2,
+  X,
 } from "lucide-react";
 import type {
   CaptionAuditResult,
@@ -28,6 +29,8 @@ interface QualityDiagnosticsCardProps {
   sortingBibliography?: boolean;
   onRenumberCaptions?: (mode: "sequential" | "per-chapter") => Promise<void> | void;
   renumberingCaptions?: boolean;
+  captionNotice?: string | null;
+  onDismissCaptionNotice?: () => void;
 }
 
 const PLACEHOLDER_CATEGORY_LABEL: Record<
@@ -49,6 +52,8 @@ export function QualityDiagnosticsCard({
   sortingBibliography = false,
   onRenumberCaptions,
   renumberingCaptions = false,
+  captionNotice = null,
+  onDismissCaptionNotice,
 }: QualityDiagnosticsCardProps) {
   const [openPlaceholder, setOpenPlaceholder] = useState(true);
   const [openCitation, setOpenCitation] = useState(true);
@@ -421,6 +426,28 @@ export function QualityDiagnosticsCard({
                     </div>
                   )}
                 </div>
+
+                {captionNotice && (
+                  <div
+                    role="status"
+                    className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-950"
+                  >
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                      <span>{captionNotice}</span>
+                    </div>
+                    {onDismissCaptionNotice && (
+                      <button
+                        type="button"
+                        onClick={onDismissCaptionNotice}
+                        aria-label="Tutup pemberitahuan sinkronisasi caption"
+                        className="rounded p-0.5 text-emerald-800 hover:bg-emerald-100"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {captionIssueCount === 0 ? (
                   <div className="flex items-center gap-2 text-xs font-medium text-emerald-800">

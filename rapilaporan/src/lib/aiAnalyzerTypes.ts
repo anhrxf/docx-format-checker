@@ -34,6 +34,9 @@ export interface AiParagraphInput {
   isLandscape?: boolean;
   inTable?: boolean;
   hasProtectedMedia?: boolean;
+  neighborBefore?: string;
+  neighborAfter?: string;
+  issueHint?: string;
 }
 
 export interface AiContextParagraph {

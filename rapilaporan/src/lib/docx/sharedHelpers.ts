@@ -554,7 +554,7 @@ export function getBodyParagraphLayoutSpec(
   const isTemplateNote = TEMPLATE_NOTE_RE.test(txt);
   const isTemplatePlaceholder = TEMPLATE_PLACEHOLDER_RE.test(txt);
   const isVeryShortStub = txt.length < 24;
-  const isShortCodeTitle = isCodeItemTitleText(txt) && txt.length < 60;
+  const isShortCodeTitle = isCodeItemTitleText(txt);
   const skipIndentForHeadingRule =
     Boolean(rule.noFirstLineIndentAfterHeading) && isFirstAfterHeading;
 

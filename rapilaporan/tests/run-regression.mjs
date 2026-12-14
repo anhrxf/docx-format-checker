@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import Module, { createRequire } from "node:module";
 import path from "node:path";
@@ -59,6 +60,8 @@ const {
   buildPass2BatchesWithContext,
   MAX_PASS2_CONTEXT_WINDOW,
   MAX_PASS2_CONTEXT_CHARS,
+  MAX_VERIFY_FIX_PARAGRAPHS,
+  runVerifyFixMicroPass,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerClient.ts"));
 const {
   buildAiStatusPillSummary,
@@ -9216,6 +9219,364 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       invDecMap.get(invPs[6]).textPatches?.length ?? 0,
       0,
       "Speculative >25% paragraph rewrite without high-confidence typo evidence must be blocked"
+    );
+  }
+
+  // Test 27: Phase 2 — Colon-label / LAMPIRAN C indent exemption (10/10 score),
+  // appendix caption prefixing + single-pass cross-reference sync, verify-fix micro-pass, & eval-ai.mjs --offline
+  {
+    const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    assert.ok(skripsiRule, "skripsi-4433 preset must exist");
+
+    // 1. auditDocx first-line indent exemption on colon-label headers, short code titles & LAMPIRAN C monospace SQL
+    const buildExemptionZip = new JSZip();
+    buildExemptionZip.file(
+      "[Content_Types].xml",
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    const makeTnrPara = (text, extraPPr = "", extraRPr = "") =>
+      `<w:p><w:pPr>${extraPPr}</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/>${extraRPr}</w:rPr><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+    const makeMonoPara = (text) =>
+      `<w:p><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+    buildExemptionZip.file(
+      "word/styles.xml",
+      `<w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>`
+    );
+    buildExemptionZip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="${W_NS}"><w:body>` +
+        makeTnrPara("LAPORAN SKRIPSI SISTEM INFORMASI", `<w:jc w:val="center"/>`, `<w:b/><w:sz w:val="28"/>`) +
+        makeTnrPara("Oleh: Budi Santoso", `<w:jc w:val="center"/>`) +
+        makeTnrPara("DAFTAR ISI", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("BAB I PENDAHULUAN\t1") +
+        makeTnrPara("BAB I PENDAHULUAN", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Penelitian ini menganalisis alur pencatatan barang gudang secara menyeluruh dan terstruktur pada perusahaan manufaktur.", `<w:jc w:val="both"/><w:ind w:firstLine="567"/><w:spacing w:line="360" w:lineRule="auto"/>`) +
+        makeTnrPara("Tabel detail_stok_opname: Rincian hasil stok opname per material", `<w:spacing w:line="360" w:lineRule="auto"/>`) +
+        makeTnrPara("Nama narasumber: Budi Santoso dari bagian gudang", `<w:spacing w:line="360" w:lineRule="auto"/>`) +
+        makeTnrPara("1. Endpoint REST API GET /api/v1/stok", `<w:spacing w:line="360" w:lineRule="auto"/>`) +
+        makeTnrPara("LAMPIRAN C", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Query Pemeriksaan Stok Gudang:", `<w:spacing w:line="240" w:lineRule="auto"/>`, `<w:b/>`) +
+        makeMonoPara("SELECT id, kode_material, qty_aktual FROM detail_stok_opname WHERE qty_aktual > 0;") +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+    const exBuf = await buildExemptionZip.generateAsync({ type: "nodebuffer" });
+    const { auditAfter: exAudit, doc: exOutDoc } = await runFixAndAudit(exBuf, "exemption-test.docx", skripsiRule);
+    assert.equal(
+      exAudit.issues.filter((i) => i.id === "first-line-indent" || i.id === "alignment").length,
+      0,
+      `Colon-label headers, short code titles, and LAMPIRAN C monospace lines must not trigger indent/alignment issues; got: ${JSON.stringify(exAudit.issues)}`
+    );
+    assert.equal(exAudit.score, 100, `Expected 10/10 (100%) after autoFixDocx on clean colon-label + LAMPIRAN C doc, got ${exAudit.score}%: ${JSON.stringify(exAudit.issues)}`);
+    const exOutPs = Array.from(exOutDoc.getElementsByTagNameNS(W_NS, "p"));
+    const colonPara = exOutPs.find((p) => getParaText(p).includes("Tabel detail_stok_opname:"));
+    assert.ok(colonPara, "Colon-label paragraph must remain in output");
+    const colonInd = directChild(directChild(colonPara, "pPr"), "ind");
+    assert.equal(attrW(colonInd, "firstLine") ?? "0", "0", "Colon-label paragraph must NOT receive 1cm first-line indent");
+
+    // 2. renumberCaptions("per-chapter"): Appendix prefixing (A.1 / B.1) + collision-free single-pass cross-reference sync
+    const capSyncZip = new JSZip();
+    capSyncZip.file(
+      "[Content_Types].xml",
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    capSyncZip.file(
+      "word/styles.xml",
+      `<w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>`
+    );
+    const simpleTbl = (txt) =>
+      `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">${txt}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`;
+    capSyncZip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="${W_NS}"><w:body>` +
+        makeTnrPara("DAFTAR TABEL", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Tabel 4 Ringkasan Penjualan\t12") +
+        makeTnrPara("BAB III ANALISIS SISTEM", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Tabel 1 Struktur Data", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Kolom A") +
+        makeTnrPara("Tabel 2 Alur Masuk", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Kolom B") +
+        makeTnrPara("Tabel 4 Ringkasan Penjualan", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Kolom C") +
+        makeTnrPara("Hasil transaksi dapat dilihat pada Tabel 4 dan struktur dasar pada Tabel 1 maupun Tabel 2.") +
+        makeTnrPara("BAB IV PERANCANGAN", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Tabel 48 Entitas User", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("User") +
+        makeTnrPara("Tabel 59 Entitas Order", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Order") +
+        makeTnrPara("Rincian struktur tercantum pada Tabel 48 sampai Tabel 59 sedangkan arsitektur pada Gambar 2 dan lampiran pada Tabel 68.") +
+        makeTnrPara("BAB VII IMPLEMENTASI", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Gambar 2 Arsitektur Sistem", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        makeTnrPara("LAMPIRAN A DOKUMEN PENDUKUNG", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Tabel 65 Data Mentah", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Mentah") +
+        makeTnrPara("Gambar 10 Foto Gudang", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        makeTnrPara("LAMPIRAN B HASIL PENGUJIAN", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeTnrPara("Tabel 68 Rekap Pengujian", `<w:pStyle w:val="Caption"/>`, `<w:b/>`) +
+        simpleTbl("Sesuai Tabel 68") +
+        makeTnrPara("LAMPIRAN C KODE SQL", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+        makeMonoPara("-- Komentar SQL Tabel 4 dan Tabel 68 tidak boleh berubah") +
+        `</w:body></w:document>`
+    );
+    const capSyncBuf = await capSyncZip.generateAsync({ type: "nodebuffer" });
+    const capSyncBlob = new Blob([capSyncBuf], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const renumRes = await renumberCaptions(capSyncBlob, "per-chapter");
+    assert.ok(renumRes.updatedCount >= 6, `Expected >=6 caption updates, got ${renumRes.updatedCount}`);
+    assert.ok(renumRes.updatedReferencesCount >= 6, `Expected >=6 cross-reference updates, got ${renumRes.updatedReferencesCount}`);
+
+    const renumZip = await JSZip.loadAsync(Buffer.from(await renumRes.blob.arrayBuffer()));
+    const renumDoc = parser.parseFromString(await renumZip.file("word/document.xml").async("text"), "application/xml");
+    const renumParaTexts = Array.from(renumDoc.getElementsByTagNameNS(W_NS, "p")).map((p) => getParaText(p));
+    assert.ok(renumParaTexts.includes("Tabel 4 Ringkasan Penjualan\t12"), "TOC entry must stay untouched");
+    assert.ok(renumParaTexts.includes("Tabel 3.3 Ringkasan Penjualan"), "BAB III caption updated to Tabel 3.3");
+    assert.ok(renumParaTexts.includes("Tabel A.1 Data Mentah"), "LAMPIRAN A table updated to Tabel A.1");
+    assert.ok(renumParaTexts.includes("Gambar A.1 Foto Gudang"), "LAMPIRAN A figure updated to Gambar A.1");
+    assert.ok(renumParaTexts.includes("Tabel B.1 Rekap Pengujian"), "LAMPIRAN B table updated to Tabel B.1");
+    assert.ok(renumParaTexts.includes("Gambar 7.1 Arsitektur Sistem"), "BAB VII figure updated to Gambar 7.1");
+    assert.ok(
+      renumParaTexts.some((t) => t.includes("pada Tabel 3.3 dan struktur dasar pada Tabel 3.1 maupun Tabel 3.2.")),
+      `Prose single-pass cross-reference failed on Tabel 1/2/4: ${JSON.stringify(renumParaTexts)}`
+    );
+    assert.ok(
+      renumParaTexts.some((t) => t.includes("pada Tabel 4.1 sampai Tabel 4.2 sedangkan arsitektur pada Gambar 7.1 dan lampiran pada Tabel B.1.")),
+      `Prose single-pass range + appendix ref failed: ${JSON.stringify(renumParaTexts)}`
+    );
+    assert.ok(
+      renumParaTexts.includes("Sesuai Tabel B.1"),
+      "Non-code table cell cross-reference must update to Tabel B.1"
+    );
+    assert.ok(
+      renumParaTexts.includes("-- Komentar SQL Tabel 4 dan Tabel 68 tidak boleh berubah"),
+      "Monospace SQL comment must never be mutated by cross-reference sync"
+    );
+
+    // 3. Closed-loop "verify-fix" route limit, model routing, and client micro-pass
+    // 3a. > 12 paragraphs rejected with 413
+    const over12Req = new Request("http://127.0.0.1/api/ai-analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "127.0.27.1" },
+      body: JSON.stringify({
+        mode: "verify-fix",
+        paragraphs: Array.from({ length: MAX_VERIFY_FIX_PARAGRAPHS + 1 }, (_, idx) => ({
+          index: idx,
+          text: `Paragraf suspect nomor ${idx}`,
+          localRole: "body",
+        })),
+      }),
+    });
+    const over12Res = await aiAnalyzePost(over12Req);
+    assert.equal(over12Res.status, 413, "verify-fix must reject > 12 paragraphs with HTTP 413");
+
+    // 3b. Valid <=12 verify-fix routes to gemini-3.7-flash with thinkingLevel LOW
+    const savedKeysEnv = process.env.GEMINI_API_KEYS;
+    const savedKeyEnv = process.env.GEMINI_API_KEY;
+    const savedFetch = globalThis.fetch;
+    try {
+      delete process.env.GEMINI_API_KEYS;
+      process.env.GEMINI_API_KEY = "AIzaSyVerifyFixMockKey1234567890";
+      const capturedUrls = [];
+      const capturedBodies = [];
+      globalThis.fetch = async (url, init) => {
+        capturedUrls.push(String(url));
+        if (init?.body) capturedBodies.push(JSON.parse(String(init.body)));
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        paragraphDecisions: [
+                          {
+                            index: 2,
+                            italicTerms: ["General Manager"],
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const vReq = new Request("http://127.0.0.1/api/ai-analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": "127.0.27.2" },
+        body: JSON.stringify({
+          mode: "verify-fix",
+          paragraphs: [
+            {
+              index: 2,
+              text: "Jabatan General Manager memimpin evaluasi operasional harian.",
+              localRole: "body",
+              neighborBefore: "BAB I PENDAHULUAN",
+              neighborAfter: "Hasil evaluasi dicatat harian.",
+              issueHint: "partial-italic: General Manager",
+            },
+          ],
+        }),
+      });
+      const vRes = await aiAnalyzePost(vReq);
+      assert.equal(vRes.status, 200);
+      const vJson = await vRes.json();
+      assert.ok(
+        capturedUrls[0]?.includes("gemini-3.7-flash"),
+        `Expected verify-fix first model to be gemini-3.7-flash, got ${capturedUrls[0]}`
+      );
+      assert.equal(
+        capturedBodies[0]?.generationConfig?.thinkingConfig?.thinkingLevel,
+        "LOW",
+        "verify-fix on gemini-3.7-flash must pass thinkingLevel LOW"
+      );
+      assert.equal(vJson.paragraphDecisions?.[0]?.italicTerms?.[0], "General Manager");
+
+      // 3c. Client runVerifyFixMicroPass: skips (0 fetches) when clean, fires when partial-italic remains
+      capturedUrls.length = 0;
+      const cleanPriorAi = {
+        documentLanguage: "id",
+        detectedProperNouns: [],
+        bab1StartIndex: 1,
+        paragraphDecisions: [],
+        roleSuggestions: [],
+        source: "ai",
+      };
+      const cleanSkipRes = await runVerifyFixMicroPass(
+        new Blob([exBuf], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }),
+        new Blob([exBuf], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }),
+        skripsiRule,
+        cleanPriorAi,
+        { score: 100, issues: [], stats: exAudit.stats }
+      );
+      assert.equal(cleanSkipRes, null, "Micro-pass must return null and skip API call when afterReport is 100% clean");
+      assert.equal(capturedUrls.length, 0, "Zero fetch calls allowed when afterReport has no issues");
+
+      // Now construct a doc with partial-italic General Manager ("General" upright, "Manager" italic)
+      const partialZip = new JSZip();
+      partialZip.file(
+        "[Content_Types].xml",
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+      );
+      partialZip.file(
+        "word/styles.xml",
+        `<w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>`
+      );
+      partialZip.file(
+        "word/document.xml",
+        `<w:document xmlns:w="${W_NS}"><w:body>` +
+          makeTnrPara("BAB I PENDAHULUAN", `<w:pStyle w:val="Heading1"/>`, `<w:b/>`) +
+          `<w:p><w:pPr><w:jc w:val="both"/><w:ind w:firstLine="567"/><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>` +
+          `<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t xml:space="preserve">Jabatan General </w:t></w:r>` +
+          `<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:i/></w:rPr><w:t xml:space="preserve">Manager</w:t></w:r>` +
+          `<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t xml:space="preserve"> memimpin tim operasional gudang secara langsung setiap hari kerja.</w:t></w:r></w:p>` +
+          `</w:body></w:document>`
+      );
+      const partialBuf = await partialZip.generateAsync({ type: "nodebuffer" });
+      const partialFile = new File([partialBuf], "partial-italic.docx", {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      });
+      const initialFixedBlob = await autoFixDocx(partialFile, skripsiRule, {
+        mode: "ai",
+        aiAnalysis: {
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 0,
+          paragraphDecisions: [{ index: 1, role: "body", italicTerms: [] }],
+          roleSuggestions: [],
+          source: "ai",
+        },
+      });
+      const afterPartialReport = await auditDocx(
+        new File([await initialFixedBlob.arrayBuffer()], "partial_rapi.docx", {
+          type: initialFixedBlob.type,
+        }),
+        skripsiRule
+      );
+
+      let clientCallBody = null;
+      globalThis.fetch = async (_url, init) => {
+        clientCallBody = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(
+          JSON.stringify({
+            model: "gemini-3.7-flash",
+            documentLanguage: "id",
+            detectedProperNouns: [],
+            paragraphDecisions: [
+              {
+                index: clientCallBody.paragraphs?.[0]?.index ?? 1,
+                italicTerms: ["General Manager"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const microRes = await runVerifyFixMicroPass(
+        partialFile,
+        initialFixedBlob,
+        skripsiRule,
+        {
+          documentLanguage: "id",
+          detectedProperNouns: [],
+          bab1StartIndex: 0,
+          paragraphDecisions: [{ index: 1, role: "body", italicTerms: [] }],
+          roleSuggestions: [],
+          source: "ai",
+        },
+        afterPartialReport.issues.some((i) => i.id === "foreign-italic")
+          ? afterPartialReport
+          : {
+              ...afterPartialReport,
+              issues: [
+                ...afterPartialReport.issues,
+                { id: "foreign-italic", category: "EYD", title: "Partial italic", description: "", severity: "warning" },
+              ],
+            }
+      );
+      assert.ok(microRes, "runVerifyFixMicroPass must detect partial-italic General Manager and return merged AI analysis");
+      assert.equal(clientCallBody?.mode, "verify-fix");
+      assert.ok(clientCallBody?.paragraphs?.length <= MAX_VERIFY_FIX_PARAGRAPHS);
+
+      const finalBlob = await autoFixDocx(partialFile, skripsiRule, {
+        mode: "ai",
+        aiAnalysis: microRes.aiAnalysis,
+      });
+      const finalAudit = await auditDocx(
+        new File([await finalBlob.arrayBuffer()], "final_rapi.docx", { type: finalBlob.type }),
+        skripsiRule,
+        { mode: "ai", aiAnalysis: microRes.aiAnalysis }
+      );
+      assert.equal(
+        finalAudit.issues.filter((i) => i.id === "foreign-italic").length,
+        0,
+        `Re-running autoFixDocx with verify-fix decision must resolve General Manager italicization; got ${JSON.stringify(finalAudit.issues)}`
+      );
+    } finally {
+      globalThis.fetch = savedFetch;
+      if (savedKeysEnv === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = savedKeysEnv;
+      if (savedKeyEnv === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedKeyEnv;
+    }
+
+    // 4. scripts/eval-ai.mjs --offline must exit 0 and pass 16/16
+    const evalOut = execFileSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "scripts/eval-ai.mjs"), "--offline"],
+      { encoding: "utf8" }
+    );
+    assert.ok(
+      evalOut.includes("16/16 passed (--offline)"),
+      `Expected scripts/eval-ai.mjs --offline to report 16/16 passed, got:\n${evalOut}`
     );
   }
 }

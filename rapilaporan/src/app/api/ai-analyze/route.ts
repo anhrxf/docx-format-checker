@@ -15,6 +15,7 @@ export const maxDuration = 60;
 
 const MAX_PARAGRAPHS = 95;
 const MAX_OUTLINE_PARAGRAPHS = 180;
+const MAX_VERIFY_FIX_PARAGRAPHS = 12;
 const MAX_TOTAL_CHARS = 26_000;
 const MAX_PARAGRAPH_CHARS = 2_000;
 const MAX_RAW_BODY_BYTES = 250_000;
@@ -257,6 +258,29 @@ const FALLBACK_MODEL_CHAIN = [
   "gemini-3.8-flash",
   "gemini-3.5-flash",
 ] as const;
+const VERIFY_FIX_MODEL_CHAIN = [
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+] as const;
+
+const VERIFY_FIX_SYSTEM_INSTRUCTION = `You are a senior academic SEMANTIC + EYD V verifier performing a focused micro-pass on up to 12 suspect paragraphs remaining after Pass 2.
+
+INPUT STRUCTURE:
+- "paragraphs": up to 12 suspect paragraphs ("index", "text", "localRole", optional "neighborBefore"/"neighborAfter" 1-line neighbor context, optional "issueHint").
+- NEVER emit "paragraphDecisions" or "editorialWarnings" for neighbor context or indices outside "paragraphs".
+
+FOCUSED VERIFICATION TASKS:
+1. UNRESOLVED FOREIGN-ITALIC / PARTIAL-ITALIC AMBIGUITY:
+   - If a foreign title/phrase was partially italicized (e.g., upright "General" next to italic "Manager"), either emit the complete phrase in "italicTerms" (["General Manager"]) OR add the entity/title to "detectedProperNouns" / "excludeTerms" if it is a proper noun, job title, or Indonesian institutional name.
+   - Mark genuine unitalicized foreign technical terms/phrases in Indonesian sentences in "italicTerms", while NEVER italicizing KBBI safelist words ("prototipe", "autentikasi", "antarmuka", "navigasi", "spesifikasi", "entitas", "atribut", "relasi", "diagram", etc.), bare 2-letter tokens ("id", "ui", "ux", "no", "di", "ke"), proper nouns, ALL-CAPS acronyms, URLs, filenames, or code identifiers.
+2. SUSPICIOUS UNNUMBERED SHORT LINES:
+   - Use "neighborBefore"/"neighborAfter" to confirm whether a short standalone bold line is an unnumbered subheading ("heading2"/"heading3") or body/caption text.
+3. SUBTLE REMAINING TYPOS:
+   - Emit safe literal "textPatches" ({ find, replace, reason }) for clear typos without altering SQL/code, numbers, citations, or technical notations ("0..N", "1:N", "PK/FK").
+
+Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for target indices requiring changes (empty [] if all are false positives).`;
 const TOTAL_SERVER_BUDGET_MS = 50_000;
 const PASS1_PRIMARY_TIMEOUT_MS = 10_000;
 const PASS2_PRIMARY_TIMEOUT_MS = 15_000;
@@ -880,6 +904,15 @@ function parseParagraphInputs(
       ...(typeof rec.hasProtectedMedia === "boolean"
         ? { hasProtectedMedia: rec.hasProtectedMedia }
         : {}),
+      ...(typeof rec.neighborBefore === "string" && rec.neighborBefore.trim()
+        ? { neighborBefore: rec.neighborBefore.replace(/\s+/g, " ").trim().slice(0, 180) }
+        : {}),
+      ...(typeof rec.neighborAfter === "string" && rec.neighborAfter.trim()
+        ? { neighborAfter: rec.neighborAfter.replace(/\s+/g, " ").trim().slice(0, 180) }
+        : {}),
+      ...(typeof rec.issueHint === "string" && rec.issueHint.trim()
+        ? { issueHint: rec.issueHint.replace(/\s+/g, " ").trim().slice(0, 120) }
+        : {}),
     });
     allowedIndices.add(rec.index);
     originalTextByIndex.set(rec.index, text);
@@ -933,8 +966,12 @@ export async function POST(req: Request) {
       ? (parsedBody as Record<string, unknown>)
       : {};
   const rawMode = typeof bodyObj.mode === "string" ? bodyObj.mode.trim() : "";
-  const mode =
-    rawMode === "pass1-map" || rawMode === "pass1" ? "pass1-map" : "pass2-audit";
+  const mode: "pass1-map" | "pass2-audit" | "verify-fix" =
+    rawMode === "pass1-map" || rawMode === "pass1"
+      ? "pass1-map"
+      : rawMode === "verify-fix"
+        ? "verify-fix"
+        : "pass2-audit";
   const rawInputList =
     mode === "pass1-map"
       ? bodyObj.outline ?? bodyObj.paragraphs
@@ -942,7 +979,12 @@ export async function POST(req: Request) {
 
   // Validate size limits before checking API key so oversized requests fail fast (413)
   if (Array.isArray(rawInputList)) {
-    const maxItems = mode === "pass1-map" ? MAX_OUTLINE_PARAGRAPHS : MAX_PARAGRAPHS;
+    const maxItems =
+      mode === "pass1-map"
+        ? MAX_OUTLINE_PARAGRAPHS
+        : mode === "verify-fix"
+          ? MAX_VERIFY_FIX_PARAGRAPHS
+          : MAX_PARAGRAPHS;
     if (rawInputList.length > maxItems) {
       return NextResponse.json(
         { error: "TOO_MANY_PARAGRAPHS", reason: "Jumlah paragraf melebihi batas (413)" },
@@ -988,7 +1030,11 @@ export async function POST(req: Request) {
 
   const parsedInput = parseParagraphInputs(
     rawInputList,
-    mode === "pass1-map" ? MAX_OUTLINE_PARAGRAPHS : MAX_PARAGRAPHS,
+    mode === "pass1-map"
+      ? MAX_OUTLINE_PARAGRAPHS
+      : mode === "verify-fix"
+        ? MAX_VERIFY_FIX_PARAGRAPHS
+        : MAX_PARAGRAPHS,
     MAX_PARAGRAPH_CHARS
   );
   if (!parsedInput.ok) {
@@ -1002,11 +1048,15 @@ export async function POST(req: Request) {
   const contextBefore =
     mode === "pass2-audit"
       ? sanitizeContextParagraphs(bodyObj.contextBefore, allowedIndices, 2, 200)
-      : [];
+      : mode === "verify-fix"
+        ? sanitizeContextParagraphs(bodyObj.contextBefore, allowedIndices, 1, 180)
+        : [];
   const contextAfter =
     mode === "pass2-audit"
       ? sanitizeContextParagraphs(bodyObj.contextAfter, allowedIndices, 2, 200)
-      : [];
+      : mode === "verify-fix"
+        ? sanitizeContextParagraphs(bodyObj.contextAfter, allowedIndices, 1, 180)
+        : [];
   const activeRules = sanitizeActiveRules(bodyObj.activeRules);
   const totalParagraphCount =
     typeof bodyObj.totalParagraphCount === "number" &&
@@ -1048,7 +1098,9 @@ export async function POST(req: Request) {
   }
 
   const documentMap: AiDocumentMap | undefined =
-    mode === "pass2-audit" && bodyObj.documentMap && typeof bodyObj.documentMap === "object"
+    (mode === "pass2-audit" || mode === "verify-fix") &&
+    bodyObj.documentMap &&
+    typeof bodyObj.documentMap === "object"
       ? sanitizeRawAiDocumentMap(bodyObj.documentMap)
       : undefined;
 
@@ -1067,8 +1119,10 @@ export async function POST(req: Request) {
       ? bodyObj.preferredModel.trim()
       : "";
   const envPrimaryModel = resolveEnvGeminiModel();
-  // Hybrid 2-Model Routing: Pass 1 (pass1-map outline ringkas) mencoba GEMINI_MODEL (10s timeout -> fallback -lite);
-  // Pass 2 (batch audit per paragraf) berjalan langsung di gemini-3.5-flash-lite agar batch selesai 2-5 detik tanpa menunggu timeout 3.7-flash.
+  // Hybrid Routing:
+  // - Pass 1 (pass1-map): GEMINI_MODEL (10s timeout -> fallback -lite).
+  // - Pass 2 (pass2-audit): langsung gemini-3.5-flash-lite agar cepat selesai 2-5 detik/batch.
+  // - Verify-fix (verify-fix): higher-reasoning chain (gemini-3.7-flash / 3.8-flash thinking LOW -> fallback -lite) untuk <=12 paragraf ambigu.
   const effectivePass2Pref =
     preferredModel && preferredModel !== "gemini-3.7-flash"
       ? preferredModel
@@ -1080,15 +1134,22 @@ export async function POST(req: Request) {
           ...(preferredModel ? [] : [envPrimaryModel]),
           ...FALLBACK_MODEL_CHAIN,
         ])
-      : dedupeModelChain([
-          effectivePass2Pref,
-          ...FALLBACK_MODEL_CHAIN,
-          envPrimaryModel,
-        ]);
+      : mode === "verify-fix"
+        ? dedupeModelChain([
+            preferredModel,
+            ...VERIFY_FIX_MODEL_CHAIN,
+          ])
+        : dedupeModelChain([
+            effectivePass2Pref,
+            ...FALLBACK_MODEL_CHAIN,
+            envPrimaryModel,
+          ]);
   const requestedModel =
     mode === "pass1-map"
       ? preferredModel || primaryModel
-      : effectivePass2Pref;
+      : mode === "verify-fix"
+        ? preferredModel || VERIFY_FIX_MODEL_CHAIN[0]
+        : effectivePass2Pref;
 
   const activeModels = modelChain.filter(
     (m) => !exhaustedModels.has(m.toLowerCase())
@@ -1113,7 +1174,11 @@ export async function POST(req: Request) {
   }
 
   const systemInstructionText =
-    mode === "pass1-map" ? PASS1_SYSTEM_INSTRUCTION : PASS2_SYSTEM_INSTRUCTION;
+    mode === "pass1-map"
+      ? PASS1_SYSTEM_INSTRUCTION
+      : mode === "verify-fix"
+        ? VERIFY_FIX_SYSTEM_INSTRUCTION
+        : PASS2_SYSTEM_INSTRUCTION;
   const responseSchema =
     mode === "pass1-map" ? PASS1_RESPONSE_SCHEMA : PASS2_RESPONSE_SCHEMA;
   const userPayload =

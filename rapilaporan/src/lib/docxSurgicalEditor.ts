@@ -6,6 +6,7 @@ import {
   CAPTION_PROSE_VERBS_RE,
   STOP_AFTER_BIB_RE,
   getParagraphDominantMonospaceFont,
+  isStandaloneCodeOrSqlText,
   parseBibliographyEntry,
   type BibEntryParsed,
 } from "./docxClassifier";
@@ -720,6 +721,7 @@ export interface DetectedCaptionRecord {
   title: string;
   fullText: string;
   chapterNum: number;
+  appendixPrefix: string | null;
   position: "above" | "below" | "unpaired";
   el: Element;
   numberStartOffset: number;
@@ -739,6 +741,8 @@ const CAPTION_FRONT_MATTER_HEADING_RE =
   /^(?:KATA\s+PENGANTAR|PRAKATA|INTISARI|ABSTRAK|ABSTRACT|RINGKASAN|(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|PERSEMBAHAN|MOTTO(?:\s+\S+){0,3})|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL|ISTILAH|GLOSARIUM)|TABLE\s+OF\s+CONTENTS|LIST\s+OF\s+(?:TABLES|FIGURES)|PENDAHULUAN|LATAR\s+BELAKANG|INTRODUCTION|LAMPIRAN(?:\s+(?:[IVXLCDM]+|[A-Z]|\d+))?|APPENDIX(?:\s+(?:[A-Z]|\d+))?)\s*:?\s*$/i;
 
 const CAPTION_CHAPTER_HEADING_RE = /^(?:BAB|CHAPTER)\s+([IVXLCDM]+|\d+)\b/i;
+
+const CAPTION_APPENDIX_HEADING_RE = /^(?:LAMPIRAN|APPENDIX)\s+([A-Z])\b/i;
 
 const CAPTION_TOC_LEADER_RE = /\.{3,}\s*(?:\d+|[ivxlcdm]+)\s*$/i;
 const CAPTION_TOC_TAB_PAGE_RE = /\t+\s*(?:\d+|[ivxlcdm]+)\s*$/i;
@@ -883,6 +887,7 @@ export function scanDocumentCaptions(
     title: string;
     fullText: string;
     chapterNum: number;
+    appendixPrefix: string | null;
     numberStartOffset: number;
     numberEndOffset: number;
   }> = [];
@@ -892,6 +897,7 @@ export function scanDocumentCaptions(
   let inBibZone = false;
   let seenRealContent = false;
   let activeChapterNum = 0;
+  let activeAppendixPrefix: string | null = null;
 
   for (const el of children) {
     if (el.localName === "tbl") {
@@ -926,6 +932,10 @@ export function scanDocumentCaptions(
 
     const tocLike = isTocLikeLineOrField(el, pStyleVal, rawText);
     const isChapterMatch = CAPTION_CHAPTER_HEADING_RE.exec(trimmed);
+    const isAppendixMatch = CAPTION_APPENDIX_HEADING_RE.exec(trimmed);
+    const hasHeadingProseBlock = /\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
+      trimmed
+    );
     const isExplicitH1 =
       /^heading\s*1$/i.test(pStyleVal) || outlineLvl === "0";
     const isFrontOrListHead =
@@ -938,11 +948,9 @@ export function scanDocumentCaptions(
       (isExplicitH1 ||
         isFrontOrListHead ||
         isBibHeading ||
-        (Boolean(isChapterMatch) &&
+        (Boolean(isChapterMatch || isAppendixMatch) &&
           trimmed.length <= 100 &&
-          !/\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
-            trimmed
-          )));
+          !hasHeadingProseBlock));
 
     if (WORD_LIST_HEADING_RE.test(trimmed)) {
       inTocBlock = true;
@@ -968,14 +976,20 @@ export function scanDocumentCaptions(
       !tocLike &&
       !inBibZone &&
       isChapterMatch &&
-      (isExplicitH1 ||
-        (trimmed.length <= 100 &&
-          !/\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
-            trimmed
-          )))
+      (isExplicitH1 || (trimmed.length <= 100 && !hasHeadingProseBlock))
     ) {
       const parsedCh = parseChapterRomanOrArabic(isChapterMatch[1]);
       if (parsedCh > 0) activeChapterNum = parsedCh;
+      activeAppendixPrefix = null;
+      seenRealContent = true;
+    } else if (
+      !inTocBlock &&
+      !tocLike &&
+      !inBibZone &&
+      isAppendixMatch &&
+      (isExplicitH1 || (trimmed.length <= 100 && !hasHeadingProseBlock))
+    ) {
+      activeAppendixPrefix = isAppendixMatch[1].toUpperCase();
       seenRealContent = true;
     } else if (!isEmptySpacer && (isFrontOrListHead || trimmed.length > 120)) {
       seenRealContent = true;
@@ -1027,6 +1041,7 @@ export function scanDocumentCaptions(
             title,
             fullText: trimmed,
             chapterNum: activeChapterNum,
+            appendixPrefix: activeAppendixPrefix,
             numberStartOffset,
             numberEndOffset,
           });
@@ -1130,6 +1145,7 @@ export function scanDocumentCaptions(
       title: cand.title,
       fullText: cand.fullText,
       chapterNum: cand.chapterNum,
+      appendixPrefix: cand.appendixPrefix,
       position,
       el: cand.el,
       numberStartOffset: cand.numberStartOffset,
@@ -1218,18 +1234,216 @@ function rewriteNumberSpanInParagraphRuns(
   return true;
 }
 
+function escapeCaptionNumberRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function replaceCrossReferencesInParagraph(
+  p: Element,
+  refRe: RegExp,
+  oldToNewByKind: Record<"table" | "figure", Map<string, string>>
+): number {
+  const segments = collectEditableTextSegments(p);
+  if (segments.length === 0) return 0;
+
+  const stream = segments
+    .map((seg) => (seg.tEl ? (seg.tEl.textContent ?? "") : "\u0000"))
+    .join("");
+  refRe.lastIndex = 0;
+
+  const pendingMatches: Array<{ start: number; end: number; newNumber: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = refRe.exec(stream)) !== null) {
+    const whole = m[1];
+    const parts = /^((?:Tabel|Table|Gambar|Figure|Fig\.?)\s+)(.+)$/i.exec(whole);
+    if (!parts) continue;
+    const prefix = parts[1];
+    const oldNum = parts[2];
+    const kind: "table" | "figure" = /^(?:tabel|table)/i.test(prefix)
+      ? "table"
+      : "figure";
+    const map = oldToNewByKind[kind];
+    const newNumber = map.get(oldNum) ?? map.get(oldNum.toUpperCase());
+    if (!newNumber || newNumber === oldNum) continue;
+    const start = m.index + prefix.length;
+    const end = start + oldNum.length;
+    pendingMatches.push({ start, end, newNumber });
+  }
+
+  let updatedRefs = 0;
+  for (let i = pendingMatches.length - 1; i >= 0; i--) {
+    const item = pendingMatches[i];
+    if (rewriteNumberSpanInParagraphRuns(p, item.start, item.end, item.newNumber)) {
+      updatedRefs++;
+    }
+  }
+  return updatedRefs;
+}
+
+function syncCaptionCrossReferencesInBody(
+  body: Element,
+  styleCtx: ResolvedStyleContext | null | undefined,
+  captionElSet: Set<Element>,
+  oldToNewByKind: Record<"table" | "figure", Map<string, string>>
+): number {
+  const tableKeys = Array.from(oldToNewByKind.table.keys()).sort(
+    (a, b) => b.length - a.length
+  );
+  const figureKeys = Array.from(oldToNewByKind.figure.keys()).sort(
+    (a, b) => b.length - a.length
+  );
+  if (tableKeys.length === 0 && figureKeys.length === 0) return 0;
+
+  const labelBranches: string[] = [];
+  if (tableKeys.length > 0) {
+    labelBranches.push(
+      `(?:Tabel|Table)\\s+(?:${tableKeys.map(escapeCaptionNumberRegExp).join("|")})`
+    );
+  }
+  if (figureKeys.length > 0) {
+    labelBranches.push(
+      `(?:Gambar|Figure|Fig\\.?)\\s+(?:${figureKeys.map(escapeCaptionNumberRegExp).join("|")})`
+    );
+  }
+  const refRe = new RegExp(
+    `(?<![A-Za-z0-9.])((?:${labelBranches.join("|")}))(?![0-9A-Za-z]|\\.[0-9])`,
+    "gi"
+  );
+
+  const children = Array.from(body.childNodes).filter(
+    (node): node is Element =>
+      node.nodeType === 1 &&
+      (node as Element).namespaceURI === W_NS &&
+      ((node as Element).localName === "p" || (node as Element).localName === "tbl")
+  );
+
+  let inTocBlock = false;
+  let inBibZone = false;
+  let seenRealContent = false;
+  let updatedReferencesCount = 0;
+
+  for (const el of children) {
+    if (el.localName === "tbl") {
+      const inCoverZone = !seenRealContent && !inTocBlock;
+      if (inCoverZone || inTocBlock) continue;
+      for (const tr of findDirectChildren(el, "tr")) {
+        for (const tc of findDirectChildren(tr, "tc")) {
+          for (const cp of findDirectChildren(tc, "p")) {
+            if (captionElSet.has(cp)) continue;
+            const cPPr = findDirectChild(cp, "pPr");
+            const cStyleVal =
+              getWAttr(cPPr ? findDirectChild(cPPr, "pStyle") : null, "val") ?? "";
+            const cRawText = extractVisibleEditableText(cp);
+            const cTrimmed = cRawText.replace(/\s+/g, " ").trim();
+            if (!cTrimmed) continue;
+            if (isTocLikeLineOrField(cp, cStyleVal, cRawText)) continue;
+            if (
+              getParagraphDominantMonospaceFont(cp, cPPr, cStyleVal, styleCtx ?? undefined) !==
+                null ||
+              isStandaloneCodeOrSqlText(cTrimmed)
+            ) {
+              continue;
+            }
+            updatedReferencesCount += replaceCrossReferencesInParagraph(
+              cp,
+              refRe,
+              oldToNewByKind
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    const pPr = findDirectChild(el, "pPr");
+    const pStyleVal =
+      getWAttr(pPr ? findDirectChild(pPr, "pStyle") : null, "val") ?? "";
+    const outlineLvl = getWAttr(pPr ? findDirectChild(pPr, "outlineLvl") : null, "val");
+    const rawText = extractVisibleEditableText(el);
+    const trimmed = rawText.replace(/\t+/g, " ").replace(/\s+/g, " ").trim();
+    const tocLike = isTocLikeLineOrField(el, pStyleVal, rawText);
+    const isChapterMatch = CAPTION_CHAPTER_HEADING_RE.exec(trimmed);
+    const isAppendixMatch = CAPTION_APPENDIX_HEADING_RE.exec(trimmed);
+    const hasHeadingProseBlock =
+      /\b(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
+        trimmed
+      );
+    const isExplicitH1 = /^heading\s*1$/i.test(pStyleVal) || outlineLvl === "0";
+    const isFrontOrListHead =
+      WORD_LIST_HEADING_RE.test(trimmed) || CAPTION_FRONT_MATTER_HEADING_RE.test(trimmed);
+    const isBibHeading = BIB_HEADING_RE.test(trimmed);
+    const isHeading =
+      !tocLike &&
+      (isExplicitH1 ||
+        isFrontOrListHead ||
+        isBibHeading ||
+        (Boolean(isChapterMatch || isAppendixMatch) &&
+          trimmed.length <= 100 &&
+          !hasHeadingProseBlock));
+
+    if (WORD_LIST_HEADING_RE.test(trimmed)) {
+      inTocBlock = true;
+      seenRealContent = true;
+    } else if (inTocBlock && !tocLike && trimmed.length > 0) {
+      if (
+        isHeading ||
+        (trimmed.length > 140 && /[.!?]$/.test(trimmed) && !rawText.includes("\t"))
+      ) {
+        inTocBlock = false;
+      }
+    }
+
+    if (isBibHeading && !tocLike) {
+      inBibZone = true;
+      seenRealContent = true;
+    } else if (inBibZone && STOP_AFTER_BIB_RE.test(trimmed)) {
+      inBibZone = false;
+    }
+
+    if (trimmed.length > 120 || isFrontOrListHead || isHeading) {
+      seenRealContent = true;
+    }
+
+    const { hasSectPr } = getParagraphLockFlags(el);
+    const skipPara =
+      captionElSet.has(el) ||
+      !trimmed ||
+      inTocBlock ||
+      tocLike ||
+      inBibZone ||
+      isHeading ||
+      getParagraphDominantMonospaceFont(el, pPr, pStyleVal, styleCtx ?? undefined) !==
+        null ||
+      isStandaloneCodeOrSqlText(trimmed);
+
+    if (!skipPara) {
+      updatedReferencesCount += replaceCrossReferencesInParagraph(
+        el,
+        refRe,
+        oldToNewByKind
+      );
+    }
+
+    if (hasSectPr) {
+      inTocBlock = false;
+    }
+  }
+
+  return updatedReferencesCount;
+}
+
 /**
- * Mengurutkan ulang nomor caption Tabel dan Gambar secara otomatis (berurutan 1, 2, 3 atau per-bab 1.1, 2.1)
- * langsung pada run `<w:t>` caption tanpa mengganggu format bold/italic maupun teks prosa dan TOC.
+ * Mengurutkan ulang nomor caption Tabel dan Gambar secara otomatis (berurutan 1, 2, 3 atau per-bab 1.1, 2.1, Lampiran A.1)
+ * langsung pada run `<w:t>` caption serta menyinkronkan referensi silang prosa/tabel dalam satu kali sapuan aman.
  */
 export async function renumberCaptions(
   docxBlob: Blob,
   mode: "sequential" | "per-chapter"
-): Promise<{ blob: Blob; updatedCount: number }> {
+): Promise<{ blob: Blob; updatedCount: number; updatedReferencesCount: number }> {
   const { zip, doc, body, styleCtx } = await loadDocumentPackage(docxBlob);
   const captions = scanDocumentCaptions(body, styleCtx);
   if (captions.length === 0) {
-    return { blob: docxBlob, updatedCount: 0 };
+    return { blob: docxBlob, updatedCount: 0, updatedReferencesCount: 0 };
   }
 
   let seqTable = 0;
@@ -1238,6 +1452,15 @@ export async function renumberCaptions(
     table: new Map(),
     figure: new Map(),
   };
+  const perAppendixCount: Record<"table" | "figure", Map<string, number>> = {
+    table: new Map(),
+    figure: new Map(),
+  };
+  const oldToNewByKind: Record<"table" | "figure", Map<string, string>> = {
+    table: new Map(),
+    figure: new Map(),
+  };
+  const captionElSet = new Set<Element>(captions.map((c) => c.el));
 
   let updatedCount = 0;
 
@@ -1249,6 +1472,11 @@ export async function renumberCaptions(
       } else {
         targetNumber = String(++seqFigure);
       }
+    } else if (cap.appendixPrefix) {
+      const appMap = perAppendixCount[cap.kind];
+      const nextItem = (appMap.get(cap.appendixPrefix) ?? 0) + 1;
+      appMap.set(cap.appendixPrefix, nextItem);
+      targetNumber = `${cap.appendixPrefix}.${nextItem}`;
     } else {
       const ch = cap.chapterNum > 0 ? cap.chapterNum : 0;
       const map = perChapterCount[cap.kind];
@@ -1264,12 +1492,22 @@ export async function renumberCaptions(
         cap.numberEndOffset,
         targetNumber
       );
-      if (ok) updatedCount++;
+      if (ok) {
+        updatedCount++;
+        if (!oldToNewByKind[cap.kind].has(cap.number)) {
+          oldToNewByKind[cap.kind].set(cap.number, targetNumber);
+        }
+      }
     }
   }
 
-  if (updatedCount === 0) {
-    return { blob: docxBlob, updatedCount: 0 };
+  const updatedReferencesCount =
+    updatedCount > 0
+      ? syncCaptionCrossReferencesInBody(body, styleCtx, captionElSet, oldToNewByKind)
+      : 0;
+
+  if (updatedCount === 0 && updatedReferencesCount === 0) {
+    return { blob: docxBlob, updatedCount: 0, updatedReferencesCount: 0 };
   }
 
   const serializer = new XMLSerializer();
@@ -1291,7 +1529,7 @@ export async function renumberCaptions(
     compressionOptions: { level: 6 },
   });
 
-  return { blob: outBlob, updatedCount };
+  return { blob: outBlob, updatedCount, updatedReferencesCount };
 }
 
 interface WordListSectionCandidate {
