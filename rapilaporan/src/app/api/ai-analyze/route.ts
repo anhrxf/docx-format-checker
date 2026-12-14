@@ -257,12 +257,10 @@ type GeminiApiTier = "free" | "paid";
 
 const VALID_GEMINI_MODEL_RE = /^gemini-[\w.-]{3,60}$/i;
 const FREE_STRUCTURAL_FALLBACK_CHAIN = [
-  "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.5-flash-lite",
 ] as const;
 const FREE_BATCH_FALLBACK_CHAIN = [
-  "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.5-flash-lite",
 ] as const;
@@ -272,8 +270,8 @@ const PAID_STRUCTURAL_FALLBACK_CHAIN = [
   "gemini-3.7-flash",
 ] as const;
 const PAID_BATCH_FALLBACK_CHAIN = [
-  "gemini-3.8-flash",
   "gemini-3.7-flash",
+  "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
 ] as const;
 
@@ -295,7 +293,7 @@ FOCUSED VERIFICATION TASKS:
 Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for target indices requiring changes (empty [] if all are false positives).`;
 const TOTAL_SERVER_BUDGET_MS = 56_000;
 const PASS1_TIMEOUT_MS = 35_000;
-const PASS2_TIMEOUT_MS = 25_000;
+const PASS2_TIMEOUT_MS = 20_000;
 const VERIFY_FIX_TIMEOUT_MS = 30_000;
 const LITE_TIMEOUT_MS = 18_000;
 const MAX_KEY_ROTATIONS_PER_MODEL = 3;
@@ -1315,14 +1313,22 @@ export async function POST(req: Request) {
         : mode === "verify-fix"
           ? VERIFY_FIX_TIMEOUT_MS
           : PASS2_TIMEOUT_MS;
-    const supportsThinkingLevel =
+    const isThinkingCapable =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
-    const targetThinkingLevel: "MINIMAL" | "LOW" =
-      mode === "pass2-audit" && !isProModel ? "MINIMAL" : "LOW";
+    const isGemini37 = /^gemini-3\.7(?:-|$)/i.test(model);
+    const thinkingConfigsToTry: Array<Record<string, unknown> | undefined> =
+      !isThinkingCapable
+        ? [undefined]
+        : isGemini37 && !isProModel
+          ? mode === "pass2-audit"
+            ? [{ thinkingBudget: 0 }, { thinkingLevel: "MINIMAL" }, undefined]
+            : [{ thinkingBudget: 1024 }, { thinkingLevel: "LOW" }, undefined]
+          : mode === "pass2-audit" && !isProModel
+            ? [{ thinkingLevel: "MINIMAL" }, undefined]
+            : [{ thinkingLevel: "LOW" }, undefined];
 
-    let omitThinkingConfig = !supportsThinkingLevel;
-    let retriedThinking400 = false;
+    let thinkingStepIdx = 0;
     let keyRotationsUsed = 0;
     let retriedLite429 = false;
     let vertexApiVersion: "v1" | "v1beta1" = "v1";
@@ -1381,12 +1387,11 @@ export async function POST(req: Request) {
         ? { "Content-Type": "application/json" }
         : { "Content-Type": "application/json", "x-goog-api-key": activeApiKey };
 
+      const activeThinkingConfig = thinkingConfigsToTry[thinkingStepIdx];
       const generationConfig: Record<string, unknown> = {
         temperature: 0,
         maxOutputTokens: 8192,
-        ...(!omitThinkingConfig
-          ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } }
-          : {}),
+        ...(activeThinkingConfig ? { thinkingConfig: activeThinkingConfig } : {}),
         responseMimeType: "application/json",
         responseSchema,
       };
@@ -1538,19 +1543,19 @@ export async function POST(req: Request) {
 
           if (
             status === 400 &&
-            !omitThinkingConfig &&
-            !retriedThinking400 &&
+            thinkingStepIdx + 1 < thinkingConfigsToTry.length &&
             /thinking/i.test(`${errorStatus} ${errorMessage} ${fullErrorMessage}`) &&
             deadlineAt - Date.now() > 4_000
           ) {
+            const prevCfg = JSON.stringify(thinkingConfigsToTry[thinkingStepIdx]);
+            thinkingStepIdx++;
+            const nextCfg = thinkingConfigsToTry[thinkingStepIdx];
             console.warn(
               redactApiKeys(
-                `[ai-analyze] [${providerTag}] ${model}${keyLabel} mode=${mode} HTTP 400 thinking unsupported (${targetThinkingLevel}) elapsed=${attemptElapsedMs}ms -> retrying same model without thinkingConfig`,
+                `[ai-analyze] [${providerTag}] ${model}${keyLabel} mode=${mode} HTTP 400 thinking unsupported (${prevCfg}) elapsed=${attemptElapsedMs}ms -> retrying same model with ${nextCfg ? JSON.stringify(nextCfg) : "no thinkingConfig"}`,
                 apiKeys
               )
             );
-            retriedThinking400 = true;
-            omitThinkingConfig = true;
             continue;
           }
 

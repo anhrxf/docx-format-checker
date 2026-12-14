@@ -47,19 +47,27 @@ const { findForeignSpans, isValidAiItalicCandidate } = require(path.join(PROJECT
 const { hasHighConfidenceTypoEvidence, isSafeTextPatch } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 
+const EVAL_ENV_KEYS = new Set([
+  "GEMINI_API_KEY",
+  "GEMINI_API_KEYS",
+  "GEMINI_API_TIER",
+  "GEMINI_STRUCTURAL_MODEL",
+  "GEMINI_BATCH_MODEL",
+  "GEMINI_USE_VERTEX",
+]);
+
 function loadEnvLocalKeysIfMissing() {
-  if (process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS) return;
-  for (const envName of [".env.local", ".env"]) {
-    const envPath = path.join(PROJECT_ROOT, envName);
+  for (const envName of [".env.local", ".env", "../.env.local", "../.env"]) {
+    const envPath = path.resolve(PROJECT_ROOT, envName);
     if (!fs.existsSync(envPath)) continue;
-    const raw = fs.readFileSync(envPath, "utf8");
+    const raw = fs.readFileSync(envPath, "utf8").replace(/^\uFEFF/, "");
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       const eqIdx = trimmed.indexOf("=");
       if (eqIdx <= 0) continue;
       const key = trimmed.slice(0, eqIdx).trim();
-      if (key !== "GEMINI_API_KEY" && key !== "GEMINI_API_KEYS") continue;
+      if (!EVAL_ENV_KEYS.has(key)) continue;
       let val = trimmed.slice(eqIdx + 1).trim();
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
         val = val.slice(1, -1);
@@ -560,7 +568,7 @@ async function runLiveEval() {
   loadEnvLocalKeysIfMissing();
   const hasKeys = Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS);
   if (!hasKeys) {
-    console.error("ERROR: --live requested, but no GEMINI_API_KEY or GEMINI_API_KEYS found in env/.env.local.");
+    console.error("ERROR: --live requested, but no GEMINI_API_KEY or GEMINI_API_KEYS found in env, .env.local, .env, ../.env.local, or ../.env.");
     process.exit(1);
   }
 
@@ -598,7 +606,7 @@ async function runLiveEval() {
   }
 
   let passed = 0;
-  console.log(`=== AI Prompt & Guardrail Eval (--live · model: ${body.model ?? "unknown"}) ===`);
+  console.log(`=== AI Prompt & Guardrail Eval (--live · model: ${body.modelUsed ?? body.model ?? "unknown"}) ===`);
   console.log("Idx | Result | Category              | Case");
   console.log("----+--------+-----------------------+----------------------------------------------------------");
 
