@@ -1,5 +1,5 @@
 import { type FormatRule } from "@/types/format";
-import { ResolvedStyleContext, W_NS, applyItalicSpansToParagraph, ensureXmlSpacePreserve, findDirectChild, findDirectChildren, getParagraphText, getParagraphVisibleRuns, getWAttr, hasParagraphDrawing, hasParagraphMath, isHyperlinkRun, resolveStyleProp } from "../ooxml";
+import { ResolvedStyleContext, W_NS, applyItalicSpansToParagraph, ensureXmlSpacePreserve, findDirectChild, findDirectChildren, getActiveNumPrInfo, getParagraphText, getParagraphVisibleRuns, getWAttr, hasParagraphDrawing, hasParagraphMath, isHyperlinkRun, resolveStyleProp } from "../ooxml";
 import { BlockRole, ClassifiedBlock, MONOSPACE_FONT_RE, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE, getParagraphDominantMonospaceFont, isStandaloneCodeOrSqlText } from "../docxClassifier";
 import { extractSafeTypoPatchFromWarning, hasHighConfidenceTypoEvidence, isLatinAcademicTermForEnglishDoc, isSafeMechanicalNumberingFix, isSafeTextPatch, type AiBlueprintRole, type AiDocumentAnalysis, type AiParagraphItalicDecision, type AiTextPatch } from "../aiAnalyzerTypes";
 import { findForeignSpans, type HybridForeignOptions, isIndonesianText, isParagraphPredominantlyEnglish, sanitizeAiItalicCandidate } from "../foreignDetector";
@@ -1008,13 +1008,17 @@ export function applyAiBlueprintDirectives(
       continue;
     }
 
+    const hasListNumPr =
+      blk.role === "list" &&
+      getActiveNumPrInfo(findDirectChild(blk.el, "pPr")) !== null;
+
     if (dec?.role) {
       if (dec.role === "skip") {
-        aiSpecialRoleMap.set(blk.el, "skip");
+        if (!hasListNumPr) aiSpecialRoleMap.set(blk.el, "skip");
         continue;
       }
       if (dec.role === "cover" || dec.role === "toc" || dec.role === "code") {
-        if (trimmed.length <= 140) {
+        if (trimmed.length <= 140 && (!hasListNumPr || dec.role === "code")) {
           aiSpecialRoleMap.set(blk.el, dec.role);
           headingStructureCount++;
         }
@@ -1022,6 +1026,9 @@ export function applyAiBlueprintDirectives(
       }
 
       const mapped = mapAiBlueprintToBlockRole(dec.role);
+      if (hasListNumPr && mapped === "body") {
+        continue;
+      }
       const prevRole = blk.role;
       const isHeadingTarget =
         dec.role === "heading1" ||
@@ -1061,7 +1068,7 @@ export function applyAiBlueprintDirectives(
     }
 
     // Dukungan kompatibilitas mundur untuk roleSuggestions
-    if (origIndices.length === 1) {
+    if (origIndices.length === 1 && !hasListNumPr) {
       const suggestion = suggestionByIdx.get(origIndices[0]);
       if (
         suggestion &&
@@ -1442,6 +1449,27 @@ export function verifyAndConstrainAiBlueprint(
         inBibliographyZone = true;
       }
       continue;
+    }
+
+    if (
+      (blk.role === "list" || blk.role === "body") &&
+      getActiveNumPrInfo(findDirectChild(blk.el, "pPr")) !== null &&
+      !isTocOrCoverRole &&
+      !inCoverDocMap &&
+      !inCompactSheet &&
+      !isProtectedHeading
+    ) {
+      blk.role = "list";
+      if (
+        aiSpecialRoleMap.get(blk.el) === "body" ||
+        aiSpecialRoleMap.get(blk.el) === "front_matter_body" ||
+        aiSpecialRoleMap.get(blk.el) === "quote"
+      ) {
+        aiSpecialRoleMap.delete(blk.el);
+      }
+      if (aiDec && aiDec.role === "body") {
+        aiDec.role = "list_item";
+      }
     }
 
     // 4. Proteksi baris isi/tanda tangan LEMBAR PENGESAHAN / PERNYATAAN agar tidak dipaksa menjadi H1

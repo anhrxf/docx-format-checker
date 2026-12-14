@@ -42,6 +42,12 @@ interface NumberingLevel {
   text: string;
   format: string;
   start: number;
+  hangingTwip?: number;
+}
+
+interface ManualListTabSpec {
+  textNorm: string;
+  hangingPt: number;
 }
 
 interface ParagraphNumbering {
@@ -103,18 +109,53 @@ function getWordAttr(element: Element | null, name: string): string | null {
   return element?.getAttributeNS(W_NS, name) ?? element?.getAttribute(`w:${name}`) ?? null;
 }
 
+function getDirectWordChildren(element: Element | null, localName?: string): Element[] {
+  if (!element) return [];
+  const out: Element[] = [];
+  for (let i = 0; i < element.childNodes.length; i++) {
+    const child = element.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const childEl = child as Element;
+    if (!localName || childEl.localName === localName) {
+      out.push(childEl);
+    }
+  }
+  return out;
+}
+
 function getDirectWordChild(element: Element | null, localName: string): Element | null {
   if (!element) return null;
-  return (
-    Array.from(element.children).find((child) => child.localName === localName) ?? null
-  );
+  for (let i = 0; i < element.childNodes.length; i++) {
+    const child = element.childNodes[i];
+    if (child.nodeType === 1 && (child as Element).localName === localName) {
+      return child as Element;
+    }
+  }
+  return null;
+}
+
+function hasAncestorLocalName(element: Element, localName: string): boolean {
+  let curr: Node | null = element.parentNode;
+  while (curr && curr.nodeType === 1) {
+    if ((curr as Element).localName === localName) return true;
+    curr = curr.parentNode;
+  }
+  return false;
 }
 
 function getNumberingLevel(level: Element): NumberingLevel {
+  const lvlPPr = getDirectWordChild(level, "pPr");
+  const lvlInd = getDirectWordChild(lvlPPr, "ind");
+  const rawHanging = getWordAttr(lvlInd, "hanging");
+  const hangingTwip =
+    rawHanging !== null && Number.isFinite(Number(rawHanging))
+      ? Number(rawHanging)
+      : undefined;
   return {
     text: getWordAttr(getDirectWordChild(level, "lvlText"), "val") ?? "",
     format: getWordAttr(getDirectWordChild(level, "numFmt"), "val") ?? "decimal",
     start: Number(getWordAttr(getDirectWordChild(level, "start"), "val") ?? 1),
+    ...(hangingTwip !== undefined ? { hangingTwip } : {}),
   };
 }
 
@@ -163,7 +204,14 @@ function fixPreviewCounterResets(container: HTMLElement, wrapper: HTMLElement): 
     }
   };
 
+  const visitedStyles = new Set<HTMLStyleElement>();
   for (const styleElement of Array.from(container.querySelectorAll("style"))) {
+    visitedStyles.add(styleElement);
+    if (styleElement.sheet) collectRuleResets(styleElement.sheet.cssRules);
+  }
+  const ownerStyles = container.ownerDocument?.querySelectorAll("style") ?? [];
+  for (const styleElement of Array.from(ownerStyles)) {
+    if (visitedStyles.has(styleElement)) continue;
     if (styleElement.sheet) collectRuleResets(styleElement.sheet.cssRules);
   }
   for (const section of Array.from(
@@ -217,92 +265,263 @@ function resolveParagraphNumbering(
   return Number.isInteger(ilvl) && ilvl >= 0 ? { numId, ilvl } : null;
 }
 
-async function applyResolvedNumbering(
-  container: HTMLElement,
-  wrapper: HTMLElement,
-  docxBlob: Blob
-): Promise<void> {
-  container
-    .querySelectorAll("style[data-docx-preview-counter-fix]")
-    .forEach((style) => style.remove());
+function normalizeBulletDisplaySymbol(rawLvlText: string): string {
+  const first = rawLvlText.trim();
+  if (!first) return "•";
+  const code = first.charCodeAt(0);
+  if (code >= 0xf000 && code <= 0xf0ff) {
+    if (code === 0xf0a7 || code === 0xf06e || code === 0xf071) return "▪";
+    if (code === 0xf0fc || code === 0xf0d8) return "✓";
+    if (code === 0xf076) return "❖";
+    if (code === 0xf06f) return "◦";
+    return "•";
+  }
+  return first;
+}
 
+const PREVIEW_MANUAL_MARKER_RE =
+  /^\s*([•●○▪▫]|\d{1,2}[.)]|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]|[a-zA-Z][.)]|[-–—*])\s*$/;
+const PREVIEW_TOC_END_PAGE_RE = /\t\s*(?:\d+|[ivxlcdm]+)\s*$/i;
+
+function extractParagraphTabAwareText(paragraph: Element): {
+  normText: string;
+  hasTrailingTocPageTab: boolean;
+} {
+  let raw = "";
+  const walk = (node: Element) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType !== 1) continue;
+      const el = child as Element;
+      const ln = el.localName;
+      if (
+        ln === "pPr" ||
+        ln === "instrText" ||
+        ln === "delInstrText" ||
+        ln === "fldChar" ||
+        ln === "rPr" ||
+        ln === "bookmarkStart" ||
+        ln === "bookmarkEnd"
+      ) {
+        continue;
+      }
+      if (ln === "t") {
+        raw += el.textContent ?? "";
+      } else if (ln === "tab") {
+        raw += "\t";
+      } else if (ln === "br" || ln === "cr") {
+        raw += " ";
+      } else {
+        walk(el);
+      }
+    }
+  };
+  walk(paragraph);
+  return {
+    normText: raw.replace(/\s+/g, " ").trim(),
+    hasTrailingTocPageTab: PREVIEW_TOC_END_PAGE_RE.test(raw),
+  };
+}
+
+function getDirectChildOfParagraph(
+  node: HTMLElement,
+  paragraph: HTMLElement
+): HTMLElement | null {
+  let curr: HTMLElement | null = node;
+  while (curr && curr.parentElement !== paragraph) {
+    curr = curr.parentElement;
+  }
+  return curr?.parentElement === paragraph ? curr : null;
+}
+
+function applyResolvedManualListTabs(
+  wrapper: HTMLElement,
+  manualListTabs: ManualListTabSpec[]
+): void {
+  if (manualListTabs.length === 0) return;
+
+  const doc = wrapper.ownerDocument;
+  const paragraphs = Array.from(wrapper.querySelectorAll<HTMLElement>("article p"));
+  let cursor = 0;
+
+  for (const p of paragraphs) {
+    if (p.closest("table, header, footer")) continue;
+    if (
+      p.hasAttribute("data-fixed-num") ||
+      p.querySelector("[data-docx-list-marker], [data-docx-tab-leader]")
+    ) {
+      continue;
+    }
+
+    const pNorm = normalizeTocMatchText(p.textContent ?? "");
+    if (!pNorm) continue;
+
+    let matchedSpec: ManualListTabSpec | null = null;
+    const lookaheadEnd = Math.min(manualListTabs.length, cursor + 12);
+    for (let i = cursor; i < lookaheadEnd; i++) {
+      const cand = manualListTabs[i];
+      if (
+        cand.textNorm === pNorm ||
+        (cand.textNorm.length >= 8 &&
+          pNorm.length >= 8 &&
+          cand.textNorm.startsWith(pNorm.slice(0, 28)))
+      ) {
+        matchedSpec = cand;
+        cursor = i + 1;
+        break;
+      }
+    }
+    if (!matchedSpec) continue;
+
+    const firstTabSpan = Array.from(p.querySelectorAll<HTMLElement>("span")).find(
+      (s) => s.childElementCount === 0 && s.textContent === "\u2003"
+    );
+    if (!firstTabSpan) continue;
+
+    const topChild = getDirectChildOfParagraph(firstTabSpan, p);
+    if (!topChild) continue;
+
+    const directChildren = Array.from(p.childNodes);
+    const topIdx = directChildren.indexOf(topChild);
+    if (topIdx < 0) continue;
+
+    const markerNodes: Node[] = directChildren.slice(0, topIdx);
+    if (firstTabSpan.parentElement === topChild && topChild !== firstTabSpan) {
+      const innerNodes = Array.from(topChild.childNodes);
+      const innerTabIdx = innerNodes.indexOf(firstTabSpan);
+      if (innerTabIdx > 0) {
+        for (const preNode of innerNodes.slice(0, innerTabIdx)) {
+          const cloneSpan = topChild.cloneNode(false) as HTMLElement;
+          cloneSpan.appendChild(preNode);
+          markerNodes.push(cloneSpan);
+        }
+      }
+    }
+
+    const markerTextCheck = normalizeTocMatchText(
+      markerNodes.map((n) => n.textContent ?? "").join("")
+    );
+    if (!markerTextCheck || !PREVIEW_MANUAL_MARKER_RE.test(markerTextCheck)) {
+      continue;
+    }
+
+    const markerBox = doc.createElement("span");
+    markerBox.setAttribute("data-docx-list-marker", "true");
+    Object.assign(markerBox.style, {
+      display: "inline-block",
+      minWidth: `${matchedSpec.hangingPt}pt`,
+      paddingRight: "4pt",
+      margin: "0",
+      textIndent: "0",
+      boxSizing: "border-box",
+      whiteSpace: "nowrap",
+      verticalAlign: "baseline",
+    });
+
+    for (const mn of markerNodes) {
+      markerBox.appendChild(mn);
+    }
+
+    Object.assign(firstTabSpan.style, {
+      display: "inline-block",
+      width: "0",
+      overflow: "hidden",
+      fontSize: "0",
+      lineHeight: "0",
+    });
+    if (firstTabSpan.parentElement === topChild && topChild.childNodes.length <= 1) {
+      markerBox.appendChild(topChild);
+    } else {
+      markerBox.appendChild(firstTabSpan);
+      if (topChild !== firstTabSpan && topChild.childNodes.length === 0) {
+        topChild.remove();
+      }
+    }
+
+    p.insertBefore(markerBox, p.firstChild);
+  }
+}
+
+export interface PreviewListFormattingData {
+  numberingRecords: Array<{ text: string; prefix: string; hangingPt: number }>;
+  manualListTabs: ManualListTabSpec[];
+}
+
+export async function extractPreviewListFormattingData(
+  docxBlob: Blob
+): Promise<PreviewListFormattingData> {
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
   const documentFile = zip.file("word/document.xml");
-  const numberingFile = zip.file("word/numbering.xml");
-  if (!documentFile || !numberingFile) return;
+  if (!documentFile) return { numberingRecords: [], manualListTabs: [] };
 
   const parser = new DOMParser();
   const documentXml = parser.parseFromString(await documentFile.async("text"), "application/xml");
-  const numberingXml = parser.parseFromString(await numberingFile.async("text"), "application/xml");
-  if (
-    documentXml.getElementsByTagName("parsererror").length > 0 ||
-    numberingXml.getElementsByTagName("parsererror").length > 0
-  ) {
-    return;
+  if (documentXml.getElementsByTagName("parsererror").length > 0) {
+    return { numberingRecords: [], manualListTabs: [] };
   }
 
-  const abstractLevels = new Map<string, Map<number, NumberingLevel>>();
-  for (const abstractNum of Array.from(numberingXml.getElementsByTagNameNS(W_NS, "abstractNum"))) {
-    const abstractId = getWordAttr(abstractNum, "abstractNumId");
-    if (abstractId === null) continue;
-    const levels = new Map<number, NumberingLevel>();
-    for (const level of Array.from(abstractNum.children).filter((child) => child.localName === "lvl")) {
-      const ilvl = Number(getWordAttr(level, "ilvl") ?? 0);
-      if (Number.isInteger(ilvl) && ilvl >= 0) levels.set(ilvl, getNumberingLevel(level));
-    }
-    abstractLevels.set(abstractId, levels);
-  }
+  const numberingFile = zip.file("word/numbering.xml");
+  const numberingXml = numberingFile
+    ? parser.parseFromString(await numberingFile.async("text"), "application/xml")
+    : null;
+  const hasValidNumbering =
+    numberingXml !== null && numberingXml.getElementsByTagName("parsererror").length === 0;
 
   const numberingInstances = new Map<string, string>();
   const numberingLevels = new Map<string, Map<number, NumberingLevel>>();
   const startOverrides = new Map<string, number>();
-  for (const num of Array.from(numberingXml.getElementsByTagNameNS(W_NS, "num"))) {
-    const numId = getWordAttr(num, "numId");
-    const abstractId = getWordAttr(getDirectWordChild(num, "abstractNumId"), "val");
-    if (!numId || !abstractId) continue;
-    numberingInstances.set(numId, abstractId);
-    const levels = new Map(abstractLevels.get(abstractId) ?? []);
-    for (const override of Array.from(num.children).filter((child) => child.localName === "lvlOverride")) {
-      const ilvl = Number(getWordAttr(override, "ilvl") ?? 0);
-      const levelOverride = getDirectWordChild(override, "lvl");
-      if (levelOverride && Number.isInteger(ilvl) && ilvl >= 0) {
-        const base = levels.get(ilvl) ?? {
-          text: "",
-          format: "decimal",
-          start: 1,
-        };
-        const overrideText = getWordAttr(
-          getDirectWordChild(levelOverride, "lvlText"),
-          "val"
-        );
-        const overrideFormat = getWordAttr(
-          getDirectWordChild(levelOverride, "numFmt"),
-          "val"
-        );
-        const overrideStart = getWordAttr(
-          getDirectWordChild(levelOverride, "start"),
-          "val"
-        );
-        levels.set(ilvl, {
-          text: overrideText ?? base.text,
-          format: overrideFormat ?? base.format,
-          start:
-            overrideStart !== null && Number.isFinite(Number(overrideStart))
-              ? Number(overrideStart)
-              : base.start,
-        });
+
+  if (hasValidNumbering && numberingXml) {
+    const abstractLevels = new Map<string, Map<number, NumberingLevel>>();
+    for (const abstractNum of Array.from(numberingXml.getElementsByTagNameNS(W_NS, "abstractNum"))) {
+      const abstractId = getWordAttr(abstractNum, "abstractNumId");
+      if (abstractId === null) continue;
+      const levels = new Map<number, NumberingLevel>();
+      for (const level of getDirectWordChildren(abstractNum, "lvl")) {
+        const ilvl = Number(getWordAttr(level, "ilvl") ?? 0);
+        if (Number.isInteger(ilvl) && ilvl >= 0) levels.set(ilvl, getNumberingLevel(level));
       }
-      const startOverride = getWordAttr(getDirectWordChild(override, "startOverride"), "val");
-      if (startOverride !== null && Number.isFinite(Number(startOverride))) {
-        startOverrides.set(`${numId}:${ilvl}`, Number(startOverride));
-      }
+      abstractLevels.set(abstractId, levels);
     }
-    numberingLevels.set(numId, levels);
+
+    for (const num of Array.from(numberingXml.getElementsByTagNameNS(W_NS, "num"))) {
+      const numId = getWordAttr(num, "numId");
+      const abstractId = getWordAttr(getDirectWordChild(num, "abstractNumId"), "val");
+      if (!numId || !abstractId) continue;
+      numberingInstances.set(numId, abstractId);
+      const levels = new Map(abstractLevels.get(abstractId) ?? []);
+      for (const override of getDirectWordChildren(num, "lvlOverride")) {
+        const ilvl = Number(getWordAttr(override, "ilvl") ?? 0);
+        const levelOverride = getDirectWordChild(override, "lvl");
+        if (levelOverride && Number.isInteger(ilvl) && ilvl >= 0) {
+          const base = levels.get(ilvl) ?? {
+            text: "",
+            format: "decimal",
+            start: 1,
+          };
+          const ovParsed = getNumberingLevel(levelOverride);
+          const hasOvText = getDirectWordChild(levelOverride, "lvlText") !== null;
+          const hasOvFmt = getDirectWordChild(levelOverride, "numFmt") !== null;
+          const hasOvStart = getDirectWordChild(levelOverride, "start") !== null;
+          levels.set(ilvl, {
+            text: hasOvText ? ovParsed.text : base.text,
+            format: hasOvFmt ? ovParsed.format : base.format,
+            start: hasOvStart && Number.isFinite(ovParsed.start) ? ovParsed.start : base.start,
+            hangingTwip: ovParsed.hangingTwip ?? base.hangingTwip,
+          });
+        }
+        const startOverride = getWordAttr(getDirectWordChild(override, "startOverride"), "val");
+        if (startOverride !== null && Number.isFinite(Number(startOverride))) {
+          startOverrides.set(`${numId}:${ilvl}`, Number(startOverride));
+        }
+      }
+      numberingLevels.set(numId, levels);
+    }
   }
 
   const styleNumbering = new Map<string, ParagraphNumbering>();
   const styleParents = new Map<string, string>();
+  const styleHanging = new Map<string, number>();
   const stylesFile = zip.file("word/styles.xml");
   if (stylesFile) {
     const stylesXml = parser.parseFromString(await stylesFile.async("text"), "application/xml");
@@ -312,6 +531,11 @@ async function applyResolvedNumbering(
       const basedOn = getWordAttr(getDirectWordChild(style, "basedOn"), "val");
       if (basedOn) styleParents.set(styleId, basedOn);
       const pPr = getDirectWordChild(style, "pPr");
+      const indEl = getDirectWordChild(pPr, "ind");
+      const rawStyleHang = getWordAttr(indEl, "hanging");
+      if (rawStyleHang !== null && Number.isFinite(Number(rawStyleHang))) {
+        styleHanging.set(styleId, Number(rawStyleHang));
+      }
       const numPr = getDirectWordChild(pPr, "numPr");
       const numId = getWordAttr(getDirectWordChild(numPr, "numId"), "val");
       if (numId && numId !== "0") {
@@ -327,58 +551,125 @@ async function applyResolvedNumbering(
   const paragraphs = Array.from(
     documentXml.getElementsByTagNameNS(W_NS, "body")[0]?.getElementsByTagNameNS(W_NS, "p") ?? []
   );
-  const numberingRecords: Array<{ text: string; prefix: string }> = [];
+  const numberingRecords: Array<{ text: string; prefix: string; hangingPt: number }> = [];
+  const manualListTabs: ManualListTabSpec[] = [];
+
   for (const paragraph of paragraphs) {
-    const numbering = resolveParagraphNumbering(
-      paragraph,
-      styleNumbering,
-      styleParents,
-      numberingInstances
-    );
-    if (!numbering) continue;
+    const pPr = getDirectWordChild(paragraph, "pPr");
+    const pStyle = getWordAttr(getDirectWordChild(pPr, "pStyle"), "val") ?? "";
+    const pInd = getDirectWordChild(pPr, "ind");
+    const rawParaHang = getWordAttr(pInd, "hanging");
+    const paraHangingTwip =
+      rawParaHang !== null && Number.isFinite(Number(rawParaHang))
+        ? Number(rawParaHang)
+        : styleHanging.get(pStyle);
+
+    const numbering = hasValidNumbering
+      ? resolveParagraphNumbering(paragraph, styleNumbering, styleParents, numberingInstances)
+      : null;
+
+    if (!numbering) {
+      if (
+        paraHangingTwip &&
+        paraHangingTwip > 0 &&
+        !hasAncestorLocalName(paragraph, "tbl") &&
+        !/^TOC\d*$/i.test(pStyle)
+      ) {
+        let beforeFirstTab = "";
+        let foundTabAfterMarker = false;
+        for (const ch of getDirectWordChildren(paragraph, "r")) {
+          let stopped = false;
+          for (const rc of getDirectWordChildren(ch)) {
+            if (rc.localName === "t") {
+              beforeFirstTab += rc.textContent ?? "";
+            } else if (rc.localName === "tab") {
+              if (PREVIEW_MANUAL_MARKER_RE.test(beforeFirstTab)) {
+                foundTabAfterMarker = true;
+              }
+              stopped = true;
+              break;
+            }
+          }
+          if (stopped) break;
+        }
+        if (foundTabAfterMarker) {
+          const { normText, hasTrailingTocPageTab } =
+            extractParagraphTabAwareText(paragraph);
+          if (normText && !hasTrailingTocPageTab) {
+            manualListTabs.push({
+              textNorm: normText,
+              hangingPt: Number((paraHangingTwip / 20).toFixed(2)),
+            });
+          }
+        }
+      }
+      continue;
+    }
+
     const numId = numbering.numId;
     const level = numbering.ilvl;
     const levelDefinition = numberingLevels.get(numId)?.get(level);
-    if (
-      !levelDefinition ||
-      !levelDefinition.text ||
-      levelDefinition.format === "bullet" ||
-      levelDefinition.format === "none"
-    ) {
+    if (!levelDefinition || !levelDefinition.text || levelDefinition.format === "none") {
       continue;
     }
-    const counters = countersByNumId.get(numId) ?? new Map<number, number>();
-    countersByNumId.set(numId, counters);
 
-    const start = startOverrides.get(`${numId}:${level}`) ?? levelDefinition.start;
-    counters.set(level, (counters.get(level) ?? start - 1) + 1);
-    for (const childLevel of Array.from(counters.keys())) {
-      if (childLevel > level) counters.delete(childLevel);
+    const effectiveHangTwip =
+      paraHangingTwip && paraHangingTwip > 0
+        ? paraHangingTwip
+        : levelDefinition.hangingTwip && levelDefinition.hangingTwip > 0
+          ? levelDefinition.hangingTwip
+          : 360;
+    const hangingPt = Number((effectiveHangTwip / 20).toFixed(2));
+
+    let prefix = "";
+    if (levelDefinition.format === "bullet") {
+      prefix = normalizeBulletDisplaySymbol(levelDefinition.text);
+    } else {
+      const counters = countersByNumId.get(numId) ?? new Map<number, number>();
+      countersByNumId.set(numId, counters);
+
+      const start = startOverrides.get(`${numId}:${level}`) ?? levelDefinition.start;
+      counters.set(level, (counters.get(level) ?? start - 1) + 1);
+      for (const childLevel of Array.from(counters.keys())) {
+        if (childLevel > level) counters.delete(childLevel);
+      }
+
+      prefix = levelDefinition.text.replace(/%(\d+)/g, (_match, rawIndex: string) => {
+        const referencedLevel = Number(rawIndex) - 1;
+        const referencedDefinition = numberingLevels.get(numId)?.get(referencedLevel);
+        if (!referencedDefinition) return "";
+        if (!counters.has(referencedLevel)) {
+          counters.set(
+            referencedLevel,
+            startOverrides.get(`${numId}:${referencedLevel}`) ??
+              referencedDefinition.start
+          );
+        }
+        return formatDocxPageNumber(
+          counters.get(referencedLevel) ?? referencedDefinition.start,
+          referencedDefinition.format
+        );
+      });
     }
 
-    const prefix = levelDefinition.text.replace(/%(\d+)/g, (_match, rawIndex: string) => {
-      const referencedLevel = Number(rawIndex) - 1;
-      const referencedDefinition = numberingLevels.get(numId)?.get(referencedLevel);
-      if (!referencedDefinition) return "";
-      if (!counters.has(referencedLevel)) {
-        counters.set(
-          referencedLevel,
-          startOverrides.get(`${numId}:${referencedLevel}`) ??
-            referencedDefinition.start
-        );
-      }
-      return formatDocxPageNumber(
-        counters.get(referencedLevel) ?? referencedDefinition.start,
-        referencedDefinition.format
-      );
-    });
-    const text = Array.from(paragraph.getElementsByTagNameNS(W_NS, "t"))
-      .map((node) => node.textContent ?? "")
-      .join("")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (text) numberingRecords.push({ text, prefix });
+    const { normText: text } = extractParagraphTabAwareText(paragraph);
+    if (text && prefix) numberingRecords.push({ text, prefix, hangingPt });
   }
+
+  return { numberingRecords, manualListTabs };
+}
+
+async function applyResolvedNumbering(
+  container: HTMLElement,
+  wrapper: HTMLElement,
+  docxBlob: Blob
+): Promise<void> {
+  container
+    .querySelectorAll("style[data-docx-preview-counter-fix]")
+    .forEach((style) => style.remove());
+
+  const { numberingRecords, manualListTabs } =
+    await extractPreviewListFormattingData(docxBlob);
 
   const renderedParagraphs = Array.from(wrapper.querySelectorAll("article p"));
   let searchFrom = 0;
@@ -389,20 +680,38 @@ async function applyResolvedNumbering(
       return text === record.text;
     });
     if (matchIndex < 0) continue;
-    renderedParagraphs[matchIndex].setAttribute("data-fixed-num", record.prefix);
+    const targetP = renderedParagraphs[matchIndex] as HTMLElement;
+    targetP.setAttribute("data-fixed-num", record.prefix);
+    targetP.style.setProperty("--docx-hanging", `${record.hangingPt}pt`);
     searchFrom = matchIndex + 1;
   }
 
-  const wrapperClass =
-    Array.from(wrapper.classList).find((className) => className.endsWith("-wrapper")) ??
-    "docx-wrapper";
-  const overrideStyle = container.ownerDocument.createElement("style");
-  overrideStyle.setAttribute("data-docx-preview-counter-fix", "");
-  overrideStyle.textContent = `.${wrapperClass} p[data-fixed-num]::before { content: attr(data-fixed-num) "\\00a0\\00a0" !important; }`;
-  container
-    .querySelectorAll("style[data-docx-preview-counter-fix]")
-    .forEach((style) => style.remove());
-  container.appendChild(overrideStyle);
+  if (numberingRecords.length > 0) {
+    const wrapperClass =
+      Array.from(wrapper.classList).find((className) => className.endsWith("-wrapper")) ??
+      "docx-wrapper";
+    const overrideStyle = container.ownerDocument.createElement("style");
+    overrideStyle.setAttribute("data-docx-preview-counter-fix", "");
+    overrideStyle.textContent = `
+      .${wrapperClass} p[data-fixed-num] {
+        list-style-type: none !important;
+      }
+      .${wrapperClass} p[data-fixed-num]::before {
+        content: attr(data-fixed-num) !important;
+        display: inline-block !important;
+        min-width: var(--docx-hanging, 18pt) !important;
+        padding-right: 4pt !important;
+        margin: 0 !important;
+        text-indent: 0 !important;
+        box-sizing: border-box !important;
+        white-space: nowrap !important;
+        vertical-align: baseline !important;
+      }
+    `;
+    container.appendChild(overrideStyle);
+  }
+
+  applyResolvedManualListTabs(wrapper, manualListTabs);
 }
 
 function normalizeTocMatchText(raw: string): string {
@@ -1103,6 +1412,12 @@ function splitParagraphAtMaxHeight(
 
   const tailP = p.cloneNode(false) as HTMLElement;
   tailP.setAttribute("data-docx-split-part", "true");
+  tailP.removeAttribute("data-fixed-num");
+  tailP.style.removeProperty("--docx-hanging");
+  for (const cls of Array.from(tailP.classList)) {
+    if (/-num-\d+-\d+$/.test(cls)) tailP.classList.remove(cls);
+  }
+  tailP.style.listStyleType = "none";
   tailP.style.textIndent = "0";
   tailP.style.marginTop = "0";
   tailP.style.paddingTop = "0";

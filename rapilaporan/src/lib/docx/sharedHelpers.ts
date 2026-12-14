@@ -1,6 +1,6 @@
 import { type FormatRule } from "@/types/format";
-import { PPR_SEQUENCE, ResolvedStyleContext, W_NS, cmToTwip, findDirectChild, findDirectChildren, getActiveNumPrInfo, getOrCreateOrderedChild, getParagraphText, getParagraphVisibleRuns, getWAttr, hasExplicitPageBreak, hasParagraphDrawing, hasParagraphMath, isParagraphBold, resolveStyleProp, setWAttr } from "../ooxml";
-import { BlockRole, ClassifiedBlock, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE, NumberingLevelSpec, classifyDocumentBlocks } from "../docxClassifier";
+import { PPR_SEQUENCE, ResolvedStyleContext, W_NS, cmToTwip, findDirectChild, findDirectChildren, getActiveNumPrInfo, getOrCreateOrderedChild, getParagraphText, getParagraphVisibleRuns, getWAttr, hasExplicitPageBreak, hasParagraphDrawing, hasParagraphMath, isParagraphBold, removeDirectChildren, resolveStyleProp, setWAttr } from "../ooxml";
+import { BlockRole, ClassifiedBlock, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE, NumberingLevelSpec, classifyDocumentBlocks, isManualListText } from "../docxClassifier";
 import { type AiEditorialWarning, type AiTextPatch } from "../aiAnalyzerTypes";
 
 export const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -408,7 +408,13 @@ export function refineClassifiedBlocks(
       }
       continue;
     }
-    if (blk.role === "body" && blk.el.localName === "p") {
+    if ((blk.role === "body" || blk.role === "caption-cont") && blk.el.localName === "p") {
+      const pPr = findDirectChild(blk.el, "pPr");
+      if (pPr && getActiveNumPrInfo(pPr) !== null) {
+        blk.role = "list";
+        continue;
+      }
+      if (blk.role === "caption-cont") continue;
       const txt = blk.text;
       if (!txt) continue;
 
@@ -422,7 +428,6 @@ export function refineClassifiedBlocks(
         continue;
       }
 
-      const pPr = findDirectChild(blk.el, "pPr");
       const jcVal =
         getWAttr(pPr ? findDirectChild(pPr, "jc") : null, "val") ??
         resolveStyleProp(styleCtx, blk.pStyleVal, "jc") ??
@@ -706,6 +711,73 @@ export function syncTocRightTabStops(
     setWAttr(tab, "pos", String(rightTabTwip));
     tabsEl.appendChild(tab);
   }
+}
+
+export type ManualListMarkerKind = "decimal" | "alpha" | "roman" | "bullet";
+
+export interface ManualListMarkerInfo {
+  marker: string;
+  kind: ManualListMarkerKind;
+}
+
+const EXTRACT_ROMAN_MARKER_RE = /^(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]$/;
+const EXTRACT_LIST_PREFIX_RE =
+  /^\s*(?:([•●○▪▫])\s*\S|(\d{1,2}[.)]|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]|[a-zA-Z][.)]|[-–—*])\s+\S)/;
+const EXTRACT_MARKER_TOKEN_RE =
+  /^\s*([•●○▪▫]|\d{1,2}[.)]|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]|[a-zA-Z][.)]|[-–—*])/;
+
+export function extractManualListMarker(txt: string): ManualListMarkerInfo | null {
+  const clean = txt.trim();
+  if (!clean || !isManualListText(clean)) return null;
+  if (!EXTRACT_LIST_PREFIX_RE.test(clean)) return null;
+  const m = EXTRACT_MARKER_TOKEN_RE.exec(clean);
+  if (!m) return null;
+  const marker = m[1];
+  let kind: ManualListMarkerKind;
+  if (/^[•●○▪▫–—\-*]$/.test(marker)) {
+    kind = "bullet";
+  } else if (/^\d/.test(marker)) {
+    kind = "decimal";
+  } else if (EXTRACT_ROMAN_MARKER_RE.test(marker)) {
+    kind = "roman";
+  } else {
+    kind = "alpha";
+  }
+  return { marker, kind };
+}
+
+export function computeListParagraphGeometry(params: {
+  baseLeftTwip: number;
+  ilvl: number;
+  markerText?: string | null;
+}): {
+  textLeftTwip: number;
+  hangingTwip: number;
+  markerOffsetTwip: number;
+} {
+  const clampedLevel = Math.max(0, Math.min(4, params.ilvl));
+  const cleanMarker = (params.markerText ?? "").trim();
+  const hangingTwip = cleanMarker.length >= 3 ? 420 : 360;
+  const markerOffsetTwip = 360 + clampedLevel * 360;
+  const textLeftTwip = params.baseLeftTwip + markerOffsetTwip + hangingTwip;
+  return {
+    textLeftTwip,
+    hangingTwip,
+    markerOffsetTwip,
+  };
+}
+
+export function setSingleLeftTabStop(
+  doc: Document,
+  pPr: Element,
+  posTwip: number
+): void {
+  removeDirectChildren(pPr, "tabs");
+  const tabsEl = getOrCreateOrderedChild(doc, pPr, "tabs", PPR_SEQUENCE);
+  const tabEl = doc.createElementNS(W_NS, "w:tab");
+  setWAttr(tabEl, "val", "left");
+  setWAttr(tabEl, "pos", String(posTwip));
+  tabsEl.appendChild(tabEl);
 }
 
 export function fitInlineImagesToWidth(p: Element, maxWidthEmu: number): void {

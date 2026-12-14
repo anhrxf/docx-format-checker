@@ -234,9 +234,16 @@ export function syncStylesXml(
       setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
       setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
     } else if (styleId === "ListParagraph") {
-      if (firstLineTwip > 0 && !findDirectChild(pPr, "ind")) {
-        setIndent(stylesDoc, pPr, { left: 720, hanging: 360 });
-      }
+      setSpacing(stylesDoc, pPr, lineTwip, 0, Math.min(60, spaceAfterTwip));
+      removeDirectChildren(pPr, "contextualSpacing");
+      setIndent(stylesDoc, pPr, { left: 720, hanging: 360 });
+      removeDirectChildren(pPr, "tabs");
+      const tabsEl = getOrCreateOrderedChild(stylesDoc, pPr, "tabs", PPR_SEQUENCE);
+      const tabEl = stylesDoc.createElementNS(W_NS, "w:tab");
+      setWAttr(tabEl, "val", "left");
+      setWAttr(tabEl, "pos", "720");
+      tabsEl.appendChild(tabEl);
+      setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
     } else if (styleId === "Heading1") {
       const h1HasNumPr =
         getActiveNumPrInfo(pPr) !== null ||
@@ -506,6 +513,160 @@ export function verifyAndHealDocxXml(
       prevEndedWithBreak = false;
     }
   }
+}
+
+export const LVL_SEQUENCE = [
+  "start",
+  "numFmt",
+  "lvlRestart",
+  "pStyle",
+  "isLgl",
+  "suff",
+  "lvlText",
+  "lvlPicBulletId",
+  "legacy",
+  "lvlJc",
+  "pPr",
+  "rPr",
+];
+
+const STANDARD_LIST_NUM_FMTS = new Set([
+  "bullet",
+  "decimal",
+  "lowerLetter",
+  "upperLetter",
+  "lowerRoman",
+  "upperRoman",
+  "decimalZero",
+]);
+
+function normalizeNumberingLvlElement(
+  numberingDoc: Document,
+  lvl: Element,
+  font: string,
+  halfPt: number
+): void {
+  const ilvl = Number(getWAttr(lvl, "ilvl") ?? 0);
+  if (!Number.isInteger(ilvl) || ilvl < 0) return;
+
+  const numFmt = getWAttr(findDirectChild(lvl, "numFmt"), "val") ?? "decimal";
+  if (!STANDARD_LIST_NUM_FMTS.has(numFmt)) return;
+
+  const lvlStyle = getWAttr(findDirectChild(lvl, "pStyle"), "val") ?? "";
+  if (/heading|judul|bab|toc/i.test(lvlStyle)) return;
+
+  const lvlText = getWAttr(findDirectChild(lvl, "lvlText"), "val") ?? "";
+  if (/^BAB\s+%\d/i.test(lvlText) || /(?:%\d+|\d+)\.(?:%\d+|\d+)/.test(lvlText)) {
+    return;
+  }
+
+  const suff = getOrCreateOrderedChild(numberingDoc, lvl, "suff", LVL_SEQUENCE);
+  setWAttr(suff, "val", "tab");
+
+  const leftTwip = 720 + Math.min(8, ilvl) * 360;
+  const hangingTwip = 360;
+  const pPr = getOrCreateOrderedChild(numberingDoc, lvl, "pPr", LVL_SEQUENCE);
+  setIndent(numberingDoc, pPr, { left: leftTwip, hanging: hangingTwip });
+  removeDirectChildren(pPr, "tabs");
+  const tabsEl = getOrCreateOrderedChild(numberingDoc, pPr, "tabs", PPR_SEQUENCE);
+  const tabEl = numberingDoc.createElementNS(W_NS, "w:tab");
+  setWAttr(tabEl, "val", "num");
+  setWAttr(tabEl, "pos", String(leftTwip));
+  tabsEl.appendChild(tabEl);
+  sortChildrenBySequence(pPr, PPR_SEQUENCE);
+
+  const rPr = getOrCreateOrderedChild(numberingDoc, lvl, "rPr", LVL_SEQUENCE);
+  if (numFmt !== "bullet") {
+    const rFonts = getOrCreateOrderedChild(numberingDoc, rPr, "rFonts", RPR_SEQUENCE);
+    clearThemeFontAttrs(rFonts);
+    setWAttr(rFonts, "ascii", font);
+    setWAttr(rFonts, "hAnsi", font);
+    setWAttr(rFonts, "cs", font);
+    setWAttr(rFonts, "eastAsia", font);
+  }
+  const color = getOrCreateOrderedChild(numberingDoc, rPr, "color", RPR_SEQUENCE);
+  clearThemeColorAttrs(color);
+  setWAttr(color, "val", "000000");
+
+  const sz = getOrCreateOrderedChild(numberingDoc, rPr, "sz", RPR_SEQUENCE);
+  setWAttr(sz, "val", String(halfPt));
+  const szCs = getOrCreateOrderedChild(numberingDoc, rPr, "szCs", RPR_SEQUENCE);
+  setWAttr(szCs, "val", String(halfPt));
+  sortChildrenBySequence(rPr, RPR_SEQUENCE);
+
+  sortChildrenBySequence(lvl, LVL_SEQUENCE);
+}
+
+/**
+ * Menyelaraskan definisi level list standar pada word/numbering.xml (bullet, decimal, huruf, romawi)
+ * ke indentasi standar Word (left = 720 + ilvl * 360, hanging = 360, suff = "tab", tab = "num")
+ * serta menyinkronkan font & warna non-bullet tanpa menyentuh penomoran heading/bab.
+ */
+export function normalizeNumberingXml(
+  numberingDoc: Document,
+  rule: FormatRule,
+  protectedHeadingNumIds: ReadonlySet<string> = new Set()
+): void {
+  const font = rule.fontFamily;
+  const halfPt = Math.round(rule.fontSizePt * 2);
+
+  const protectedAbstractIds = new Set<string>();
+  const nums = Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "num"));
+  for (const numEl of nums) {
+    const numId = getWAttr(numEl, "numId") ?? "";
+    const absId = getWAttr(findDirectChild(numEl, "abstractNumId"), "val") ?? "";
+    if (absId && numId && protectedHeadingNumIds.has(numId)) {
+      protectedAbstractIds.add(absId);
+    }
+  }
+
+  const abstractNums = Array.from(
+    numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum")
+  );
+  for (const absEl of abstractNums) {
+    const absId = getWAttr(absEl, "abstractNumId") ?? "";
+    if (!absId) continue;
+    const lvls = findDirectChildren(absEl, "lvl");
+    const hasHeadingLevel = lvls.some((lvl) => {
+      const pStyle = getWAttr(findDirectChild(lvl, "pStyle"), "val") ?? "";
+      const lvlText = getWAttr(findDirectChild(lvl, "lvlText"), "val") ?? "";
+      return (
+        /heading|judul|bab|toc/i.test(pStyle) ||
+        /^BAB\s+%\d/i.test(lvlText) ||
+        /(?:%\d+|\d+)\.(?:%\d+|\d+)/.test(lvlText)
+      );
+    });
+    if (hasHeadingLevel) {
+      protectedAbstractIds.add(absId);
+    }
+  }
+
+  for (const absEl of abstractNums) {
+    const absId = getWAttr(absEl, "abstractNumId") ?? "";
+    if (absId && protectedAbstractIds.has(absId)) continue;
+    for (const lvl of findDirectChildren(absEl, "lvl")) {
+      normalizeNumberingLvlElement(numberingDoc, lvl, font, halfPt);
+    }
+  }
+
+  for (const numEl of nums) {
+    const numId = getWAttr(numEl, "numId") ?? "";
+    const absId = getWAttr(findDirectChild(numEl, "abstractNumId"), "val") ?? "";
+    if (
+      (numId && protectedHeadingNumIds.has(numId)) ||
+      (absId && protectedAbstractIds.has(absId))
+    ) {
+      continue;
+    }
+    for (const ov of findDirectChildren(numEl, "lvlOverride")) {
+      const ovLvl = findDirectChild(ov, "lvl");
+      if (ovLvl) {
+        normalizeNumberingLvlElement(numberingDoc, ovLvl, font, halfPt);
+      }
+    }
+  }
+
+  preserveAllWhitespaceInDoc(numberingDoc);
 }
 
 export function normalizeHeaderFooterXml(

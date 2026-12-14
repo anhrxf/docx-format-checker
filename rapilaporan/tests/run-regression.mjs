@@ -98,7 +98,7 @@ const {
   resolveSectionPageGeometry,
   shouldForcePageBreakBeforeHeading,
 } = require(path.join(PROJECT_ROOT, "src/lib/docxPagination.ts"));
-const { applyResolvedPageNumbersToDom } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
+const { applyResolvedPageNumbersToDom, extractPreviewListFormattingData } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
@@ -9577,6 +9577,248 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.ok(
       evalOut.includes("16/16 passed (--offline)"),
       `Expected scripts/eval-ai.mjs --offline to report 16/16 passed, got:\n${evalOut}`
+    );
+  }
+
+  // Test 28: List-item typography, hanging indent, manual marker->tab conversion,
+  // <w:numPr> classification (long multi-sentence), word/numbering.xml sync & preview extraction
+  {
+    const skripsiRule = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    assert.ok(skripsiRule, "skripsi-4433 preset must exist");
+
+    const buildListZip = new JSZip();
+    buildListZip.file(
+      "[Content_Types].xml",
+      `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`
+    );
+    buildListZip.file(
+      "word/styles.xml",
+      `<w:styles xmlns:w="${W_NS}">` +
+        `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:ind w:left="480" w:hanging="480"/><w:outlineLvl w:val="1"/></w:pPr></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>` +
+        `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/></w:style>` +
+        `</w:styles>`
+    );
+    buildListZip.file(
+      "word/numbering.xml",
+      `<w:numbering xmlns:w="${W_NS}">` +
+        `<w:abstractNum w:abstractNumId="1">` +
+        `<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading1"/><w:lvlText w:val="%1"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr></w:lvl>` +
+        `<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading2"/><w:lvlText w:val="%1.%2"/><w:pPr><w:ind w:left="480" w:hanging="480"/></w:pPr></w:lvl>` +
+        `</w:abstractNum>` +
+        `<w:abstractNum w:abstractNumId="2">` +
+        `<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:suff w:val="space"/><w:lvlText w:val="\uF0B7"/><w:pPr><w:ind w:left="1440" w:hanging="720"/></w:pPr><w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol"/><w:color w:val="0000FF"/><w:sz w:val="20"/></w:rPr></w:lvl>` +
+        `</w:abstractNum>` +
+        `<w:abstractNum w:abstractNumId="3">` +
+        `<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="900" w:hanging="240"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:color w:val="FF0000"/><w:sz w:val="20"/></w:rPr></w:lvl>` +
+        `<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:suff w:val="space"/><w:lvlText w:val="%2."/><w:pPr><w:ind w:left="1200" w:hanging="240"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr></w:lvl>` +
+        `</w:abstractNum>` +
+        `<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>` +
+        `<w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>` +
+        `<w:num w:numId="3"><w:abstractNumId w:val="3"/></w:num>` +
+        `</w:numbering>`
+    );
+
+    const makeParaXml = (text, pPrInner = "", bold = false) =>
+      `<w:p>${pPrInner ? `<w:pPr>${pPrInner}</w:pPr>` : ""}<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/>${bold ? "<w:b/>" : ""}</w:rPr><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+
+    buildListZip.file(
+      "word/document.xml",
+      `<w:document xmlns:w="${W_NS}"><w:body>` +
+        makeParaXml("LAPORAN SKRIPSI SISTEM INFORMASI", `<w:jc w:val="center"/>`, true) +
+        makeParaXml("Oleh: Budi Santoso", `<w:jc w:val="center"/>`) +
+        makeParaXml("DAFTAR ISI", `<w:pStyle w:val="Heading1"/>`, true) +
+        makeParaXml("BAB I PENDAHULUAN\t1") +
+        makeParaXml("BAB I PENDAHULUAN", `<w:pStyle w:val="Heading1"/>`, true) +
+        makeParaXml("Tujuan", `<w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:ind w:left="480" w:hanging="480"/>`, true) +
+        makeParaXml("1. Merancang sistem informasi persediaan berbasis web secara terstruktur untuk mendukung operasional perusahaan.", `<w:ind w:firstLine="567"/><w:jc w:val="both"/>`) +
+        makeParaXml("3. Merancang antarmuka pengguna yang responsif untuk operator gudang setiap hari kerja.", `<w:ind w:left="720"/><w:jc w:val="both"/>`) +
+        makeParaXml("10. Pengujian akurasi laporan stok opname di seluruh gudang cabang perusahaan.", `<w:ind w:left="720"/><w:jc w:val="both"/>`) +
+        makeParaXml("10 kaleng cat putih disiapkan sebagai bahan perawatan fasilitas gudang utama pada akhir bulan berjalan.", `<w:jc w:val="both"/>`) +
+        makeParaXml("Manfaat", `<w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr><w:ind w:left="480" w:hanging="480"/>`, true) +
+        makeParaXml("1. Mempermudah pencatatan barang masuk harian secara terkomputerisasi.", `<w:ind w:left="720" w:hanging="360"/>`) +
+        makeParaXml("a. Mengurangi kesalahan input manual pada proses penerimaan barang.", `<w:ind w:left="1080" w:hanging="360"/>`) +
+        makeParaXml("Kelayakan teknis. Pengujian ini mengevaluasi kesiapan infrastruktur perangkat keras dan perangkat lunak yang digunakan perusahaan secara menyeluruh. Seluruh komponen telah memenuhi standar operasional yang berlaku.", `<w:pStyle w:val="Heading3"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr><w:ind w:left="720" w:firstLine="567"/>`) +
+        makeParaXml("Kelayakan operasional. Pelatihan staf administrasi dilakukan secara bertahap sebelum penerapan penuh di lapangan.", `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>`) +
+        makeParaXml("Menyusun dokumentasi teknis aplikasi gudang.", `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr>`) +
+        makeParaXml("Membuat panduan administrator sistem secara lengkap.", `<w:numPr><w:ilvl w:val="1"/><w:numId w:val="3"/></w:numPr>`) +
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="2268" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>` +
+        `</w:body></w:document>`
+    );
+
+    const listInBuf = await buildListZip.generateAsync({ type: "nodebuffer" });
+    const listInFile = new File([listInBuf], "list-typography.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // Jalankan Mode AI dengan upaya AI palsu yang mencoba menurunkan paragraf <w:numPr> panjang ke "body"
+    const fixedListBlob = await autoFixDocx(listInFile, skripsiRule, {
+      mode: "ai",
+      aiAnalysis: {
+        documentLanguage: "id",
+        detectedProperNouns: [],
+        bab1StartIndex: 4,
+        paragraphDecisions: [
+          { index: 13, role: "body", italicTerms: [] },
+        ],
+        roleSuggestions: [],
+        source: "ai",
+      },
+    });
+    const fixedListBuf = Buffer.from(await fixedListBlob.arrayBuffer());
+    const fixedListAudit = await auditDocx(
+      new File([fixedListBuf], "list-typography_rapi.docx", { type: fixedListBlob.type }),
+      skripsiRule
+    );
+    assert.equal(
+      fixedListAudit.score,
+      100,
+      `Document with manual + native lists must score 10/10 (100%), got ${fixedListAudit.score}%: ${JSON.stringify(fixedListAudit.issues)}`
+    );
+
+    const listZipOut = await JSZip.loadAsync(fixedListBuf);
+    const listDocOut = parser.parseFromString(await listZipOut.file("word/document.xml").async("text"), "application/xml");
+    const listNumOut = parser.parseFromString(await listZipOut.file("word/numbering.xml").async("text"), "application/xml");
+    const listParas = Array.from(listDocOut.getElementsByTagNameNS(W_NS, "p"));
+
+    const getTabAwareParaText = (p) =>
+      directChildren(p, "r")
+        .map((r) =>
+          Array.from(r.childNodes)
+            .filter((c) => c.nodeType === 1)
+            .map((c) =>
+              c.localName === "t"
+                ? c.textContent ?? ""
+                : c.localName === "tab"
+                  ? " "
+                  : ""
+            )
+            .join("")
+        )
+        .join("");
+    const findP = (frag) => listParas.find((p) => getTabAwareParaText(p).includes(frag));
+    const assertListIndTabsSpacing = (p, label, expLeft, expHang, expBefore, expAfter, expMarker = null) => {
+      assert.ok(p, `Paragraph missing: ${label}`);
+      const pPr = directChild(p, "pPr");
+      const ind = directChild(pPr, "ind");
+      assert.equal(attrW(ind, "firstLine"), null, `${label}: firstLine must be removed`);
+      assert.equal(attrW(ind, "left"), String(expLeft), `${label}: w:left mismatch`);
+      assert.equal(attrW(ind, "hanging"), String(expHang), `${label}: w:hanging mismatch`);
+      const tabs = directChild(pPr, "tabs");
+      const tabDefs = tabs ? directChildren(tabs, "tab") : [];
+      assert.ok(
+        tabDefs.some((t) => attrW(t, "val") === "left" && attrW(t, "pos") === String(expLeft)),
+        `${label}: explicit <w:tab w:val="left" w:pos="${expLeft}"/> required`
+      );
+      const sp = directChild(pPr, "spacing");
+      assert.equal(attrW(sp, "before"), String(expBefore), `${label}: w:before mismatch`);
+      assert.equal(attrW(sp, "after"), String(expAfter), `${label}: w:after mismatch`);
+
+      if (expMarker !== null) {
+        const runs = directChildren(p, "r");
+        assert.ok(runs.length >= 3, `${label}: expected split marker + tab + text runs`);
+        assert.equal(getParaTextLikeRun(runs[0]), expMarker, `${label}: first run must be exact marker "${expMarker}"`);
+        assert.ok(directChild(runs[1], "tab"), `${label}: second run must contain <w:tab/> immediately after marker`);
+        const tabsInPara = directChildren(p, "r").reduce(
+          (acc, r) => acc + directChildren(r, "tab").length,
+          0
+        );
+        assert.equal(tabsInPara, 1, `${label}: must have exactly 1 <w:r><w:tab/></w:r>`);
+        assert.ok(!getParaTextLikeRun(runs[2]).startsWith(" "), `${label}: text run after <w:tab/> must not keep leading space`);
+      }
+    };
+
+    // Manual numbered list items
+    assertListIndTabsSpacing(findP("1. Merancang"), "manual 1.", 720, 360, 0, 60, "1.");
+    assertListIndTabsSpacing(findP("3. Merancang"), "manual 3.", 720, 360, 0, 60, "3.");
+    assertListIndTabsSpacing(findP("10. Pengujian"), "manual 10. (3+ chars)", 780, 420, 0, 120, "10.");
+
+    // "10 kaleng ..." must remain a normal body paragraph with 1cm indent & 0 tabs
+    const kalengP = findP("10 kaleng");
+    assert.ok(kalengP, "10 kaleng body paragraph must exist");
+    assert.equal(attrW(directChild(directChild(kalengP, "pPr"), "ind"), "firstLine"), "567", "10 kaleng must be normal indented body paragraph");
+    assert.equal(kalengP.getElementsByTagNameNS(W_NS, "tab").length, 0, "10 kaleng must NOT split into <w:tab/>");
+
+    // Nested manual list & native <w:numPr> items (including long multi-sentence Kelayakan teknis.)
+    assertListIndTabsSpacing(findP("1. Mempermudah"), "manual outer 1.", 720, 360, 0, 60, "1.");
+    assertListIndTabsSpacing(findP("a. Mengurangi"), "nested manual a.", 1080, 360, 0, 60, "a.");
+    assertListIndTabsSpacing(findP("Kelayakan teknis."), "native <w:numPr> long multi-sentence bullet", 720, 360, 0, 60, null);
+    assertListIndTabsSpacing(findP("Kelayakan operasional."), "native <w:numPr> bullet #2", 720, 360, 0, 60, null);
+    assertListIndTabsSpacing(findP("Menyusun dokumentasi"), "native <w:numPr> decimal ilvl=0", 720, 360, 0, 60, null);
+    assertListIndTabsSpacing(findP("Membuat panduan"), "native <w:numPr> decimal ilvl=1 (final)", 1080, 360, 0, 120, null);
+
+    // 2x idempotency check: re-running autoFixDocx must NOT duplicate <w:tab/> or alter geometry
+    const pass2ListBlob = await autoFixDocx(
+      new File([fixedListBuf], "list-pass2.docx", { type: fixedListBlob.type }),
+      skripsiRule
+    );
+    const pass2Zip = await JSZip.loadAsync(Buffer.from(await pass2ListBlob.arrayBuffer()));
+    const pass2Doc = parser.parseFromString(await pass2Zip.file("word/document.xml").async("text"), "application/xml");
+    const pass2One = Array.from(pass2Doc.getElementsByTagNameNS(W_NS, "p")).find((p) =>
+      getTabAwareParaText(p).includes("1. Merancang")
+    );
+    const pass2TabsCount = directChildren(pass2One, "r").reduce(
+      (acc, r) => acc + directChildren(r, "tab").length,
+      0
+    );
+    assert.equal(pass2TabsCount, 1, "2x autoFixDocx must keep strictly 1 <w:r><w:tab/></w:r> on manual list");
+
+    // word/numbering.xml assertions: heading numId="1" untouched; list levels synced with suff="tab", tab num, font & color
+    const absNums = Array.from(listNumOut.getElementsByTagNameNS(W_NS, "abstractNum"));
+    const abs1 = absNums.find((a) => attrW(a, "abstractNumId") === "1");
+    const abs2 = absNums.find((a) => attrW(a, "abstractNumId") === "2");
+    const abs3 = absNums.find((a) => attrW(a, "abstractNumId") === "3");
+    assert.ok(abs1 && abs2 && abs3, "All 3 abstractNum definitions must remain intact");
+
+    const abs1Lvl1Ind = directChild(directChild(directChildren(abs1, "lvl")[1], "pPr"), "ind");
+    assert.equal(attrW(abs1Lvl1Ind, "hanging"), "480", "Heading numbering abstractNumId=1 must remain protected");
+
+    const abs2Lvl0 = directChildren(abs2, "lvl")[0];
+    assert.equal(attrW(directChild(abs2Lvl0, "suff"), "val"), "tab", "Bullet level must enforce <w:suff w:val=\"tab\"/>");
+    assert.equal(attrW(directChild(directChild(abs2Lvl0, "pPr"), "ind"), "left"), "720");
+    assert.equal(attrW(directChild(directChild(abs2Lvl0, "pPr"), "ind"), "hanging"), "360");
+    assert.equal(attrW(directChild(directChild(abs2Lvl0, "rPr"), "color"), "val"), "000000");
+    assert.equal(attrW(directChild(directChild(abs2Lvl0, "rPr"), "rFonts"), "ascii"), "Symbol", "Bullet symbol font must stay intact");
+
+    const abs3Lvls = directChildren(abs3, "lvl");
+    assert.equal(attrW(directChild(abs3Lvls[0], "suff"), "val"), "tab");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[0], "pPr"), "ind"), "left"), "720");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[0], "pPr"), "ind"), "hanging"), "360");
+    assert.ok(
+      directChildren(directChild(directChild(abs3Lvls[0], "pPr"), "tabs"), "tab").some(
+        (t) => attrW(t, "val") === "num" && attrW(t, "pos") === "720"
+      ),
+      "Decimal ilvl=0 must set <w:tab w:val=\"num\" w:pos=\"720\"/>"
+    );
+    assert.equal(attrW(directChild(directChild(abs3Lvls[0], "rPr"), "rFonts"), "ascii"), "Times New Roman");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[0], "rPr"), "color"), "val"), "000000");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[0], "rPr"), "sz"), "val"), "24");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[1], "pPr"), "ind"), "left"), "1080");
+    assert.equal(attrW(directChild(directChild(abs3Lvls[1], "pPr"), "ind"), "hanging"), "360");
+
+    // Preview/PDF list extractor verification
+    const previewListData = await extractPreviewListFormattingData(fixedListBlob);
+    assert.ok(
+      previewListData.manualListTabs.some((t) => t.textNorm.startsWith("1. Merancang") && t.hangingPt === 18),
+      "Preview extractor must capture manual 1. with 18pt hanging width"
+    );
+    assert.ok(
+      previewListData.manualListTabs.some((t) => t.textNorm.startsWith("10. Pengujian") && t.hangingPt === 21),
+      "Preview extractor must capture manual 10. with 21pt hanging width"
+    );
+    assert.ok(
+      !previewListData.manualListTabs.some((t) => t.textNorm.includes("10 kaleng")),
+      "Preview extractor must NOT treat '10 kaleng' as a manual list tab"
+    );
+    assert.ok(
+      previewListData.numberingRecords.some((r) => r.text.startsWith("Kelayakan teknis.") && r.prefix === "•" && r.hangingPt === 18),
+      "Preview extractor must map PUA bullet \\uF0B7 to Unicode '•' with 18pt hanging width"
+    );
+    assert.ok(
+      previewListData.numberingRecords.some((r) => r.text === "Tujuan" && r.prefix === "1.1" && r.hangingPt === 24),
+      "Preview extractor must resolve numbered Heading2 prefix with 24pt hanging width"
     );
   }
 }

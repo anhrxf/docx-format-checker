@@ -459,14 +459,15 @@ export const TEMPLATE_NOTE_RE = /^Catatan\s*:/i;
 export const TEMPLATE_PLACEHOLDER_RE = /^\[\s*sisipkan\b.*\]$/i;
 
 export const MANUAL_LIST_RE =
-  /^(\d{1,2}[.)]\s+\S|[a-zA-Z][.)]\s+\S|[•●○▪▫]\s*\S|[-–—*]\s+\S)/;
+  /^(\d{1,2}[.)]\s+\S|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]\s+\S|[a-zA-Z][.)]\s+\S|[•●○▪▫]\s*\S|[-–—*]\s+\S)/;
 
 const PERSON_INITIAL_NAME_RE =
   /^(?:[B-Z]\.\s+(?:[A-Z]\.\s+)*[A-Z][a-z]{1,20}(?:\s+(?:[A-Z][a-z]{1,20}|bin|binti|al-[A-Z][a-z]+)){0,4}(?:\s*,.*|\s*\d{5,})?|A\.\s+(?:[A-Z]\.\s+)*[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,4}(?:\s*,.*|\s*\d{5,}))$/;
 
 export function isManualListText(txt: string): boolean {
-  if (!MANUAL_LIST_RE.test(txt)) return false;
-  if (PERSON_INITIAL_NAME_RE.test(txt)) return false;
+  const clean = txt.trim();
+  if (!MANUAL_LIST_RE.test(clean)) return false;
+  if (PERSON_INITIAL_NAME_RE.test(clean)) return false;
   return true;
 }
 
@@ -1092,6 +1093,11 @@ export function classifyDocumentBlocks(
     // Jika sedang di TOC block, cek apakah sudah masuk bab berikutnya
     const explicitLvl = getExplicitHeadingLevel(pStyleVal, outlineLvl);
     const numInfo = getActiveNumPrInfo(pPr);
+    const hasStyleNumPr =
+      numInfo === null &&
+      explicitLvl === 0 &&
+      Boolean(resolveStyleProp(styleCtx, pStyleVal, "hasNumPr"));
+    const hasEffectiveNumPr = numInfo !== null || hasStyleNumPr;
     const isBulletNum =
       numInfo !== null && bulletNumKeys.has(`${numInfo.numId}:${numInfo.ilvl}`);
     const inheritedBold = resolveStyleProp(styleCtx, pStyleVal, "bold") ?? false;
@@ -1164,7 +1170,7 @@ export function classifyDocumentBlocks(
         KNOWN_H1_RE.test(txt) ||
         ROMAN_H1_RE.test(txt) ||
         (NUMBERED_H1_RE.test(txt) && txt.length < 90 && !/[.?]$/.test(txt));
-      if (!isNextHeading && !hasSect) {
+      if (!isNextHeading && !hasSect && !hasEffectiveNumPr) {
         push("abstract-body");
         continue;
       }
@@ -1322,6 +1328,7 @@ export function classifyDocumentBlocks(
       !/^[A-Za-z0-9_ ()/.-]{1,35}:\s+\S/.test(txt) &&
       !/\bsebagai berikut\.?$/i.test(txt) &&
       !isManualListText(txt) &&
+      !hasEffectiveNumPr &&
       !H2_TEXT_RE.test(txt) &&
       !H3_TEXT_RE.test(txt) &&
       !KNOWN_H1_RE.test(txt) &&
@@ -1333,12 +1340,31 @@ export function classifyDocumentBlocks(
       continue;
     }
 
-    // Bullet simbolik atau list bawaan Word tidak boleh dianggap Heading (mis. "•Penyimpanan..." atau bullet numId bertag Heading2)
+    // Bullet simbolik atau list bawaan Word (<w:numPr> / ListParagraph) tidak boleh dianggap Body atau Heading palsu
     const isBulletSymbol = /^([•●○▪▫]\s*\S|[-–—*]\s+\S)/.test(txt);
+    const isLongSentenceForNumPr =
+      txt.length > 130 ||
+      (/[.!?]$/.test(txt) && txt.split(/\s+/).length > 10 && !KNOWN_H1_RE.test(txt));
+    const looksLikeGenuineNumberedHeading =
+      customNumberedHeadingLvl > 0 ||
+      (!isBulletSymbol &&
+        !isBulletNum &&
+        (KNOWN_H1_RE.test(txt) ||
+          ROMAN_H1_RE.test(txt) ||
+          H2_TEXT_RE.test(txt) ||
+          H3_TEXT_RE.test(txt) ||
+          H4_TEXT_RE.test(txt) ||
+          STANDALONE_ABSTRACT_RE.test(txt) ||
+          (explicitLvl >= 1 &&
+            !/list/i.test(pStyleVal) &&
+            isBold &&
+            !isLongSentenceForNumPr &&
+            !/[.!?]$/.test(txt))));
     const isListAnnotatedHeading =
       explicitLvl >= 1 && (isBulletSymbol || isBulletNum || /list/i.test(pStyleVal));
     const isNativeList =
-      explicitLvl === 0 && (numInfo !== null || /list/i.test(pStyleVal));
+      (hasEffectiveNumPr && !looksLikeGenuineNumberedHeading) ||
+      (explicitLvl === 0 && /list/i.test(pStyleVal));
     if (
       isListAnnotatedHeading ||
       (isNativeList && customNumberedHeadingLvl === 0) ||

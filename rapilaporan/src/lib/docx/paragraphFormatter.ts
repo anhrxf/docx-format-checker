@@ -18,6 +18,9 @@ import {
   isStrictDataTable,
   getHeadingIndentTwips,
   getBodyParagraphLayoutSpec,
+  extractManualListMarker,
+  computeListParagraphGeometry,
+  setSingleLeftTabStop,
   hasH3Italic,
   hasApaCaption,
   hasAbstractNoIndent,
@@ -28,6 +31,7 @@ import {
   STRICT_SIGNATURE_DATE_RE,
   STRICT_SIGNATURE_LABEL_RE,
   isAllCapsInstitutionOrTitle,
+  type ManualListMarkerInfo,
 } from "./sharedHelpers";
 import {
   normalizeCoverTable,
@@ -48,6 +52,7 @@ export interface ParagraphFormatPassContext {
   rule: FormatRule;
   styleCtx: ResolvedStyleContext;
   numberingMap: Map<string, NumberingLevelSpec>;
+  bulletNumKeys?: Set<string>;
   autoCorrect: boolean;
   isStandardMode: boolean;
   isAiMode: boolean;
@@ -80,6 +85,7 @@ export function formatParagraphBlocksPass(
     rule,
     styleCtx,
     numberingMap,
+    bulletNumKeys = new Set<string>(),
     autoCorrect,
     isStandardMode,
     isAiMode,
@@ -135,6 +141,14 @@ export function formatParagraphBlocksPass(
   const removedSet = new Set<Element>();
   let strictProtectedListZone = false;
   let inCompactFrontMatterSheet = false;
+  let manualOuterVisualLeft: number | null = null;
+  let manualOuterKind: ManualListMarkerInfo["kind"] | null = null;
+  const nativeListCounters = new Map<string, Map<number, number>>();
+
+  const resetManualListContext = () => {
+    manualOuterVisualLeft = null;
+    manualOuterKind = null;
+  };
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
@@ -1305,36 +1319,123 @@ export function formatParagraphBlocksPass(
           sizeHalfPt: bodyHalfPt,
           color: "000000",
         });
+        resetManualListContext();
         continue;
       }
       const numPr = findDirectChild(pPr, "numPr");
-      const hasNumPr = numPr !== null;
+      const numInfo = getActiveNumPrInfo(pPr);
+      const hasNumPr = numInfo !== null || numPr !== null;
       const existingInd = findDirectChild(pPr, "ind");
-      const ilvlVal = Number(
-        getWAttr(numPr ? findDirectChild(numPr, "ilvl") : null, "val") ?? 0
-      );
-      const indLeft = Number(getWAttr(existingInd, "left") ?? 0);
-      const indHanging = Number(getWAttr(existingInd, "hanging") ?? 0);
-      const isCorruptBibIndent =
-        hasNumPr && ilvlVal === 0 && indLeft === 720 && indHanging === 720;
+      const ilvlVal = numInfo?.ilvl ?? 0;
 
-      if (!hasNumPr && /^[•●○▪▫]/.test(txt)) {
-        // Bersihkan run tab kotor di awal paragraf bullet hasil konversi PDF sebelum tanda "•"
+      // Bersihkan tab kotor di awal paragraf sebelum marker (sering muncul pada PDF-to-DOCX)
+      if (!hasNumPr) {
         for (const r of getParagraphVisibleRuns(el)) {
-          if (getRunText(r).trim().length > 0) break;
+          const rTxt = getRunText(r, { preserveTab: true });
+          if (rTxt.replace(/\t/g, "").trim().length > 0) break;
           if (findDirectChild(r, "tab")) {
             r.parentNode?.removeChild(r);
           }
         }
-        removeDirectChildren(pPr, "tabs");
       }
-      setSpacing(doc, pPr, lineTwip, 0, Math.min(60, spaceAfterTwip));
-      if (!hasNumPr || !existingInd || isCorruptBibIndent) {
+      removeDirectChildren(pPr, "contextualSpacing");
+
+      let listIlvl = hasNumPr ? Math.max(0, Math.min(4, ilvlVal)) : 0;
+      let markerLabel: string | null = null;
+      let applyTabLayout = false;
+
+      if (hasNumPr && numInfo) {
+        resetManualListContext();
+        applyTabLayout = true;
+        const lvlKey = `${numInfo.numId}:${listIlvl}`;
+        const spec = numberingMap.get(lvlKey);
+        const isBullet =
+          bulletNumKeys.has(lvlKey) ||
+          Boolean(
+            spec?.lvlText &&
+              /^[•●○▪▫\u2022\u25CF\u25CB\u25AA\u25AB\uF0B7\uF0A7\uF0FC\uF0D8\-–—]/.test(
+                spec.lvlText.trim()
+              )
+          );
+        if (isBullet) {
+          markerLabel = "•";
+        } else {
+          const perNum = nativeListCounters.get(numInfo.numId) ?? new Map<number, number>();
+          nativeListCounters.set(numInfo.numId, perNum);
+          const nextNum = (perNum.get(listIlvl) ?? 0) + 1;
+          perNum.set(listIlvl, nextNum);
+          for (const lvlKeyChild of Array.from(perNum.keys())) {
+            if (lvlKeyChild > listIlvl) perNum.delete(lvlKeyChild);
+          }
+          const lvlText = spec?.lvlText ?? "%1.";
+          markerLabel = lvlText.replace(/%\d+/g, String(nextNum));
+        }
+      } else if (!hasNumPr) {
+        const manualRes = splitManualListMarkerToTab(doc, el);
+        if (manualRes) {
+          applyTabLayout = true;
+          markerLabel = manualRes.marker;
+          const origLeft = Number(
+            getWAttr(existingInd, "left") ??
+              resolveStyleProp(styleCtx, blk.pStyleVal, "leftIndTwip") ??
+              0
+          );
+          const origHanging = Number(
+            getWAttr(existingInd, "hanging") ??
+              resolveStyleProp(styleCtx, blk.pStyleVal, "hangingIndTwip") ??
+              0
+          );
+          const origFirstLine = Number(getWAttr(existingInd, "firstLine") ?? 0);
+          const origVisualLeft = Math.max(0, origLeft - origHanging + origFirstLine);
+
+          if (manualOuterVisualLeft === null) {
+            manualOuterVisualLeft = origVisualLeft;
+            manualOuterKind = manualRes.kind;
+            listIlvl = 0;
+          } else if (
+            (manualRes.kind !== manualOuterKind &&
+              origVisualLeft >= manualOuterVisualLeft + 240) ||
+            origLeft >= currentSectionLeftIndent + 900
+          ) {
+            listIlvl = 1;
+          } else {
+            listIlvl = 0;
+            if (origVisualLeft < manualOuterVisualLeft) {
+              manualOuterVisualLeft = origVisualLeft;
+              manualOuterKind = manualRes.kind;
+            }
+          }
+        } else {
+          resetManualListContext();
+        }
+      } else {
+        resetManualListContext();
+      }
+
+      const isLastInList = isLastItemInListBlock(blocks, bIdx);
+      const consecutiveAfterTwip = rule.spaceAfterPt === 0 ? 0 : Math.min(60, spaceAfterTwip);
+      const listAfterTwip = isLastInList ? spaceAfterTwip : consecutiveAfterTwip;
+      setSpacing(doc, pPr, lineTwip, 0, listAfterTwip);
+
+      if (applyTabLayout) {
+        const geom = computeListParagraphGeometry({
+          baseLeftTwip: currentSectionLeftIndent,
+          ilvl: listIlvl,
+          markerText: markerLabel,
+        });
         setIndent(doc, pPr, {
-          left: currentSectionLeftIndent + 340,
-          hanging: 340,
+          left: geom.textLeftTwip,
+          hanging: geom.hangingTwip,
+        });
+        setSingleLeftTabStop(doc, pPr, geom.textLeftTwip);
+      } else {
+        removeDirectChildren(pPr, "tabs");
+        setIndent(doc, pPr, {
+          left: currentSectionLeftIndent + 360,
+          hanging: 360,
         });
       }
+
       setAlignment(doc, pPr, blk.hasSoftBreak ? "left" : bodyAlign);
       applyRunFormatting(doc, el, {
         font,
@@ -1344,6 +1445,8 @@ export function formatParagraphBlocksPass(
       });
       continue;
     }
+
+    resetManualListContext();
 
     // L. Paragraf Isi Standar / Quote / Front-Matter Body
     const isFirstAfterHeading = fixPrevWasHeading;
@@ -1410,9 +1513,11 @@ export function formatParagraphBlocksPass(
       isCompactNoSpacingPara ? compactParaBefTwip : 0,
       isCompactNoSpacingPara ? compactParaAftTwip : spaceAfterTwip
     );
+    const hasDirectNumPrGuard = getActiveNumPrInfo(pPr) !== null;
     setIndent(doc, pPr, {
       left: currentSectionLeftIndent,
-      firstLine: bodySpec.useFirstLineIndent ? firstLineTwip : 0,
+      firstLine:
+        !hasDirectNumPrGuard && bodySpec.useFirstLineIndent ? firstLineTwip : 0,
     });
     setAlignment(doc, pPr, aiRequestedAlign ?? bodySpec.align);
     applyRunFormatting(doc, el, {
@@ -1437,4 +1542,215 @@ export function formatParagraphBlocksPass(
     aiNumberingFixCount,
     aiTypoFixedCount,
   };
+}
+
+const SPLIT_LIST_PREFIX_RE =
+  /^\s*([•●○▪▫]|\d{1,2}[.)]|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]|[a-zA-Z][.)]|[-–—*])([ \t]*)/;
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+
+function setTextWithXmlSpacePreserve(tNode: Element, text: string): void {
+  tNode.textContent = text;
+  if (/^\s|\s$/.test(text)) {
+    tNode.setAttributeNS(XML_NS, "xml:space", "preserve");
+  } else {
+    tNode.removeAttributeNS(XML_NS, "space");
+  }
+}
+
+function createClonedRunProps(doc: Document, sourceRun: Element | null): Element | null {
+  const srcRPr = sourceRun ? findDirectChild(sourceRun, "rPr") : null;
+  if (!srcRPr) return null;
+  return srcRPr.cloneNode(true) as Element;
+}
+
+function isLastItemInListBlock(blocks: ClassifiedBlock[], currentIdx: number): boolean {
+  for (let k = currentIdx + 1; k < blocks.length; k++) {
+    const nxt = blocks[k];
+    if (nxt.precededBySectionBreak) return true;
+    if (nxt.role === "empty" || nxt.role === "hidden-anchor") {
+      if (nxt.hasPageBreak) return true;
+      continue;
+    }
+    return nxt.role !== "list";
+  }
+  return true;
+}
+
+/**
+ * Memisahkan marker list manual ("1. ", "a) ", "- ", "• ") dari teks isi menjadi
+ * <w:r><w:t>1.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>teks</w:t></w:r> secara idempoten.
+ */
+export function splitManualListMarkerToTab(
+  doc: Document,
+  el: Element
+): ManualListMarkerInfo | null {
+  const fullTxt = getParagraphText(el).trim();
+  const markerInfo = extractManualListMarker(fullTxt);
+  if (!markerInfo) return null;
+
+  interface RunTextSlice {
+    run: Element;
+    tNode: Element;
+    start: number;
+    end: number;
+  }
+
+  const slices: RunTextSlice[] = [];
+  let preTabText = "";
+  let hitTabAfterText = false;
+  let existingTabRun: Element | null = null;
+  let firstRunAfterExistingTab: Element | null = null;
+
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const ch = el.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    const nodeEl = ch as Element;
+    if (nodeEl.namespaceURI !== W_NS) continue;
+    if (nodeEl.localName === "pPr" || nodeEl.localName === "bookmarkStart" || nodeEl.localName === "bookmarkEnd") {
+      continue;
+    }
+    if (nodeEl.localName !== "r") {
+      break;
+    }
+    if (
+      findDirectChild(nodeEl, "instrText") ||
+      findDirectChild(nodeEl, "delInstrText") ||
+      findDirectChild(nodeEl, "fldChar")
+    ) {
+      continue;
+    }
+
+    let stoppedInsideRun = false;
+    for (let cIdx = 0; cIdx < nodeEl.childNodes.length; cIdx++) {
+      const rc = nodeEl.childNodes[cIdx];
+      if (rc.nodeType !== 1) continue;
+      const rcEl = rc as Element;
+      if (rcEl.namespaceURI !== W_NS) continue;
+      if (rcEl.localName === "t") {
+        const val = rcEl.textContent ?? "";
+        if (hitTabAfterText) {
+          if (!firstRunAfterExistingTab) firstRunAfterExistingTab = nodeEl;
+          continue;
+        }
+        const start = preTabText.length;
+        preTabText += val;
+        slices.push({
+          run: nodeEl,
+          tNode: rcEl,
+          start,
+          end: preTabText.length,
+        });
+      } else if (rcEl.localName === "tab") {
+        if (preTabText.trim().length > 0 && !hitTabAfterText) {
+          hitTabAfterText = true;
+          existingTabRun = nodeEl;
+        }
+      } else if (rcEl.localName === "br" || rcEl.localName === "cr") {
+        stoppedInsideRun = true;
+        break;
+      }
+    }
+    if (stoppedInsideRun || (hitTabAfterText && firstRunAfterExistingTab)) {
+      break;
+    }
+  }
+
+  if (slices.length === 0) return null;
+
+  // Jika <w:tab/> sudah ada tepat setelah marker (idempoten pada pass ke-2), rapikan spasi tepi saja
+  if (hitTabAfterText && existingTabRun) {
+    const cleanBefore = preTabText.trim();
+    if (cleanBefore !== markerInfo.marker) return null;
+    for (const s of slices) {
+      const orig = s.tNode.textContent ?? "";
+      const next = orig.trim();
+      if (next !== orig) setTextWithXmlSpacePreserve(s.tNode, next);
+    }
+    if (firstRunAfterExistingTab) {
+      const tNodesAfter = findDirectChildren(firstRunAfterExistingTab, "t");
+      if (tNodesAfter.length > 0) {
+        const firstAfterVal = tNodesAfter[0].textContent ?? "";
+        const trimmedAfter = firstAfterVal.replace(/^[ \t]+/, "");
+        if (trimmedAfter !== firstAfterVal) {
+          setTextWithXmlSpacePreserve(tNodesAfter[0], trimmedAfter);
+        }
+      }
+    }
+    return markerInfo;
+  }
+
+  const m = SPLIT_LIST_PREFIX_RE.exec(preTabText);
+  if (!m || m[1] !== markerInfo.marker) return null;
+
+  const markerStart = preTabText.indexOf(m[1]);
+  const markerEnd = markerStart + m[1].length;
+  const afterSpaceEnd = m[0].length;
+
+  // Cari slice yang memuat akhir marker
+  let lastMarkerSliceIdx = -1;
+  for (let i = 0; i < slices.length; i++) {
+    const s = slices[i];
+    if (s.start < markerEnd && s.end >= markerEnd) {
+      lastMarkerSliceIdx = i;
+      break;
+    }
+  }
+  if (lastMarkerSliceIdx < 0) return null;
+
+  const anchorSlice = slices[lastMarkerSliceIdx];
+  const anchorRaw = anchorSlice.tNode.textContent ?? "";
+  const localMarkerStart = Math.max(0, markerStart - anchorSlice.start);
+  const localMarkerEnd = markerEnd - anchorSlice.start;
+  const localAfterSpace = afterSpaceEnd - anchorSlice.start;
+  const markerStr = anchorRaw.slice(localMarkerStart, localMarkerEnd);
+  const restInAnchor =
+    localAfterSpace < anchorRaw.length ? anchorRaw.slice(localAfterSpace) : "";
+
+  // Tangani slice sebelum marker (jika hanya spasi awal)
+  for (let i = 0; i < lastMarkerSliceIdx; i++) {
+    const prev = slices[i];
+    const prevTxt = prev.tNode.textContent ?? "";
+    const keepStart = Math.max(0, markerStart - prev.start);
+    const updated = prevTxt.slice(keepStart);
+    setTextWithXmlSpacePreserve(prev.tNode, updated);
+    if (!updated && !findDirectChild(prev.run, "tab") && !findDirectChild(prev.run, "br")) {
+      prev.run.parentNode?.removeChild(prev.run);
+    }
+  }
+
+  // Update node <w:t> penampung marker
+  setTextWithXmlSpacePreserve(anchorSlice.tNode, markerStr);
+
+  // Sisipkan run <w:tab/> tepat setelah run marker
+  const tabRun = doc.createElementNS(W_NS, "w:r");
+  const tabRPr = createClonedRunProps(doc, anchorSlice.run);
+  if (tabRPr) tabRun.appendChild(tabRPr);
+  tabRun.appendChild(doc.createElementNS(W_NS, "w:tab"));
+  el.insertBefore(tabRun, anchorSlice.run.nextSibling);
+
+  // Jika sisa kalimat awal masih berada di node <w:t> yang sama, pindahkan ke run baru sesudah <w:tab/>
+  if (restInAnchor.length > 0) {
+    const tailRun = doc.createElementNS(W_NS, "w:r");
+    const tailRPr = createClonedRunProps(doc, anchorSlice.run);
+    if (tailRPr) tailRun.appendChild(tailRPr);
+    const tailT = doc.createElementNS(W_NS, "w:t");
+    setTextWithXmlSpacePreserve(tailT, restInAnchor);
+    tailRun.appendChild(tailT);
+    el.insertBefore(tailRun, tabRun.nextSibling);
+  }
+
+  // Bersihkan spasi pemisah berlebih di slice berikutnya yang masih masuk rentang [markerEnd..afterSpaceEnd)
+  for (let i = lastMarkerSliceIdx + 1; i < slices.length; i++) {
+    const s = slices[i];
+    if (s.start >= afterSpaceEnd) break;
+    const raw = s.tNode.textContent ?? "";
+    const trimCount = Math.min(raw.length, afterSpaceEnd - s.start);
+    const nextVal = raw.slice(trimCount);
+    setTextWithXmlSpacePreserve(s.tNode, nextVal);
+    if (!nextVal && !findDirectChild(s.run, "tab") && !findDirectChild(s.run, "br")) {
+      s.run.parentNode?.removeChild(s.run);
+    }
+  }
+
+  return markerInfo;
 }

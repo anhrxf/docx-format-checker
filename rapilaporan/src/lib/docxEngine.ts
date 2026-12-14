@@ -10,6 +10,7 @@ import {
   findDirectChild,
   findDirectChildren,
   getActiveNumPrInfo,
+  getWAttr,
   parseBulletNumKeys,
   parseStylesContext,
   preserveAllWhitespaceInDoc,
@@ -32,6 +33,7 @@ import {
   ensureSettingsUpdateFields,
   normalizeFootnotesXml,
   normalizeHeaderFooterXml,
+  normalizeNumberingXml,
   syncStylesXml,
   verifyAndHealDocxXml,
 } from "./docx/stylesAndSettings";
@@ -62,6 +64,7 @@ export {
   hasApaCaption,
   hasApaTableBorders,
   hasH3Italic,
+  normalizeNumberingXml,
   verifyAndConstrainAiBlueprint,
   verifyAndHealDocxXml,
   type AutoFixStats,
@@ -202,6 +205,7 @@ export async function autoFixDocx(
     rule,
     styleCtx,
     numberingMap,
+    bulletNumKeys,
     autoCorrect,
     isStandardMode,
     isAiMode,
@@ -233,10 +237,18 @@ export async function autoFixDocx(
 
   if (stylesDoc) {
     const headingStylesWithNumPr = new Set<string>();
-    for (let level = 1; level <= 4; level++) {
+    const protectedHeadingNumIds = new Set<string>();
+    for (let level = 1; level <= 5; level++) {
       const headingStyleId = `Heading${level}`;
       if (resolveStyleProp(styleCtx, headingStyleId, "hasNumPr")) {
         headingStylesWithNumPr.add(headingStyleId);
+      }
+    }
+    for (const st of Array.from(stylesDoc.getElementsByTagNameNS(W_NS, "style"))) {
+      const sid = getWAttr(st, "styleId") ?? "";
+      if (/^(?:heading|judul)/i.test(sid)) {
+        const stNumInfo = getActiveNumPrInfo(findDirectChild(st, "pPr"));
+        if (stNumInfo?.numId) protectedHeadingNumIds.add(stNumInfo.numId);
       }
     }
     for (const blk of blocks) {
@@ -249,15 +261,44 @@ export async function autoFixDocx(
               ? "Heading3"
               : blk.role === "h4"
                 ? "Heading4"
-                : null;
-      if (
-        headingStyleId &&
-        getActiveNumPrInfo(findDirectChild(blk.el, "pPr")) !== null
-      ) {
+                : blk.role === "h5"
+                  ? "Heading5"
+                  : null;
+      const blkNumInfo = getActiveNumPrInfo(findDirectChild(blk.el, "pPr"));
+      if (headingStyleId && blkNumInfo) {
         headingStylesWithNumPr.add(headingStyleId);
+        protectedHeadingNumIds.add(blkNumInfo.numId);
+      } else if (blk.role === "toc-heading" && blkNumInfo) {
+        protectedHeadingNumIds.add(blkNumInfo.numId);
       }
     }
     syncStylesXml(stylesDoc, rule, autoCorrect, headingStylesWithNumPr);
+
+    if (autoCorrect && numberingDoc) {
+      normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds);
+      zip.file("word/numbering.xml", serializer.serializeToString(numberingDoc), {
+        createFolders: false,
+      });
+    }
+  } else if (autoCorrect && numberingDoc) {
+    const protectedHeadingNumIds = new Set<string>();
+    for (const blk of blocks) {
+      if (
+        blk.role === "h1" ||
+        blk.role === "h2" ||
+        blk.role === "h3" ||
+        blk.role === "h4" ||
+        blk.role === "h5" ||
+        blk.role === "toc-heading"
+      ) {
+        const blkNumInfo = getActiveNumPrInfo(findDirectChild(blk.el, "pPr"));
+        if (blkNumInfo) protectedHeadingNumIds.add(blkNumInfo.numId);
+      }
+    }
+    normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds);
+    zip.file("word/numbering.xml", serializer.serializeToString(numberingDoc), {
+      createFolders: false,
+    });
   }
 
   // Jalankan Self-Healing XML Verifier final pada document.xml & styles.xml sebelum ditulis ke arsip .docx
