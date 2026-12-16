@@ -163,6 +163,7 @@ const H2_TEXT_RE = /^(?:\d+\.\d+\.?\s+[A-Z0-9(\[]|[A-Z]\.\d+\.?\s+\S)/;
 
 export interface NumberingLevelSpec {
   lvlText: string;
+  numFmt?: string;
   leftTwip?: number;
   hangingTwip?: number;
 }
@@ -178,9 +179,13 @@ export function parseNumberingMap(
     const ind = pPr ? findDirectChild(pPr, "ind") : null;
     const left = getWAttr(ind, "left");
     const hanging = getWAttr(ind, "hanging");
+    const numFmt = getWAttr(findDirectChild(lvl, "numFmt"), "val") ?? "";
     const spec: NumberingLevelSpec = {
       lvlText: getWAttr(findDirectChild(lvl, "lvlText"), "val") ?? "",
     };
+    if (numFmt) {
+      spec.numFmt = numFmt;
+    }
     if (left !== null && Number.isFinite(Number(left))) {
       spec.leftTwip = Number(left);
     }

@@ -10985,6 +10985,241 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       `Re-audit after extracted template application must pass at 100%; issues: ${JSON.stringify(finalAuditExtracted.issues)}`
     );
   }
+
+  // Test 31: Polish fixes - Mode Murni heading/caption/list fidelity, nested a/b/c sub-lists, inherited Caption size, longest-match foreign phrases, & transient all-503 retry
+  {
+    const parser = new DOMParser();
+
+    // 31a. Inherited Caption font size stays 12pt when Caption inherits Normal (11pt default) while body is 12pt
+    const inhCapZip = new JSZip();
+    inhCapZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    inhCapZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    inhCapZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:jc w:val="both"/></w:pPr><w:rPr><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    inhCapZip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="24"/></w:rPr><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:jc w:val="both"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>Penelitian ini menguraikan perancangan arsitektur sistem informasi manajemen gudang menggunakan pendekatan terstruktur dan pengujian terpadu.</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>Gambar 1 Arsitektur Sistem Gudang</w:t></w:r></w:p>`,
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const inhCapFile = new File([await inhCapZip.generateAsync({ type: "nodebuffer" })], "inherited-caption.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const inhCapExtracted = await extractRuleFromTemplate(inhCapFile);
+    assert.equal(inhCapExtracted.rule.fontSizePt, 12, "Body fontSizePt must be 12");
+    assert.equal(
+      inhCapExtracted.rule.caption?.fontSizePt,
+      12,
+      "Caption inheriting Normal without explicit w:sz must keep body fontSizePt (12) instead of dropping to 11"
+    );
+
+    // 31b. Mode Murni preserves bold headings, assigns missing Heading1..3 / Caption pStyle, & applies list.lineSpacing
+    const strictInputZip = new JSZip();
+    strictInputZip.file("[Content_Types].xml", await inhCapZip.file("[Content_Types].xml").async("text"));
+    strictInputZip.file("_rels/.rels", await inhCapZip.file("_rels/.rels").async("text"));
+    strictInputZip.file("word/styles.xml", await inhCapZip.file("word/styles.xml").async("text"));
+    strictInputZip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+        `<w:p><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>1.1.1 Batasan Masalah</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Paragraf penjelasan awal yang singkat tetap mengikuti tipografi template secara konsisten dalam laporan kerja praktik.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>1. Langkah analisis kebutuhan.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>5. Penentuan metode pengujian:</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>a. Analisis kebutuhan fungsional.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>b. Perancangan basis data.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>6. Evaluasi hasil sistem.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Gambar 2 Diagram Konteks Sistem</w:t></w:r></w:p>`,
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const strictInputFile = new File([await strictInputZip.generateAsync({ type: "nodebuffer" })], "strict-heading-list.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const strictTemplateRule = {
+      ...inhCapExtracted.rule,
+      lineSpacing: 2.0,
+      headings: {
+        ...inhCapExtracted.rule.headings,
+        h1Bold: true,
+        h1Center: true,
+        h3Italic: true,
+      },
+      list: { lineSpacing: 1.5, spaceAfterPt: 4 },
+      autoCorrectStructure: false,
+    };
+    const strictOutBlob = await autoFixDocx(strictInputFile, strictTemplateRule, {
+      autoCorrectStructure: false,
+    });
+    const strictOutDoc = parser.parseFromString(
+      await (await JSZip.loadAsync(await strictOutBlob.arrayBuffer())).file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const strictParas = directChildren(strictOutDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    const assertRunBold = (pEl, expectedBold, label) => {
+      const r0Pr = directChild(directChildren(pEl, "r")[0], "rPr");
+      const bEl = r0Pr ? directChild(r0Pr, "b") : null;
+      const isB = bEl !== null && attrW(bEl, "val") !== "0" && attrW(bEl, "val") !== "false";
+      assert.equal(isB, expectedBold, `${label} bold must be ${expectedBold}`);
+    };
+    const sH1 = strictParas.find((p) => getParaText(p).includes("BAB 1 PENDAHULUAN"));
+    const sH2 = strictParas.find((p) => getParaText(p).includes("1.1 Latar Belakang"));
+    const sH3 = strictParas.find((p) => getParaText(p).includes("1.1.1 Batasan Masalah"));
+    const sList = strictParas.find((p) => getParaText(p).includes("Langkah analisis kebutuhan"));
+    const sCap = strictParas.find((p) => getParaText(p).includes("Gambar 2 Diagram Konteks"));
+
+    assertRunBold(sH1, true, "Mode Murni H1");
+    assertRunBold(sH2, true, "Mode Murni H2");
+    assertRunBold(sH3, true, "Mode Murni H3");
+    assert.equal(attrW(directChild(directChild(sH1, "pPr"), "pStyle"), "val"), "Heading1", "Mode Murni assigns Heading1 pStyle when missing");
+    assert.equal(attrW(directChild(directChild(sH1, "pPr"), "jc"), "val"), "center", "Mode Murni applies h1Center alignment");
+    assert.equal(attrW(directChild(directChild(sH2, "pPr"), "pStyle"), "val"), "Heading2", "Mode Murni assigns Heading2 pStyle when missing");
+    assert.equal(attrW(directChild(directChild(sH3, "pPr"), "pStyle"), "val"), "Heading3", "Mode Murni assigns Heading3 pStyle when missing");
+    const h3R0It = directChild(directChild(directChildren(sH3, "r")[0], "rPr"), "i");
+    assert.ok(h3R0It && attrW(h3R0It, "val") !== "0", "Mode Murni H3 applies rule.headings.h3Italic");
+    assert.equal(attrW(directChild(directChild(sCap, "pPr"), "pStyle"), "val"), "Caption", "Mode Murni assigns Caption pStyle when missing");
+    assert.equal(attrW(directChild(directChild(sList, "pPr"), "spacing"), "line"), "360", "Mode Murni applies list.lineSpacing (1.5x = 360) on list blocks");
+
+    // 31c. Nested a./b. sub-lists following 5. indent at left=1080 in Auto-Correct mode
+    const autoListRule = { ...strictTemplateRule, autoCorrectStructure: true };
+    const autoListBlob = await autoFixDocx(strictInputFile, autoListRule, {
+      autoCorrectStructure: true,
+    });
+    const autoListDoc = parser.parseFromString(
+      await (await JSZip.loadAsync(await autoListBlob.arrayBuffer())).file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const autoParas = directChildren(autoListDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    const pNum5 = autoParas.find((p) => getParaText(p).includes("Penentuan metode pengujian"));
+    const pSubA = autoParas.find((p) => getParaText(p).includes("Analisis kebutuhan fungsional"));
+    const pSubB = autoParas.find((p) => getParaText(p).includes("Perancangan basis data"));
+    const pNum6 = autoParas.find((p) => getParaText(p).includes("Evaluasi hasil sistem"));
+    assert.equal(attrW(directChild(directChild(pNum5, "pPr"), "ind"), "left"), "720", "Outer list 5. left indent must be 720");
+    assert.equal(attrW(directChild(directChild(pSubA, "pPr"), "ind"), "left"), "1080", "Nested sub-list a. after 5. must indent at left=1080");
+    assert.equal(attrW(directChild(directChild(pSubB, "pPr"), "ind"), "left"), "1080", "Nested sub-list b. after 5. must indent at left=1080");
+    const subATab = directChild(directChild(directChild(pSubA, "pPr"), "tabs"), "tab");
+    assert.equal(attrW(subATab, "pos"), "1080", "Nested sub-list a. tab stop must match left=1080");
+    assert.equal(attrW(directChild(directChild(pNum6, "pPr"), "ind"), "left"), "720", "Subsequent outer list 6. returns to left=720");
+
+    // 31d. Longest-match whole-phrase foreign italicization
+    const samplePhrases = [
+      "Role-Based Access Control",
+      "Entity-Relationship Diagram",
+      "Black-Box Testing",
+      "White-Box Testing",
+      "Responsive Web Design",
+      "System Development Life Cycle",
+      "Business Process Model and Notation",
+      "Equivalence Partitioning",
+      "Boundary Value Analysis",
+      "Database Migration",
+      "Audit Trail",
+      "Safety Stock",
+      "CNC Router",
+      "Fiber Laser",
+      "Make-to-Order",
+      "Object-Relational Mapping",
+      "Active Record",
+      "General Manager",
+      "Use Case Diagram",
+    ];
+    for (const phrase of samplePhrases) {
+      const spans = findForeignSpans(`Penerapan ${phrase} sangat membantu dalam proyek ini.`);
+      const foundWhole = spans.some((s) => s.term.toLowerCase() === phrase.toLowerCase());
+      assert.ok(foundWhole, `Expected whole-phrase foreign span for '${phrase}', got ${JSON.stringify(spans)}`);
+    }
+
+    // 31e. Transient all-503 spike waits 1500ms and retries gemini-3.5-flash-lite with next key before succeeding
+    const prevKey31 = process.env.GEMINI_API_KEY;
+    const prevKeys31 = process.env.GEMINI_API_KEYS;
+    const prevTier31 = process.env.GEMINI_API_TIER;
+    const prevFetch31 = globalThis.fetch;
+    modelCooldownUntil.clear();
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_TIER;
+    process.env.GEMINI_API_KEYS = "AIzaAll503FirstKey111,AIzaAll503SecondKey222";
+    const spikeCalls = [];
+    const spikeStartedAt = Date.now();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const xKey = init?.headers?.["x-goog-api-key"] ?? "";
+      spikeCalls.push({ url: u, xKey });
+      if (spikeCalls.length <= 2) {
+        return new Response(
+          JSON.stringify({ error: { status: "UNAVAILABLE", message: "Transient spike 503" } }),
+          { status: 503 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      documentLanguage: "id",
+                      detectedProperNouns: [],
+                      paragraphDecisions: [],
+                      editorialWarnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    try {
+      const resSpikeRetry = await aiAnalyzePost(
+        new Request("http://127.0.0.1/api/ai-analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "127.0.31.1" },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            paragraphs: [{ index: 0, text: "Uji pemulihan spike 503 dengan backoff retry.", localRole: "body" }],
+          }),
+        })
+      );
+      const spikeElapsed = Date.now() - spikeStartedAt;
+      assert.equal(resSpikeRetry.status, 200, "Transient all-503 spike must recover via final lite retry");
+      assert.equal(spikeCalls.length, 3, `Expected 2 initial 503 calls + 1 final lite retry, got ${JSON.stringify(spikeCalls)}`);
+      assert.ok(spikeCalls[2].url.includes("gemini-3.5-flash-lite"), "Final 503 retry must target gemini-3.5-flash-lite");
+      assert.equal(spikeCalls[2].xKey, "AIzaAll503SecondKey222", "Final 503 retry must rotate to next API key");
+      assert.ok(spikeElapsed >= 1350, `Expected >= 1350ms backoff wait before final retry, got ${spikeElapsed}ms`);
+      const jsonSpikeRetry = await resSpikeRetry.json();
+      assert.equal(jsonSpikeRetry.modelUsed, "gemini-3.5-flash-lite");
+      assert.equal(jsonSpikeRetry.activeKeyIndex, 1);
+    } finally {
+      modelCooldownUntil.clear();
+      globalThis.fetch = prevFetch31;
+      if (prevKey31 === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey31;
+      if (prevKeys31 === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevKeys31;
+      if (prevTier31 === undefined) delete process.env.GEMINI_API_TIER;
+      else process.env.GEMINI_API_TIER = prevTier31;
+    }
+  }
 }
 
 main().catch((err) => {

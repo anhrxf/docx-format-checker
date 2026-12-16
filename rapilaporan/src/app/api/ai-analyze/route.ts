@@ -1284,6 +1284,150 @@ export async function POST(req: Request) {
   const attemptedModelsInRequest = new Set<string>();
   let currentKeyIdx = initialKeyIdx;
 
+  const buildAttemptTarget = (
+    modelName: string,
+    apiKey: string,
+    provider: GeminiApiProvider,
+    apiVersion: "v1" | "v1beta1"
+  ) => {
+    const isVertexEndpoint = provider === "vertex";
+    const endpoint = isVertexEndpoint
+      ? `https://aiplatform.googleapis.com/${apiVersion}/publishers/google/models/${encodeURIComponent(
+          modelName
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          modelName
+        )}:generateContent`;
+    const requestHeaders: Record<string, string> = isVertexEndpoint
+      ? { "Content-Type": "application/json" }
+      : { "Content-Type": "application/json", "x-goog-api-key": apiKey };
+    return {
+      isVertexEndpoint,
+      providerTag: isVertexEndpoint ? "vertex" : "ai-studio",
+      endpoint,
+      requestHeaders,
+    };
+  };
+
+  const fetchGeminiRequest = (
+    endpoint: string,
+    requestHeaders: Record<string, string>,
+    timeoutMs: number,
+    thinkingConfig: Record<string, unknown> | undefined
+  ) =>
+    fetch(endpoint, {
+      method: "POST",
+      headers: requestHeaders,
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemInstructionText }],
+        },
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: JSON.stringify(userPayload) }],
+          },
+        ],
+        generationConfig: {
+          temperature: 0,
+          maxOutputTokens: 8192,
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+          responseMimeType: "application/json",
+          responseSchema,
+        },
+      }),
+    });
+
+  const buildGeminiSuccessResponse = async (
+    geminiRes: Response,
+    modelName: string,
+    attemptStartedAt: number
+  ) => {
+    const geminiJson = (await geminiRes.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
+    };
+
+    const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
+    const answerPart = parts.find(
+      (part) => !part.thought && typeof part.text === "string"
+    );
+    const rawText = answerPart?.text ?? "";
+    const stripped = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/```$/i, "")
+      .trim();
+
+    if (!stripped) {
+      return null;
+    }
+
+    const parsedOutput = JSON.parse(stripped);
+    const fallbackOccurred = attemptErrors.length > 0 || modelName !== requestedModel;
+    const fallbackReason =
+      attemptErrors.length > 0
+        ? redactApiKeys(attemptErrors.join(" | "), apiKeys)
+        : undefined;
+    if (fallbackOccurred) {
+      console.warn(
+        redactApiKeys(
+          `[ai-analyze] Fallback succeeded mode=${mode} requested=${requestedModel} modelUsed=${modelName} elapsed=${Date.now() - attemptStartedAt}ms total=${Date.now() - routeStartedAt}ms${fallbackReason ? ` reason="${fallbackReason}"` : ""}`,
+          apiKeys
+        )
+      );
+    }
+
+    if (mode === "pass1-map") {
+      const sanitizedMap = sanitizeRawAiDocumentMap(
+        parsedOutput,
+        allowedIndices,
+        totalParagraphCount !== undefined
+          ? Math.max(0, totalParagraphCount - 1)
+          : undefined
+      );
+      return NextResponse.json({
+        documentMap: sanitizedMap,
+        tier,
+        requestedModel,
+        modelUsed: modelName,
+        winningModel: modelName,
+        activeKeyIndex: currentKeyIdx,
+        keyCount: apiKeys.length,
+        exhaustedModels: Array.from(exhaustedModels),
+        batchesCompleted: 1,
+        batchesTotal: 1,
+        fallbackOccurred,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        source: "ai" as const,
+      });
+    }
+
+    const sanitized = sanitizeRawAiResponse(
+      parsedOutput,
+      allowedIndices,
+      originalTextByIndex
+    );
+
+    return NextResponse.json({
+      ...sanitized,
+      tier,
+      requestedModel,
+      modelUsed: modelName,
+      winningModel: modelName,
+      activeKeyIndex: currentKeyIdx,
+      keyCount: apiKeys.length,
+      exhaustedModels: Array.from(exhaustedModels),
+      batchesCompleted: 1,
+      batchesTotal: 1,
+      fallbackOccurred,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      source: "ai" as const,
+    });
+  };
+
   for (let mIdx = 0; mIdx < activeModels.length && !stopChain; mIdx++) {
     const model = activeModels[mIdx];
     const modelLower = model.toLowerCase();
@@ -1382,26 +1526,10 @@ export async function POST(req: Request) {
 
       const activeApiKey = apiKeys[currentKeyIdx];
       const isAqKey = activeApiKey.startsWith("AQ.");
-      const isVertexEndpoint = aqProvider === "vertex";
-      const endpoint = isVertexEndpoint
-        ? `https://aiplatform.googleapis.com/${vertexApiVersion}/publishers/google/models/${encodeURIComponent(
-            model
-          )}:generateContent?key=${encodeURIComponent(activeApiKey)}`
-        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-            model
-          )}:generateContent`;
-      const requestHeaders: Record<string, string> = isVertexEndpoint
-        ? { "Content-Type": "application/json" }
-        : { "Content-Type": "application/json", "x-goog-api-key": activeApiKey };
+      const { isVertexEndpoint, providerTag, endpoint, requestHeaders } =
+        buildAttemptTarget(model, activeApiKey, aqProvider, vertexApiVersion);
 
       const activeThinkingConfig = thinkingConfigsToTry[thinkingStepIdx];
-      const generationConfig: Record<string, unknown> = {
-        temperature: 0,
-        maxOutputTokens: 8192,
-        ...(activeThinkingConfig ? { thinkingConfig: activeThinkingConfig } : {}),
-        responseMimeType: "application/json",
-        responseSchema,
-      };
 
       const budgetForCurrentModelMs =
         remainingFallbackModels > 0
@@ -1414,23 +1542,12 @@ export async function POST(req: Request) {
       const attemptStartedAt = Date.now();
 
       try {
-        const geminiRes = await fetch(endpoint, {
-          method: "POST",
-          headers: requestHeaders,
-          signal: AbortSignal.timeout(attemptTimeoutMs),
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: systemInstructionText }],
-            },
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: JSON.stringify(userPayload) }],
-              },
-            ],
-            generationConfig,
-          }),
-        });
+        const geminiRes = await fetchGeminiRequest(
+          endpoint,
+          requestHeaders,
+          attemptTimeoutMs,
+          activeThinkingConfig
+        );
 
         if (!geminiRes.ok) {
           const attemptElapsedMs = Date.now() - attemptStartedAt;
@@ -1446,7 +1563,6 @@ export async function POST(req: Request) {
             clientRetryAfterMs,
           } = await parseGeminiErrorBody(geminiRes, apiKeys);
           const keyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
-          const providerTag = isVertexEndpoint ? "vertex" : "ai-studio";
           const serverFullDetail = `[${providerTag}] ${model}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${status}${errorStatus ? ` status=${errorStatus}` : ""}${errorReason ? ` reason=${errorReason}` : ""}${errorMetadata ? ` meta=(${errorMetadata})` : ""}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""} elapsed=${attemptElapsedMs}ms`;
 
           const vertexForbidden =
@@ -1708,24 +1824,12 @@ export async function POST(req: Request) {
           setCachedAqProvider(activeApiKey, aqProvider);
         }
 
-        const geminiJson = (await geminiRes.json()) as {
-          candidates?: Array<{
-            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-          }>;
-        };
-
-        const parts = geminiJson.candidates?.[0]?.content?.parts ?? [];
-        const answerPart = parts.find(
-          (part) => !part.thought && typeof part.text === "string"
+        const successResponse = await buildGeminiSuccessResponse(
+          geminiRes,
+          model,
+          attemptStartedAt
         );
-        const rawText = answerPart?.text ?? "";
-        const stripped = rawText
-          .trim()
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/```$/i, "")
-          .trim();
-
-        if (!stripped) {
+        if (!successResponse) {
           attemptErrors.push(`${model}: 502 (respons kosong)`);
           lastError = "AI_EMPTY_RESPONSE";
           lastStatus = 502;
@@ -1737,68 +1841,7 @@ export async function POST(req: Request) {
           }
           break;
         }
-
-        const parsedOutput = JSON.parse(stripped);
-        const fallbackOccurred = attemptErrors.length > 0 || model !== requestedModel;
-        const fallbackReason =
-          attemptErrors.length > 0
-            ? redactApiKeys(attemptErrors.join(" | "), apiKeys)
-            : undefined;
-        if (fallbackOccurred) {
-          console.warn(
-            redactApiKeys(
-              `[ai-analyze] Fallback succeeded mode=${mode} requested=${requestedModel} modelUsed=${model} elapsed=${Date.now() - attemptStartedAt}ms total=${Date.now() - routeStartedAt}ms${fallbackReason ? ` reason="${fallbackReason}"` : ""}`,
-              apiKeys
-            )
-          );
-        }
-
-        if (mode === "pass1-map") {
-          const sanitizedMap = sanitizeRawAiDocumentMap(
-            parsedOutput,
-            allowedIndices,
-            totalParagraphCount !== undefined
-              ? Math.max(0, totalParagraphCount - 1)
-              : undefined
-          );
-          return NextResponse.json({
-            documentMap: sanitizedMap,
-            tier,
-            requestedModel,
-            modelUsed: model,
-            winningModel: model,
-            activeKeyIndex: currentKeyIdx,
-            keyCount: apiKeys.length,
-            exhaustedModels: Array.from(exhaustedModels),
-            batchesCompleted: 1,
-            batchesTotal: 1,
-            fallbackOccurred,
-            ...(fallbackReason ? { fallbackReason } : {}),
-            source: "ai" as const,
-          });
-        }
-
-        const sanitized = sanitizeRawAiResponse(
-          parsedOutput,
-          allowedIndices,
-          originalTextByIndex
-        );
-
-        return NextResponse.json({
-          ...sanitized,
-          tier,
-          requestedModel,
-          modelUsed: model,
-          winningModel: model,
-          activeKeyIndex: currentKeyIdx,
-          keyCount: apiKeys.length,
-          exhaustedModels: Array.from(exhaustedModels),
-          batchesCompleted: 1,
-          batchesTotal: 1,
-          fallbackOccurred,
-          ...(fallbackReason ? { fallbackReason } : {}),
-          source: "ai" as const,
-        });
+        return successResponse;
       } catch (err) {
         const attemptElapsedMs = Date.now() - attemptStartedAt;
         const totalElapsedMs = Date.now() - routeStartedAt;
@@ -1841,6 +1884,115 @@ export async function POST(req: Request) {
           stopChain = true;
         }
         break;
+      }
+    }
+  }
+
+  // Brief backoff retry on transient all-503 spikes when > 10s server budget remains
+  const all503RetryModel = "gemini-3.5-flash-lite";
+  if (
+    lastStatus === 503 &&
+    !stopChain &&
+    !exhaustedModels.has(all503RetryModel) &&
+    deadlineAt - Date.now() > 10_000
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const nextRetryKeyIdx = findNextAvailableKeyIndex(
+      invalidKeyIndexes,
+      apiKeys.length,
+      currentKeyIdx
+    );
+    if (nextRetryKeyIdx !== -1) {
+      currentKeyIdx = nextRetryKeyIdx;
+    }
+    const retryKey = apiKeys[currentKeyIdx];
+    if (retryKey) {
+      const retryProvider = resolveInitialProviderForKey(retryKey);
+      const retryAttemptStartedAt = Date.now();
+      const { endpoint, requestHeaders, providerTag } = buildAttemptTarget(
+        all503RetryModel,
+        retryKey,
+        retryProvider,
+        "v1"
+      );
+      const retryTimeoutMs = Math.min(
+        LITE_TIMEOUT_MS,
+        Math.max(2_500, deadlineAt - Date.now())
+      );
+      console.warn(
+        redactApiKeys(
+          `[ai-analyze] All-503 final retry mode=${mode} model=${all503RetryModel} key#${currentKeyIdx + 1}/${apiKeys.length} after 1500ms backoff`,
+          apiKeys
+        )
+      );
+      try {
+        const retryRes = await fetchGeminiRequest(
+          endpoint,
+          requestHeaders,
+          retryTimeoutMs,
+          undefined
+        );
+        if (retryRes.ok) {
+          modelCooldownUntil.delete(all503RetryModel);
+          if (retryKey.startsWith("AQ.")) {
+            setCachedAqProvider(retryKey, retryProvider);
+          }
+          const successOut = await buildGeminiSuccessResponse(
+            retryRes,
+            all503RetryModel,
+            retryAttemptStartedAt
+          );
+          if (successOut) return successOut;
+          attemptErrors.push(`${all503RetryModel}: 502 (respons kosong)`);
+          lastError = "AI_EMPTY_RESPONSE";
+          lastStatus = 502;
+          lastReason = attemptErrors.join(" | ");
+        } else {
+          const { errorStatus, errorMessage, fullErrorMessage, errorReason } =
+            await parseGeminiErrorBody(retryRes, apiKeys);
+          const rStatus = retryRes.status;
+          const retryKeyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
+          recordDiagnostic(
+            formatConciseAttemptError(
+              all503RetryModel,
+              rStatus,
+              errorStatus,
+              errorMessage,
+              errorReason,
+              retryKeyLabel
+            ),
+            `[${providerTag}] ${all503RetryModel}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${rStatus}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""} (final-503-retry)`
+          );
+          const summary = formatConciseAttemptError(
+            all503RetryModel,
+            rStatus,
+            errorStatus,
+            errorMessage,
+            errorReason
+          );
+          attemptErrors.push(summary);
+          lastError = "AI_UPSTREAM_ERROR";
+          lastStatus = rStatus === 503 ? 503 : rStatus === 504 ? 504 : 502;
+          lastReason = attemptErrors.join(" | ");
+          if (rStatus === 503 || rStatus === 504) {
+            markModelCooldown(modelCooldownUntil, all503RetryModel);
+          }
+        }
+      } catch (retryErr) {
+        const isTimeout =
+          retryErr instanceof Error &&
+          (retryErr.name === "TimeoutError" || retryErr.name === "AbortError");
+        if (isTimeout) {
+          markModelCooldown(modelCooldownUntil, all503RetryModel);
+        }
+        const catchEntry = isTimeout
+          ? `${all503RetryModel}: Timeout`
+          : `${all503RetryModel}: 502 (koneksi gagal)`;
+        recordDiagnostic(catchEntry);
+        attemptErrors.push(catchEntry);
+        lastError = isTimeout ? "AI_TIMEOUT" : "AI_UPSTREAM_ERROR";
+        lastStatus = isTimeout ? 504 : 502;
+        lastReason = attemptErrors.join(" | ");
       }
     }
   }

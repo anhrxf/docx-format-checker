@@ -298,6 +298,14 @@ const FOREIGN_PHRASES: string[] = [
   "landing page", "search engine", "bounce rate", "p-value",
   "confidence interval", "null hypothesis", "confusion matrix",
   "cross-validation", "mixed-method", "cross-sectional", "modal dialog",
+  "role-based access control", "entity-relationship diagram",
+  "entity relationship diagram", "black-box testing", "white-box testing",
+  "responsive web design", "system development life cycle",
+  "business process model and notation", "equivalence partitioning",
+  "boundary value analysis", "database migration", "audit trail",
+  "safety stock", "cnc router", "fiber laser", "make-to-order",
+  "object-relational mapping", "active record", "general manager",
+  "use case diagram",
 ];
 
 // Kata tunggal bahasa Inggris/asing umum dalam laporan akademik (di luar SHARED_KBBI_LOANWORDS)
@@ -457,7 +465,7 @@ const FOREIGN_PHRASE_RES: RegExp[] = FOREIGN_PHRASES
   .slice()
   .sort((a, b) => b.length - a.length)
   .map((phrase) => {
-    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
     const prefixBoundary = "(?<![A-Za-z0-9_-])";
     const suffixBoundary = phrase.endsWith(".")
       ? "(?![A-Za-z0-9_])"
@@ -970,7 +978,7 @@ export function findForeignSpans(
         const end = start + m[0].length;
         if (overlapsProtected(start, end, protectedRanges)) continue;
         if (isCitationAuthorContext(text, start, end, m[0])) continue;
-        if (rawSpans.some((s) => start < s.end && end > s.start)) continue;
+        if (rawSpans.some((s) => s.start <= start && s.end >= end)) continue;
         rawSpans.push({
           start,
           end,

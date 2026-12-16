@@ -1535,12 +1535,39 @@ export async function extractRuleFromTemplate(
   const capBeforeVotes: Array<{ value: number; weight: number }> = [];
   const capAfterVotes: Array<{ value: number; weight: number }> = [];
   const capSpacingVotes: Array<{ value: number; weight: number }> = [];
+  let directCapStyleSizePt: number | undefined;
+  if (stylesDoc) {
+    for (const st of Array.from(stylesDoc.getElementsByTagNameNS(W_NS, "style"))) {
+      if ((getWAttr(st, "styleId") ?? "").toLowerCase() === "caption") {
+        const stRPr = findDirectChild(st, "rPr");
+        const stSzRaw = getWAttr(stRPr ? findDirectChild(stRPr, "sz") : null, "val");
+        if (stSzRaw !== null && Number.isFinite(Number(stSzRaw)) && Number(stSzRaw) > 0) {
+          directCapStyleSizePt = Number(stSzRaw) / 2;
+        }
+        break;
+      }
+    }
+  }
   for (const cap of captionBlocks) {
     const pProps = getEffectiveParagraphProps(cap.el, cap.pStyleVal, styleCtx);
-    const metrics = measureParagraphTextMetrics(cap.el, cap.pStyleVal, styleCtx, pProps.pPrRPr, true);
     const w = Math.max(1, cap.text.length);
-    if (metrics.dominantSizePt) {
-      capSizeVotes.push({ value: metrics.dominantSizePt, weight: w });
+    const paraExplicitSzRaw = getWAttr(
+      pProps.pPrRPr ? findDirectChild(pProps.pPrRPr, "sz") : null,
+      "val"
+    );
+    const capRunSzVotes: Array<{ value: number; weight: number }> = [];
+    for (const r of getParagraphVisibleRuns(cap.el)) {
+      const rTxt = getRunText(r);
+      if (!rTxt.trim()) continue;
+      const rPr = findDirectChild(r, "rPr");
+      const rSzRaw = getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val") ?? paraExplicitSzRaw;
+      if (rSzRaw !== null && Number.isFinite(Number(rSzRaw)) && Number(rSzRaw) > 0) {
+        capRunSzVotes.push({ value: Number(rSzRaw) / 2, weight: rTxt.trim().length });
+      }
+    }
+    const explicitCapParaSize = weightedMode(capRunSzVotes).value;
+    if (explicitCapParaSize !== undefined) {
+      capSizeVotes.push({ value: explicitCapParaSize, weight: w });
     }
     const styleBold = resolveStyleProp(styleCtx, cap.pStyleVal, "bold") === true;
     capBoldVotes.push({ value: isParagraphBold(cap.el, styleBold) ? 1 : 0, weight: w });
@@ -1548,14 +1575,13 @@ export async function extractRuleFromTemplate(
     capAfterVotes.push({ value: pProps.spaceAfterPt, weight: w });
     capSpacingVotes.push({ value: pProps.lineSpacing, weight: w });
   }
-  const styleCapSizePt = resolveStyleProp(styleCtx, "Caption", "sizePt");
   const styleCapBold = resolveStyleProp(styleCtx, "Caption", "bold");
   const styleCapBefore = resolveStyleProp(styleCtx, "Caption", "spaceBeforePt");
   const styleCapAfter = resolveStyleProp(styleCtx, "Caption", "spaceAfterPt");
   const styleCapSpacing = resolveStyleProp(styleCtx, "Caption", "lineSpacing");
 
   const captionFontSizePt =
-    weightedMode(capSizeVotes).value ?? styleCapSizePt ?? fontSizePt;
+    weightedMode(capSizeVotes).value ?? directCapStyleSizePt ?? fontSizePt;
   const capBoldMode = weightedMode(capBoldVotes).value;
   const captionBold =
     capBoldMode !== undefined

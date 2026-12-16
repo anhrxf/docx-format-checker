@@ -268,21 +268,64 @@ export function formatParagraphBlocksPass(
         });
         fixPrevWasHeading = false;
       } else if (isHeading) {
-        if (el.localName === "p" && blk.role !== "toc-heading") {
+        const isUnstyledInstitutionH1 =
+          blk.role === "h1" &&
+          !blk.pStyleVal &&
+          isAllCapsInstitutionOrTitle(blk.text.trim(), blk.hasSoftBreak);
+        if (el.localName === "p" && blk.role !== "toc-heading" && !isUnstyledInstitutionH1) {
+          const pPr = getOrCreateFirstChild(doc, el, "pPr");
+          if (
+            (blk.role === "h1" || blk.role === "h2" || blk.role === "h3") &&
+            !findDirectChild(pPr, "pStyle") &&
+            !blk.pStyleVal
+          ) {
+            const targetStyle =
+              blk.role === "h1"
+                ? "Heading1"
+                : blk.role === "h2"
+                  ? "Heading2"
+                  : "Heading3";
+            const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+            setWAttr(ps, "val", targetStyle);
+          }
+          const allowFrontCenter =
+            blk.role === "h1" &&
+            !BIB_HEADING_RE.test(blk.text.trim()) &&
+            !/^LAMPIRAN\b/i.test(blk.text.trim()) &&
+            FRONT_MATTER_HEADING_RE.test(blk.text.trim()) &&
+            rule.hasCoverPage !== false &&
+            Boolean(rule.pageNumbering?.frontMatterRoman);
+          setAlignment(
+            doc,
+            pPr,
+            blk.role === "h1"
+              ? rule.headings.h1Center || allowFrontCenter
+                ? "center"
+                : "left"
+              : "left"
+          );
           const headingSize =
             blk.role === "h1"
               ? h1HalfPt
               : blk.role === "h2"
                 ? h2HalfPt
-                  : blk.role === "h3"
+                : blk.role === "h3"
                   ? h3HalfPt
-                    : blk.role === "h4"
-                      ? h4HalfPt
-                  : undefined;
+                  : blk.role === "h4"
+                    ? h4HalfPt
+                    : undefined;
+          const strictHeadingItalic =
+            blk.role === "h3" && isH3Italic
+              ? true
+              : hasPartialInlineItalic(el)
+                ? undefined
+                : false;
           applyRunFormatting(doc, el, {
             font,
             ...(headingSize !== undefined ? { sizeHalfPt: headingSize } : {}),
             color: "000000",
+            bold: blk.role === "h1" ? rule.headings.h1Bold !== false : true,
+            ...(strictHeadingItalic !== undefined ? { italic: strictHeadingItalic } : {}),
           });
         }
         const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
@@ -302,6 +345,32 @@ export function formatParagraphBlocksPass(
         blk.role === "caption-cont"
       ) {
         if (el.localName === "p") {
+          if (blk.role === "list" && rule.list?.lineSpacing !== undefined) {
+            const pPr = getOrCreateFirstChild(doc, el, "pPr");
+            const existingSp = findDirectChild(pPr, "spacing");
+            const listLineTwip = Math.round(rule.list.lineSpacing * 240);
+            const curBefore = existingSp ? Number(getWAttr(existingSp, "before") ?? 0) : 0;
+            const curAfter =
+              rule.list.spaceAfterPt !== undefined
+                ? Math.round(rule.list.spaceAfterPt * 20)
+                : existingSp && getWAttr(existingSp, "after") !== null
+                  ? Number(getWAttr(existingSp, "after"))
+                  : spaceAfterTwip;
+            setSpacing(
+              doc,
+              pPr,
+              listLineTwip,
+              Number.isFinite(curBefore) ? curBefore : 0,
+              Number.isFinite(curAfter) ? curAfter : spaceAfterTwip
+            );
+          }
+          if (blk.role === "caption") {
+            const pPr = getOrCreateFirstChild(doc, el, "pPr");
+            if (!findDirectChild(pPr, "pStyle") && !blk.pStyleVal) {
+              const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+              setWAttr(ps, "val", "Caption");
+            }
+          }
           applyRunFormatting(doc, el, {
             font,
             sizeHalfPt: blk.role === "list" ? bodyHalfPt : captionHalfPt,
@@ -1471,7 +1540,6 @@ export function formatParagraphBlocksPass(
       let applyTabLayout = false;
 
       if (hasNumPr && numInfo) {
-        resetManualListContext();
         applyTabLayout = true;
         const lvlKey = `${numInfo.numId}:${listIlvl}`;
         const spec = numberingMap.get(lvlKey);
@@ -1483,6 +1551,12 @@ export function formatParagraphBlocksPass(
                 spec.lvlText.trim()
               )
           );
+        if (!isBullet && listIlvl === 0 && (!spec?.numFmt || spec.numFmt === "decimal")) {
+          manualOuterVisualLeft = 0;
+          manualOuterKind = "decimal";
+        } else {
+          resetManualListContext();
+        }
         if (isBullet) {
           markerLabel = "•";
         } else {
@@ -1520,7 +1594,10 @@ export function formatParagraphBlocksPass(
             listIlvl = 0;
           } else if (
             (manualRes.kind !== manualOuterKind &&
-              origVisualLeft >= manualOuterVisualLeft + 240) ||
+              (origVisualLeft >= manualOuterVisualLeft + 240 ||
+                (manualOuterKind === "decimal" &&
+                  manualRes.kind === "alpha" &&
+                  /^[a-z][.)]$/.test(manualRes.marker)))) ||
             origLeft >= currentSectionLeftIndent + 900
           ) {
             listIlvl = 1;
