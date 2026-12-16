@@ -9,6 +9,7 @@ import {
   isBibCategorySubLabel,
   isMandatoryChapterBreakHeading,
   isProtectedTopHeadingText,
+  isSignatureOrApprovalTable,
   stripLeadingPageBreakRuns,
   hasPrecedingManualOrSectionBreak,
   getExplicitParaSizeHalfPt,
@@ -41,6 +42,7 @@ import {
   applyTextPatchesToRuns,
   applyMechanicalTextDiffToRuns,
   normalizeArabicBabToRomanInRuns,
+  normalizeRomanBabToArabicInRuns,
   normalizeArabicBabToRomanInTable,
   cleanStrayBodyPunctuationInRuns,
 } from "./aiBlueprintApplier";
@@ -136,6 +138,7 @@ export function formatParagraphBlocksPass(
 
   let prevWasBabOnly = false;
   let fixPrevWasHeading = false;
+  let activeHeadingContext = "";
   let currentSectionLeftIndent = 0;
   const emptyToRemove: Element[] = [];
   const removedSet = new Set<Element>();
@@ -150,9 +153,60 @@ export function formatParagraphBlocksPass(
     manualOuterKind = null;
   };
 
+  const applyParagraphAiTypoPatches = (
+    el: Element,
+    blk: ClassifiedBlock,
+    aiDec: AiParagraphItalicDecision | undefined
+  ) => {
+    if (
+      !isAiMode ||
+      isStandardMode ||
+      (blk.role !== "body" &&
+        blk.role !== "list" &&
+        blk.role !== "abstract-body" &&
+        blk.role !== "h1" &&
+        blk.role !== "h2" &&
+        blk.role !== "h3" &&
+        blk.role !== "h4" &&
+        blk.role !== "caption")
+    ) {
+      return;
+    }
+    const appliedKeysOnPara = new Set<string>();
+    if (aiDec?.textPatches && aiDec.textPatches.length > 0) {
+      for (const patch of aiDec.textPatches) {
+        if (applyTextPatchesToRuns(el, [patch]) > 0) {
+          aiTypoFixedCount++;
+          appliedPatchesList.push({ ...patch, index: blk.index });
+          appliedKeysOnPara.add(`${patch.find}\u0000${patch.replace}`);
+        }
+      }
+    }
+    const promotedForEl = promotedTypoWarningsByEl.get(el);
+    if (promotedForEl && promotedForEl.length > 0) {
+      for (const item of promotedForEl) {
+        const k = `${item.patch.find}\u0000${item.patch.replace}`;
+        if (appliedKeysOnPara.has(k)) {
+          appliedPromotedWarningIndices.add(item.warningIdx);
+          continue;
+        }
+        if (applyTextPatchesToRuns(el, [item.patch]) > 0) {
+          aiTypoFixedCount++;
+          appliedPatchesList.push({ ...item.patch, index: blk.index });
+          appliedKeysOnPara.add(k);
+          appliedPromotedWarningIndices.add(item.warningIdx);
+        }
+      }
+    }
+  };
+
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
     const el = blk.el;
+
+    if (blk.role === "h1" || blk.role === "h2" || blk.role === "toc-heading") {
+      activeHeadingContext = blk.text.trim();
+    }
 
     if (!autoCorrect) {
       if (blk.role === "h1" || blk.role === "toc-heading") {
@@ -160,6 +214,14 @@ export function formatParagraphBlocksPass(
           /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN)|TABLE\s+OF\s+CONTENTS)\b/i.test(
             blk.text
           );
+      }
+      if (
+        el.localName === "p" &&
+        isAiMode &&
+        !isStandardMode &&
+        aiSpecialRoleMap.get(el) !== "skip"
+      ) {
+        applyParagraphAiTypoPatches(el, blk, aiDecisionByEl.get(el));
       }
       const isHeading =
         blk.role === "h1" ||
@@ -169,9 +231,10 @@ export function formatParagraphBlocksPass(
         blk.role === "h5" ||
         blk.role === "toc-heading";
       if (blk.role === "table" && isStrictDataTable(el)) {
-        const tableFontHalfPt = Math.round(
-          (rule.table?.fontSizePt ?? Math.min(rule.fontSizePt, 11)) * 2
-        );
+        const isSigTbl = isSignatureOrApprovalTable(el, activeHeadingContext);
+        const tableFontHalfPt = isSigTbl
+          ? bodyHalfPt
+          : Math.round((rule.table?.fontSizePt ?? Math.min(rule.fontSizePt, 11)) * 2);
         for (const cell of findDirectChildren(el, "tr").flatMap((row) =>
           findDirectChildren(row, "tc")
         )) {
@@ -255,8 +318,13 @@ export function formatParagraphBlocksPass(
     }
 
     if (blk.role === "cover-table" || blk.role === "layout-table") {
-      if (blk.role === "layout-table" && shouldConvertArabicBabToRoman) {
-        if (normalizeArabicBabToRomanInTable(el, styleCtx) && isAiMode) {
+      if (blk.role === "layout-table") {
+        const targetTblNum = shouldConvertArabicBabToRoman
+          ? "roman"
+          : autoCorrect && rule.headings.chapterNumbering === "arabic"
+          ? "arabic"
+          : null;
+        if (targetTblNum && normalizeArabicBabToRomanInTable(el, styleCtx, targetTblNum) && isAiMode) {
           aiNumberingFixCount++;
         }
       }
@@ -271,7 +339,7 @@ export function formatParagraphBlocksPass(
         }
         const isTocTbl =
           blk.role === "layout-table" && isLikelyTocTable(el, prevNonEmptyRole);
-        normalizeCoverTable(doc, el, rule, blk.role === "layout-table", isTocTbl);
+        normalizeCoverTable(doc, el, rule, blk.role === "layout-table", isTocTbl, activeHeadingContext);
       }
       prevWasBabOnly = false;
       fixPrevWasHeading = false;
@@ -279,10 +347,13 @@ export function formatParagraphBlocksPass(
     }
 
     if (blk.role === "table") {
-      if (shouldConvertArabicBabToRoman) {
-        if (normalizeArabicBabToRomanInTable(el, styleCtx) && isAiMode) {
-          aiNumberingFixCount++;
-        }
+      const targetTblNum = shouldConvertArabicBabToRoman
+        ? "roman"
+        : autoCorrect && rule.headings.chapterNumbering === "arabic"
+        ? "arabic"
+        : null;
+      if (targetTblNum && normalizeArabicBabToRomanInTable(el, styleCtx, targetTblNum) && isAiMode) {
+        aiNumberingFixCount++;
       }
       if (autoCorrect) {
         let prevNonEmptyRole: BlockRole | undefined;
@@ -294,7 +365,14 @@ export function formatParagraphBlocksPass(
           }
         }
         const isTocTbl = isLikelyTocTable(el, prevNonEmptyRole);
-        normalizeTable(doc, el, rule, sectionPrintableTwip[blk.sectionIndex], isTocTbl);
+        normalizeTable(
+          doc,
+          el,
+          rule,
+          sectionPrintableTwip[blk.sectionIndex],
+          isTocTbl,
+          activeHeadingContext
+        );
       }
       prevWasBabOnly = false;
       fixPrevWasHeading = false;
@@ -483,44 +561,7 @@ export function formatParagraphBlocksPass(
           aiNumberingFixCount++;
         }
       }
-      if (
-        isAiMode &&
-        (blk.role === "body" ||
-          blk.role === "list" ||
-          blk.role === "abstract-body" ||
-          blk.role === "h1" ||
-          blk.role === "h2" ||
-          blk.role === "h3" ||
-          blk.role === "h4" ||
-          blk.role === "caption")
-      ) {
-        const appliedKeysOnPara = new Set<string>();
-        if (aiDec?.textPatches && aiDec.textPatches.length > 0) {
-          for (const patch of aiDec.textPatches) {
-            if (applyTextPatchesToRuns(el, [patch]) > 0) {
-              aiTypoFixedCount++;
-              appliedPatchesList.push({ ...patch, index: blk.index });
-              appliedKeysOnPara.add(`${patch.find}\u0000${patch.replace}`);
-            }
-          }
-        }
-        const promotedForEl = promotedTypoWarningsByEl.get(el);
-        if (promotedForEl && promotedForEl.length > 0) {
-          for (const item of promotedForEl) {
-            const k = `${item.patch.find}\u0000${item.patch.replace}`;
-            if (appliedKeysOnPara.has(k)) {
-              appliedPromotedWarningIndices.add(item.warningIdx);
-              continue;
-            }
-            if (applyTextPatchesToRuns(el, [item.patch]) > 0) {
-              aiTypoFixedCount++;
-              appliedPatchesList.push({ ...item.patch, index: blk.index });
-              appliedKeysOnPara.add(k);
-              appliedPromotedWarningIndices.add(item.warningIdx);
-            }
-          }
-        }
-      }
+      applyParagraphAiTypoPatches(el, blk, aiDec);
       cleanSpacesInParagraph(el);
       if (
         isAiMode &&
@@ -534,7 +575,12 @@ export function formatParagraphBlocksPass(
       }
     }
 
-    if (shouldConvertArabicBabToRoman) {
+    const targetBabNumeralStyle = shouldConvertArabicBabToRoman
+      ? "roman"
+      : autoCorrect && rule.headings.chapterNumbering === "arabic"
+      ? "arabic"
+      : null;
+    if (targetBabNumeralStyle) {
       const isBabConvertibleRole =
         blk.role !== "cover" &&
         blk.role !== "signature" &&
@@ -556,13 +602,17 @@ export function formatParagraphBlocksPass(
           blk.role === "toc-entry" ||
           blk.role === "toc-heading" ||
           blk.role === "h1";
-        if (
-          normalizeArabicBabToRomanInRuns(el, {
-            allowHyperlink: allowLinkInPara,
-            styleCtx,
-          }) &&
-          isAiMode
-        ) {
+        const converted =
+          targetBabNumeralStyle === "roman"
+            ? normalizeArabicBabToRomanInRuns(el, {
+                allowHyperlink: allowLinkInPara,
+                styleCtx,
+              })
+            : normalizeRomanBabToArabicInRuns(el, {
+                allowHyperlink: allowLinkInPara,
+                styleCtx,
+              });
+        if (converted && isAiMode) {
           aiNumberingFixCount++;
         }
       }
@@ -942,10 +992,20 @@ export function formatParagraphBlocksPass(
       const beforeTwip =
         wantsPageBreak || blk.index === 0 || afterSectionBreak
           ? 0
+          : rule.headings.h1BeforePt !== undefined
+          ? Math.round(rule.headings.h1BeforePt * 20)
           : rule.spaceAfterPt === 0
           ? 0
           : 180;
-      const afterTwip = BAB_ONLY_RE.test(txt)
+      const isSplitBabMarker =
+        BAB_ONLY_RE.test(txt) &&
+        bIdx + 1 < blocks.length &&
+        blocks[bIdx + 1].role === "h1";
+      const afterTwip = isSplitBabMarker
+        ? 60
+        : rule.headings.h1AfterPt !== undefined
+        ? Math.round(rule.headings.h1AfterPt * 20)
+        : BAB_ONLY_RE.test(txt)
         ? 60
         : rule.spaceAfterPt === 0
         ? 0
@@ -953,9 +1013,25 @@ export function formatParagraphBlocksPass(
         ? 60
         : 160;
 
+      const hasExplicitH1Spacing =
+        rule.headings.h1BeforePt !== undefined || rule.headings.h1AfterPt !== undefined;
       if (!h1HasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
         setIndent(doc, pPr, { left: 0, firstLine: 0 });
+      } else if (hasExplicitH1Spacing) {
+        if (!stylesDoc || (afterSectionBreak && wantsPageBreak)) {
+          setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
+        } else if (findDirectChild(pPr, "spacing") || !h1StyleHasNumPr) {
+          setSpacing(
+            doc,
+            pPr,
+            lineTwip,
+            rule.headings.h1BeforePt !== undefined
+              ? Math.round(rule.headings.h1BeforePt * 20)
+              : beforeTwip,
+            afterTwip
+          );
+        }
       } else if (!findDirectChild(pPr, "spacing") && !h1StyleHasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
@@ -1074,9 +1150,34 @@ export function formatParagraphBlocksPass(
       const headingSize =
         hNum === 2 ? h2HalfPt : hNum === 4 ? h4HalfPt : h3HalfPt;
 
+      const explicitHeadingBeforePt =
+        hNum === 2
+          ? rule.headings.h2BeforePt
+          : hNum === 3
+          ? rule.headings.h3BeforePt
+          : undefined;
+      const explicitHeadingAfterPt =
+        hNum === 2
+          ? rule.headings.h2AfterPt
+          : hNum === 3
+          ? rule.headings.h3AfterPt
+          : undefined;
       const beforeTwip =
-        rule.spaceAfterPt === 0 ? 0 : hNum === 2 ? 200 : hNum === 3 ? 160 : 120;
-      const afterTwip = rule.spaceAfterPt === 0 ? 0 : 80;
+        explicitHeadingBeforePt !== undefined
+          ? Math.round(explicitHeadingBeforePt * 20)
+          : rule.spaceAfterPt === 0
+          ? 0
+          : hNum === 2
+          ? 200
+          : hNum === 3
+          ? 160
+          : 120;
+      const afterTwip =
+        explicitHeadingAfterPt !== undefined
+          ? Math.round(explicitHeadingAfterPt * 20)
+          : rule.spaceAfterPt === 0
+          ? 0
+          : 80;
 
       const styleHasNumPr = Boolean(
         resolveStyleProp(styleCtx, `Heading${hNum}`, "hasNumPr") ||
@@ -1088,6 +1189,13 @@ export function formatParagraphBlocksPass(
       if (!hasOutlineNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
         setIndent(doc, pPr, { left: leftIndent, firstLine: headingFirstLineTwip });
+      } else if (
+        explicitHeadingBeforePt !== undefined ||
+        explicitHeadingAfterPt !== undefined
+      ) {
+        if (!stylesDoc || findDirectChild(pPr, "spacing") || !styleHasNumPr) {
+          setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
+        }
       } else if (!findDirectChild(pPr, "spacing") && !styleHasNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
@@ -1223,17 +1331,35 @@ export function formatParagraphBlocksPass(
       ) {
         getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
       }
+      const capPs = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+      setWAttr(capPs, "val", "Caption");
       if (isAiMode) {
         getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
       }
-      setSpacing(doc, pPr, isApaCap ? lineTwip : 276, isApaCap ? 0 : 80, isApaCap ? 0 : 80);
+      const capLineTwip = isApaCap
+        ? lineTwip
+        : rule.caption?.lineSpacing !== undefined
+        ? Math.round(rule.caption.lineSpacing * 240)
+        : 276;
+      const capBeforeTwip = isApaCap
+        ? 0
+        : rule.caption?.spaceBeforePt !== undefined
+        ? Math.round(rule.caption.spaceBeforePt * 20)
+        : 80;
+      const capAfterTwip = isApaCap
+        ? 0
+        : rule.caption?.spaceAfterPt !== undefined
+        ? Math.round(rule.caption.spaceAfterPt * 20)
+        : 80;
+      const capBold = isApaCap ? true : (rule.caption?.bold ?? true);
+      setSpacing(doc, pPr, capLineTwip, capBeforeTwip, capAfterTwip);
       setIndent(doc, pPr, { left: 0, firstLine: 0 });
       setAlignment(doc, pPr, aiRequestedAlign ?? (isApaCap ? "left" : "center"));
       applyRunFormatting(doc, el, {
         font,
         sizeHalfPt: captionHalfPt,
         color: "000000",
-        bold: true,
+        bold: capBold,
         ...(isApaCap ? { italic: false } : {}),
         caps: false,
       });
@@ -1413,9 +1539,20 @@ export function formatParagraphBlocksPass(
       }
 
       const isLastInList = isLastItemInListBlock(blocks, bIdx);
-      const consecutiveAfterTwip = rule.spaceAfterPt === 0 ? 0 : Math.min(60, spaceAfterTwip);
-      const listAfterTwip = isLastInList ? spaceAfterTwip : consecutiveAfterTwip;
-      setSpacing(doc, pPr, lineTwip, 0, listAfterTwip);
+      const listLineTwip =
+        rule.list?.lineSpacing !== undefined
+          ? Math.round(rule.list.lineSpacing * 240)
+          : lineTwip;
+      const consecutiveAfterTwip =
+        rule.list?.spaceAfterPt !== undefined
+          ? Math.round(rule.list.spaceAfterPt * 20)
+          : rule.spaceAfterPt === 0
+          ? 0
+          : Math.min(60, spaceAfterTwip);
+      const listAfterTwip = isLastInList
+        ? Math.max(spaceAfterTwip, consecutiveAfterTwip)
+        : consecutiveAfterTwip;
+      setSpacing(doc, pPr, listLineTwip, 0, listAfterTwip);
 
       if (applyTabLayout) {
         const geom = computeListParagraphGeometry({

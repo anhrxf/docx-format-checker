@@ -43,6 +43,19 @@ export function isBibCategorySubLabel(txt: string, isBold = false): boolean {
   );
 }
 
+export const BAB_PROSE_EXPLANATION_VERB_RE =
+  /\b(?:berisi|menjelaskan|membahas|menguraikan|memuat|memaparkan|terdiri\s+dari)\b/i;
+
+export const DAFTAR_LAMPIRAN_ITEM_RE =
+  /^LAMPIRAN\s+(?:\d+|[A-Z])\s*[:.\-]/i;
+
+export function isBabProseOutlineText(txt: string): boolean {
+  const clean = txt.trim();
+  if (!clean || BAB_ONLY_RE.test(clean)) return false;
+  if (!/^BAB\s+(?:\d+|[IVXLCDM]+)\b/i.test(clean)) return false;
+  return BAB_PROSE_EXPLANATION_VERB_RE.test(clean) || /\.\s*$/.test(clean);
+}
+
 export function getOriginalShortHeadingLevel(
   blk: ClassifiedBlock,
   trimmed: string
@@ -63,6 +76,7 @@ export function getOriginalShortHeadingLevel(
   ) {
     return 0;
   }
+  if (isBabProseOutlineText(trimmed)) return 0;
   if (isCoverClosingParagraphText(trimmed)) return 0;
   if (/[.!?]$/.test(trimmed)) return 0;
   if (/^\s*(?:todo|fixme|catatan|note|wip)\s*:/i.test(trimmed)) return 0;
@@ -83,6 +97,7 @@ export function isProtectedTopHeadingText(txt: string): boolean {
   const clean = txt.trim();
   if (!clean || clean.length > 100) return false;
   if (
+    isBabProseOutlineText(clean) ||
     /^(?:lampiran\s+(?:ini|tersebut|yang|berikut|di\s+atas|di\s+bawah)|daftar\s+(?:ini|tersebut|yang)|motto\s+(?:ini|kami|saya|penulis)\b|bab\s+[ivxlcdm0-9]+\s+(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b)/i.test(
       clean
     )
@@ -926,8 +941,51 @@ export interface AutoFixStats {
 export const COMPACT_SHEET_HEADING_RE =
   /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN(?:\s+\S+){0,6}|JUDUL)|(?:SURAT\s+)?PERNYATAAN(?:\s+KEASLIAN(?:\s+\S+){0,5})?)\b/i;
 
+const SIGNATURE_TABLE_KEYWORDS_RE =
+  /\b(?:Menyetujui|Mengetahui|Disetujui(?:\s+oleh)?|Disahkan(?:\s+oleh)?|Diperiksa(?:\s+oleh)?|Penyelia|Dosen\s+Pembimbing|Pembimbing\s+(?:I|II|1|2|Lapangan|Akademik)|Pihak\s+Pertama|Pihak\s+Kedua|Ketua\s+Program\s+Studi|Kaprodi|Yang\s+Membuat\s+Pernyataan)\b/i;
+
+export function isSignatureOrApprovalTable(
+  tbl: Element,
+  contextHeadingText?: string
+): boolean {
+  if (
+    contextHeadingText &&
+    /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|SURAT\s+PERNYATAAN)\b/i.test(
+      contextHeadingText.trim()
+    )
+  ) {
+    return true;
+  }
+  const rows = findDirectChildren(tbl, "tr");
+  if (rows.length === 0) return false;
+  const rowTexts = rows.map((tr) =>
+    findDirectChildren(tr, "tc").map((tc) =>
+      findDirectChildren(tc, "p")
+        .map((p) => getParagraphText(p))
+        .join(" ")
+        .trim()
+    )
+  );
+  const fullText = rowTexts.flat().join(" ").replace(/\s+/g, " ").trim();
+  if (!fullText) return false;
+  if (/\b(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)\b/i.test(fullText)) {
+    return true;
+  }
+  if (!SIGNATURE_TABLE_KEYWORDS_RE.test(fullText)) return false;
+  const r0 = rowTexts[0] ?? [];
+  if (
+    rows.length >= 4 &&
+    r0.length >= 3 &&
+    /^(?:no|kode|id|nim|npm)\b/i.test(r0[0] ?? "")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isMandatoryChapterBreakHeading(txt: string): boolean {
   const clean = txt.trim();
+  if (isBabProseOutlineText(clean)) return false;
   return (
     /^BAB\s+[IVXLCDM0-9]+\b/i.test(clean) ||
     /^CHAPTER\s+(?:[IVXLCDM]+|\d+)\b/i.test(clean) ||

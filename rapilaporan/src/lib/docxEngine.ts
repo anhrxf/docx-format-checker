@@ -85,8 +85,7 @@ export async function autoFixDocx(
   const effectiveMode: ProcessingMode | "legacy" =
     options?.mode ?? (options?.aiAnalysis?.source === "ai" ? "ai" : "legacy");
   const autoCorrect =
-    options?.autoCorrectStructure !== false &&
-    (effectiveMode === "ai" || !isStrictTemplateMode);
+    options?.autoCorrectStructure !== false && !isStrictTemplateMode;
   const isStandardMode = effectiveMode === "standard";
   const isAiMode = effectiveMode === "ai";
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
@@ -122,6 +121,7 @@ export async function autoFixDocx(
   const pnCfgForDoc = resolvePageNumberingMode(rule);
   const shouldConvertArabicBabToRoman =
     autoCorrect &&
+    rule.headings.chapterNumbering !== "arabic" &&
     (pnCfgForDoc.mode === "kampus" ||
       Boolean(pnCfgForDoc.frontMatterRoman) ||
       rule.badge === "Kampus");
@@ -169,22 +169,42 @@ export async function autoFixDocx(
   let promotedTypoWarningsByEl = new Map<Element, PromotedTypoWarning[]>();
   let aiHeadingStructureCount = 0;
 
-  if (autoCorrect && isAiMode && options?.aiAnalysis?.source === "ai") {
-    aiHeadingStructureCount = applyAiBlueprintDirectives(
-      blocks,
-      origParaIndicesMap,
-      options.aiAnalysis,
-      aiSpecialRoleMap,
-      aiDecisionByEl
-    );
-    verifyAndConstrainAiBlueprint(
-      blocks,
-      origParaIndicesMap,
-      options.aiAnalysis,
-      rule,
-      aiSpecialRoleMap,
-      aiDecisionByEl
-    );
+  if (isAiMode && options?.aiAnalysis?.source === "ai") {
+    if (autoCorrect) {
+      aiHeadingStructureCount = applyAiBlueprintDirectives(
+        blocks,
+        origParaIndicesMap,
+        options.aiAnalysis,
+        aiSpecialRoleMap,
+        aiDecisionByEl
+      );
+      verifyAndConstrainAiBlueprint(
+        blocks,
+        origParaIndicesMap,
+        options.aiAnalysis,
+        rule,
+        aiSpecialRoleMap,
+        aiDecisionByEl
+      );
+    } else {
+      applyAiBlueprintDirectives(
+        blocks,
+        origParaIndicesMap,
+        options.aiAnalysis,
+        aiSpecialRoleMap,
+        aiDecisionByEl,
+        { editorialOnly: true }
+      );
+      verifyAndConstrainAiBlueprint(
+        blocks,
+        origParaIndicesMap,
+        options.aiAnalysis,
+        rule,
+        aiSpecialRoleMap,
+        aiDecisionByEl,
+        { editorialOnly: true }
+      );
+    }
     promotedTypoWarningsByEl = collectPromotedAiTypoWarnings(
       blocks,
       origParaIndicesMap,

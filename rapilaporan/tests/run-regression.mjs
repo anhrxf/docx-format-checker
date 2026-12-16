@@ -4736,9 +4736,9 @@ async function verifyTwoPassAiAndVerifier() {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
 
-    const templateStrictRule = { ...skripsiRule, autoCorrectStructure: false, badge: "Dari Template" };
+    const templateAutoCorrectRule = { ...skripsiRule, autoCorrectStructure: true, badge: "Dari Template" };
     let emptySparseAiStats = null;
-    const fixedEmptySparseBlob = await autoFixDocx(sparseRuleFile, templateStrictRule, {
+    const fixedEmptySparseBlob = await autoFixDocx(sparseRuleFile, templateAutoCorrectRule, {
       mode: "ai",
       autoCorrectStructure: true,
       aiAnalysis: emptySparseAiAnalysis,
@@ -4749,7 +4749,45 @@ async function verifyTwoPassAiAndVerifier() {
     assert.ok(
       (emptySparseAiStats?.appliedStructureCount ?? 0) > 0 &&
         (emptySparseAiStats?.headingStructureCount ?? 0) > 0,
-      `Even when Pass 2 returns empty decisions: [] + template rule, Mode AI must hydrate appliedStructureCount > 0; got ${JSON.stringify(emptySparseAiStats)}`
+      `Even when Pass 2 returns empty decisions: [] + auto-correct template rule, Mode AI must hydrate appliedStructureCount > 0; got ${JSON.stringify(emptySparseAiStats)}`
+    );
+
+    const templateModeMurniRule = { ...skripsiRule, autoCorrectStructure: false, badge: "Dari Template" };
+    let modeMurniAiStats = null;
+    const modeMurniAiBlob = await autoFixDocx(sparseRuleFile, templateModeMurniRule, {
+      mode: "ai",
+      autoCorrectStructure: false,
+      aiAnalysis: emptySparseAiAnalysis,
+      onStats: (s) => {
+        modeMurniAiStats = s;
+      },
+    });
+    assert.equal(
+      modeMurniAiStats?.appliedStructureCount ?? -1,
+      0,
+      `Mode Murni in AI Mode must NOT mutate structure; got ${JSON.stringify(modeMurniAiStats)}`
+    );
+    assert.equal(
+      modeMurniAiStats?.pageBreakCount ?? -1,
+      0,
+      `Mode Murni in AI Mode must NOT inject page breaks; got ${JSON.stringify(modeMurniAiStats)}`
+    );
+    assert.ok(
+      (modeMurniAiStats?.appliedItalicCount ?? 0) >= 3 &&
+        modeMurniAiStats?.appliedPatches?.some(
+          (p) => p.find === "metodee" && p.replace === "metode"
+        ),
+      `Mode Murni in AI Mode must STILL apply AI typos and foreign italics; got ${JSON.stringify(modeMurniAiStats)}`
+    );
+    const modeMurniAiXml = await (
+      await JSZip.loadAsync(await modeMurniAiBlob.arrayBuffer())
+    )
+      .file("word/document.xml")
+      .async("text");
+    assert.equal(
+      modeMurniAiXml.includes("metodee"),
+      false,
+      "Mode Murni in AI Mode must still rewrite 'metodee' -> 'metode'"
     );
     assert.ok(
       (emptySparseAiStats?.appliedItalicCount ?? 0) >= 3 &&
@@ -10556,6 +10594,396 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       if (prevUseVertex29 === undefined) delete process.env.GEMINI_USE_VERTEX;
       else process.env.GEMINI_USE_VERTEX = prevUseVertex29;
     }
+  }
+
+  // Test 30: Comprehensive Template Fidelity, Mode Murni + AI Mode, Sistematika Outline & Daftar Lampiran Guards
+  {
+    const parser = new DOMParser();
+
+    // 30a. Sistematika Penulisan & DAFTAR LAMPIRAN deterministic + AI override guards
+    const sisZip = new JSZip();
+    sisZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    sisZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    sisZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    const sisParas = [
+      `SKRIPSI PENELITIAN SISTEM INFORMASI`,
+      `Disusun untuk memenuhi syarat kelulusan`,
+      `UNIVERSITAS NUSANTARA`,
+      `2025`,
+      `DAFTAR LAMPIRAN`,
+      ...Array.from({ length: 9 }, (_, i) => `LAMPIRAN ${i + 1}: Dokumen Pendukung Ke-${i + 1}`),
+      `__PAGE_BREAK__`,
+      `BAB 1 PENDAHULUAN`,
+      `1.3 Sistematika Penulisan`,
+      `BAB V PENUTUP BERISI KESIMPULAN DAN SARAN BERDASARKAN HASIL PROYEK.`,
+      `Bab 2 menjelaskan arsitektur perangkat lunak serta alur integrasi service.`,
+      `LAMPIRAN 1: Surat Keterangan Pelaksanaan Proyek`,
+      `Dokumen ini ditandatangani oleh pihak terkait setelah penyelesaian proyek.`,
+    ];
+    const sisXmlBody = sisParas
+      .map((t) =>
+        t === "__PAGE_BREAK__"
+          ? `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`
+          : `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`
+      )
+      .join("");
+    sisZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${sisXmlBody}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`
+    );
+    const sisFile = new File([await sisZip.generateAsync({ type: "nodebuffer" })], "sis-lampiran.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const sisDocParsed = parser.parseFromString(
+      await sisZip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const sisStylesParsed = parser.parseFromString(
+      await sisZip.file("word/styles.xml").async("text"),
+      "application/xml"
+    );
+    const sisStyleCtx = parseStylesContext(sisStylesParsed);
+    const baseSkripsi = FORMAT_PRESETS.find((r) => r.id === "skripsi-4433");
+    const sisRule = {
+      ...baseSkripsi,
+      headings: { ...baseSkripsi.headings, chapterNumbering: "arabic" },
+    };
+    const sisBlocks = classifyDocumentBlocks(
+      Array.from(sisDocParsed.getElementsByTagNameNS(W_NS, "body")[0].childNodes).filter(
+        (n) => n.nodeType === 1
+      ),
+      sisRule,
+      sisStyleCtx
+    );
+    const getBlkBySubstr = (sub) => sisBlocks.find((b) => b.text.includes(sub));
+    for (let k = 1; k <= 9; k++) {
+      const lb = getBlkBySubstr(`LAMPIRAN ${k}: Dokumen Pendukung`);
+      assert.ok(lb, `Expected index LAMPIRAN ${k}`);
+      assert.ok(
+        lb.role === "toc-entry" || lb.role === "list",
+        `Index LAMPIRAN ${k} under DAFTAR LAMPIRAN must be toc-entry/list, got ${lb.role}`
+      );
+    }
+    const sisBab5Blk = getBlkBySubstr("BAB V PENUTUP BERISI");
+    assert.ok(
+      sisBab5Blk && sisBab5Blk.role !== "h1",
+      `Sistematika 'BAB V PENUTUP BERISI ... .' must never classify as h1; got ${sisBab5Blk?.role}`
+    );
+    const sisBab2Blk = getBlkBySubstr("Bab 2 menjelaskan");
+    assert.ok(
+      sisBab2Blk && sisBab2Blk.role !== "h1",
+      `Sistematika 'Bab 2 menjelaskan ... .' must never classify as h1; got ${sisBab2Blk?.role}`
+    );
+    const realAppendixBlk = getBlkBySubstr("LAMPIRAN 1: Surat Keterangan");
+    assert.equal(
+      realAppendixBlk?.role,
+      "h1",
+      `Actual appendix 'LAMPIRAN 1: Surat Keterangan' followed by body prose after break must classify as h1; got ${realAppendixBlk?.role}`
+    );
+
+    // Even if AI Pass 1/2 tries to promote Sistematika & Daftar Lampiran index items into heading1 + pageBreakBefore:
+    const sisIndexMap = new Map();
+    sisBlocks.forEach((b, idx) => sisIndexMap.set(b.text.trim(), idx));
+    const maliciousAi = {
+      source: "ai",
+      documentLanguage: "id",
+      modelUsed: "gemini-3.7-flash",
+      batchesCompleted: 1,
+      batchesTotal: 1,
+      detectedProperNouns: [],
+      documentMap: {
+        coverRange: [0, 3],
+        frontMatterRange: [4, 13],
+        chapterIndices: [
+          sisIndexMap.get("BAB 1 PENDAHULUAN"),
+          sisIndexMap.get("BAB V PENUTUP BERISI KESIMPULAN DAN SARAN BERDASARKAN HASIL PROYEK."),
+          sisIndexMap.get("LAMPIRAN 3: Dokumen Pendukung Ke-3"),
+        ].filter((v) => typeof v === "number"),
+      },
+      paragraphDecisions: Array.from(sisIndexMap.entries())
+        .filter(([txt]) => txt.includes("LAMPIRAN") || txt.includes("BAB V PENUTUP") || txt.includes("Bab 2"))
+        .map(([txt, index]) => ({
+          index,
+          role: "heading1",
+          pageBreakBefore: true,
+          alignment: "center",
+          italicTerms: [],
+          excludeTerms: [],
+          textPatches:
+            txt.includes("BAB V PENUTUP")
+              ? [{ find: "PROYEK.", replace: "PROYEK!" }]
+              : [],
+        })),
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+    const fixedSisBlob = await autoFixDocx(sisFile, sisRule, {
+      mode: "ai",
+      autoCorrectStructure: true,
+      aiAnalysis: maliciousAi,
+    });
+    const fixedSisDoc = parser.parseFromString(
+      await (await JSZip.loadAsync(await fixedSisBlob.arrayBuffer())).file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixedSisParas = directChildren(fixedSisDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    for (const checkText of [
+      "BAB 5 PENUTUP BERISI",
+      "Bab 2 menjelaskan",
+      "LAMPIRAN 1: Dokumen Pendukung Ke-1",
+      "LAMPIRAN 3: Dokumen Pendukung Ke-3",
+      "LAMPIRAN 9: Dokumen Pendukung Ke-9",
+    ]) {
+      const pEl = fixedSisParas.find((p) => getParaText(p).includes(checkText));
+      assert.ok(pEl, `Expected paragraph '${checkText}' in output`);
+      const pPr = directChild(pEl, "pPr");
+      const pStyle = attrW(directChild(pPr, "pStyle"), "val") ?? "";
+      assert.notEqual(pStyle, "Heading1", `'${checkText}' must NEVER get Heading1 even under AI override`);
+      assert.equal(Boolean(pPr && directChild(pPr, "pageBreakBefore")), false, `'${checkText}' must NEVER get pageBreakBefore`);
+    }
+    const realAppOut = fixedSisParas.find((p) =>
+      getParaText(p).toUpperCase().includes("LAMPIRAN 1: SURAT KETERANGAN")
+    );
+    assert.ok(realAppOut, "Expected actual appendix paragraph after break in output");
+    assert.equal(
+      attrW(directChild(directChild(realAppOut, "pPr"), "pStyle"), "val"),
+      "Heading1",
+      "Actual appendix after break must receive Heading1"
+    );
+
+    // 30b. Full Template Extraction + Faithful Application + Mode Murni Strict Guard
+    const tplZip = new JSZip();
+    tplZip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`
+    );
+    tplZip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    tplZip.file(
+      "word/_rels/document.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`
+    );
+    tplZip.file(
+      "word/header1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="${W_NS}"><w:p><w:r><w:t>TEMPLATE ASLI HEADER</w:t></w:r></w:p></w:hdr>`
+    );
+    tplZip.file(
+      "word/footer1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="${W_NS}"><w:p><w:r><w:t>TEMPLATE ASLI FOOTER</w:t></w:r></w:p></w:ftr>`
+    );
+    tplZip.file(
+      "word/numbering.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="${W_NS}"><w:abstractNum w:abstractNumId="10"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="BAB %1"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="11"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="10"><w:abstractNumId w:val="10"/></w:num><w:num w:numId="11"><w:abstractNumId w:val="11"/></w:num></w:numbering>`
+    );
+    // Normal=12pt, line=2.0 (480), after=0; H1 after=48pt (960) w/ numId=10 (decimal BAB %1); H2 before=16pt (320) after=0; ListParagraph line=1.5 (360) after=4pt (80); Caption inherits Normal size (12pt), bold=0, before=3pt (60) after=6pt (120) line=1.15 (276)
+    tplZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:jc w:val="both"/><w:ind w:firstLine="709"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr><w:spacing w:before="0" w:after="960"/><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="320" w:after="0"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="80"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="60" w:after="120" w:line="276" w:lineRule="auto"/><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b w:val="0"/></w:rPr></w:style></w:styles>`
+    );
+    const tplBodyP = (txt) =>
+      `<w:p><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:jc w:val="both"/><w:ind w:firstLine="709"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>${txt}</w:t></w:r></w:p>`;
+    const tplDocXml = [
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>`,
+      // Trailing/Front instruction section with PETUNJUK PENGGUNAAN TEMPLATE using tiny 9pt & 1.0x spacing -> MUST BE SKIPPED!
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>PETUNJUK PENGGUNAAN TEMPLATE</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="200"/><w:ind w:firstLine="283"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="18"/></w:rPr><w:t>Gunakan ukuran kertas A4 dan jangan ubah margin template ini sebelum mengisi bab skripsi.</w:t></w:r></w:p>`,
+      // Section 1: Cover (no pgNumType!)
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>LAPORAN KERJA PRAKTIK SISTEM</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Disusun Oleh Budi Santoso</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>UNIVERSITAS TEKNOLOGI 2025</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268" w:header="1417" w:footer="850"/></w:sectPr></w:pPr></w:p>`,
+      // Section 2: Front Matter (lowerRoman start="1", LEMBAR PENGESAHAN signature table 12pt)
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>`,
+      `<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Menyetujui,</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Mengetahui,</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Dosen Pembimbing</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Penyelia Lapangan</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+      `<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId4"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268" w:header="1417" w:footer="850"/><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr></w:p>`,
+      // Section 3: Main Body (BAB 1 arabic, header/footer 2.5cm/1.5cm, 10pt data table, 1.5x list, Caption 12pt non-bold)
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:spacing w:after="960"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:spacing w:before="320" w:after="0"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="24"/></w:rPr><w:t>1.1 Latar Belakang</w:t></w:r></w:p>`,
+      tplBodyP("Penelitian ini mengembangkan arsitektur integrasi aplikasi akademik berbasis web modern secara sistematis pada perguruan tinggi."),
+      tplBodyP("Evaluasi berkelanjutan diterapkan pada setiap lapisan modul backend serta antarmuka pengguna untuk menjamin kehandalan layanan."),
+      `<w:p><w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr><w:spacing w:line="360" w:lineRule="auto" w:after="80"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Komponen pertama mencakup validasi berkas masukan.</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>Tabel 1 Spesifikasi Layanan Sistem</w:t></w:r></w:p>`,
+      `<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>Kode</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>Layanan</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>SVC-1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>Autentikasi Token</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+      `<w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268" w:header="1417" w:footer="850"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr>`,
+      `</w:body></w:document>`,
+    ].join("");
+    tplZip.file("word/document.xml", tplDocXml);
+    const tplFile = new File([await tplZip.generateAsync({ type: "nodebuffer" })], "Template_Kampus_Full.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    const extracted = await extractRuleFromTemplate(tplFile);
+    const er = extracted.rule;
+    assert.equal(er.autoCorrectStructure, false, "Mode Murni must default to autoCorrectStructure=false");
+    assert.equal(er.fontFamily, "Times New Roman", "PETUNJUK PENGGUNAAN TEMPLATE (Calibri 9pt) must be skipped");
+    assert.equal(er.fontSizePt, 12, "Body font size must be 12pt (ignoring 9pt instruction page)");
+    assert.equal(er.lineSpacing, 2, "Body lineSpacing must be 2.0 (ignoring 1.0x instruction page)");
+    assert.equal(er.spaceAfterPt, 0, "Body spaceAfterPt must be 0");
+    assert.deepEqual(er.headerFooterCm, { header: 2.5, footer: 1.5 }, "headerFooterCm must extract 2.5cm / 1.5cm");
+    assert.equal(er.headings.chapterNumbering, "arabic", "Heading1 decimal BAB %1 + BAB 1 must extract arabic chapterNumbering");
+    assert.equal(er.headings.h1AfterPt, 48, "H1 spaceAfter must extract 48pt");
+    assert.equal(er.headings.h2BeforePt, 16, "H2 spaceBefore must extract 16pt");
+    assert.equal(er.list?.lineSpacing, 1.5, "List lineSpacing must extract 1.5");
+    assert.equal(er.list?.spaceAfterPt, 4, "List spaceAfterPt must extract 4pt");
+    assert.equal(er.pageNumbering?.frontMatterStart, 1, "Section 2 lowerRoman start=1 with unnumbered Cover must extract frontMatterStart=1");
+    assert.equal(er.caption?.fontSizePt, 12, "Caption inheriting Normal size must extract 12pt (not 10pt)");
+    assert.equal(er.caption?.bold, false, "Non-bold Caption must extract bold=false");
+    assert.equal(er.caption?.spaceBeforePt, 3, "Caption spaceBeforePt must extract 3pt");
+    assert.equal(er.caption?.spaceAfterPt, 6, "Caption spaceAfterPt must extract 6pt");
+    assert.equal(er.caption?.lineSpacing, 1.15, "Caption lineSpacing must extract 1.15");
+    assert.equal(er.table?.fontSizePt, 10, "Signature table (12pt) must be excluded from data table font voting (10pt)");
+
+    // Build a dirty user report with Cover, LEMBAR PENGESAHAN signature table, Roman BAB I, messy H2/list/caption & typo
+    const targetZip = new JSZip();
+    targetZip.file("[Content_Types].xml", await tplZip.file("[Content_Types].xml").async("text"));
+    targetZip.file("_rels/.rels", await tplZip.file("_rels/.rels").async("text"));
+    targetZip.file("word/_rels/document.xml.rels", await tplZip.file("word/_rels/document.xml.rels").async("text"));
+    targetZip.file("word/header1.xml", await tplZip.file("word/header1.xml").async("text"));
+    targetZip.file("word/footer1.xml", await tplZip.file("word/footer1.xml").async("text"));
+    targetZip.file("word/numbering.xml", await tplZip.file("word/numbering.xml").async("text"));
+    targetZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    targetZip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>`,
+        `<w:p><w:r><w:t>LAPORAN KERJA PRAKTIK</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>UNIVERSITAS TEKNOLOGI 2025</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr></w:p>`,
+        `<w:p><w:r><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>`,
+        `<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Menyetujui,</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Dosen Pembimbing</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+        `<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId4"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I PENDAHULUAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Sistem memanfaatkan metodee validasi dan pipeline modular secara real-time di dalam sistem.</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr></w:pPr><w:r><w:t>Poin evaluasi antarmuka pengguna.</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Gambar 1 Arsitektur Modular Sistem</w:t></w:r></w:p>`,
+        `<w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const dirtyTargetFile = new File([await targetZip.generateAsync({ type: "nodebuffer" })], "dirty-target.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // Mode Murni + AI Mode must keep structure strictly locked (even if autoCorrectStructure: true is passed alongside rule.autoCorrectStructure === false!)
+    let strictGuardStats = null;
+    const strictGuardAi = {
+      source: "ai",
+      documentLanguage: "id",
+      modelUsed: "gemini-3.7-flash",
+      batchesCompleted: 1,
+      batchesTotal: 1,
+      detectedProperNouns: [],
+      documentMap: null,
+      paragraphDecisions: [
+        {
+          index: 7,
+          role: "body",
+          italicTerms: ["pipeline", "real-time"],
+          excludeTerms: [],
+          textPatches: [{ find: "metodee", replace: "metode" }],
+        },
+      ],
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+    const strictAiBlob = await autoFixDocx(dirtyTargetFile, er, {
+      mode: "ai",
+      autoCorrectStructure: true,
+      aiAnalysis: strictGuardAi,
+      onStats: (s) => {
+        strictGuardStats = s;
+      },
+    });
+    assert.equal(
+      strictGuardStats?.appliedStructureCount ?? -1,
+      0,
+      `Mode Murni strict rule (autoCorrectStructure=false) in AI Mode must keep structure count = 0; got ${JSON.stringify(strictGuardStats)}`
+    );
+    assert.ok(
+      (strictGuardStats?.typoFixedCount ?? 0) >= 1 && (strictGuardStats?.appliedItalicCount ?? 0) >= 2,
+      `Mode Murni strict rule in AI Mode must still fix typos + italics; got ${JSON.stringify(strictGuardStats)}`
+    );
+    const strictOutZip = await JSZip.loadAsync(await strictAiBlob.arrayBuffer());
+    assert.ok(
+      (await strictOutZip.file("word/header1.xml").async("text")).includes("TEMPLATE ASLI HEADER"),
+      "Mode Murni must leave template header1.xml intact even with AI mode active"
+    );
+
+    // Auto-Correct ON against extracted rule must faithfully apply ALL extracted template properties
+    const fullAutoRule = { ...er, autoCorrectStructure: true };
+    const autoAppliedBlob = await autoFixDocx(dirtyTargetFile, fullAutoRule, {
+      autoCorrectStructure: true,
+    });
+    const outAutoZip = await JSZip.loadAsync(await autoAppliedBlob.arrayBuffer());
+    const outAutoDoc = parser.parseFromString(await outAutoZip.file("word/document.xml").async("text"), "application/xml");
+    const outAutoStyles = parser.parseFromString(await outAutoZip.file("word/styles.xml").async("text"), "application/xml");
+    const outParas = directChildren(outAutoDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+
+    const h1Applied = outParas.find((p) => getParaText(p).includes("PENDAHULUAN"));
+    assert.ok(getParaText(h1Applied).includes("BAB 1 PENDAHULUAN"), `chapterNumbering=arabic must convert/keep BAB 1; got '${getParaText(h1Applied)}'`);
+    assert.equal(attrW(directChild(directChild(h1Applied, "pPr"), "spacing"), "after"), "960", "H1 spacing w:after=960 (48pt) must not be zeroed");
+
+    const h2Applied = outParas.find((p) => getParaText(p).includes("1.1 Latar Belakang"));
+    assert.equal(attrW(directChild(directChild(h2Applied, "pPr"), "spacing"), "before"), "320", "H2 spacing w:before=320 (16pt) must not be zeroed");
+
+    const listApplied = outParas.find((p) => getParaText(p).includes("Poin evaluasi antarmuka"));
+    const listSp = directChild(directChild(listApplied, "pPr"), "spacing");
+    assert.equal(attrW(listSp, "line"), "360", "List line spacing must use extracted 1.5x (360)");
+    assert.equal(attrW(listSp, "after"), "80", "List spaceAfter must use extracted 4pt (80)");
+
+    const capApplied = outParas.find((p) => getParaText(p).includes("Gambar 1 Arsitektur Modular Sistem"));
+    const capPPr = directChild(capApplied, "pPr");
+    assert.equal(attrW(directChild(capPPr, "pStyle"), "val"), "Caption", "Caption must receive pStyle='Caption'");
+    const capSp = directChild(capPPr, "spacing");
+    assert.equal(attrW(capSp, "before"), "60", "Caption before spacing must honor 3pt (60)");
+    assert.equal(attrW(capSp, "after"), "120", "Caption after spacing must honor 6pt (120)");
+    assert.equal(attrW(capSp, "line"), "276", "Caption line spacing must honor 1.15x (276)");
+    const capR0Pr = directChild(directChildren(capApplied, "r")[0], "rPr");
+    assert.equal(attrW(directChild(capR0Pr, "sz"), "val"), "24", "Caption font size must honor 12pt (24)");
+    assert.equal(attrW(directChild(capR0Pr, "b"), "val"), "0", "Caption bold=false must set w:b val='0'");
+
+    const outSectPrs = Array.from(outAutoDoc.getElementsByTagNameNS(W_NS, "sectPr"));
+    assert.equal(directChild(outSectPrs[0], "pgNumType"), null, "frontMatterStart=1 must NOT add pgNumType on Cover Section 1");
+    assert.equal(attrW(directChild(outSectPrs[1], "pgNumType"), "start"), "1", "frontMatterStart=1 must set Section 2 pgNumType start='1'");
+    const lastMar = directChild(outSectPrs[outSectPrs.length - 1], "pgMar");
+    assert.equal(attrW(lastMar, "header"), "1417", "Section header margin must use extracted 2.5cm (1417)");
+    assert.equal(attrW(lastMar, "footer"), "850", "Section footer margin must use extracted 1.5cm (850)");
+
+    const outTbls = directChildren(outAutoDoc.getElementsByTagNameNS(W_NS, "body")[0], "tbl");
+    const sigTblP = outTbls[0].getElementsByTagNameNS(W_NS, "p")[0];
+    assert.equal(attrW(directChild(directChild(sigTblP, "pPr"), "spacing"), "line"), "360", "Signature table under LEMBAR PENGESAHAN must preserve 1.5x (360) spacing");
+    assert.equal(attrW(directChild(directChild(directChildren(sigTblP, "r")[0], "rPr"), "sz"), "val"), "24", "Signature table must preserve body 12pt (24)");
+
+    const listStyleNode = Array.from(outAutoStyles.getElementsByTagNameNS(W_NS, "style")).find((s) => attrW(s, "styleId") === "ListParagraph");
+    assert.equal(attrW(directChild(directChild(listStyleNode, "pPr"), "spacing"), "line"), "360", "ListParagraph style must sync to 1.5x (360)");
+
+    const finalAuditExtracted = await auditDocx(
+      new File([await autoAppliedBlob.arrayBuffer()], "extracted-applied.docx", {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      }),
+      fullAutoRule
+    );
+    assert.equal(
+      finalAuditExtracted.score,
+      100,
+      `Re-audit after extracted template application must pass at 100%; issues: ${JSON.stringify(finalAuditExtracted.issues)}`
+    );
   }
 }
 

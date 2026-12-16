@@ -19,6 +19,7 @@ import {
   isParagraphBold,
   resolveStyleProp,
 } from "./ooxml";
+import { DAFTAR_LAMPIRAN_ITEM_RE, isBabProseOutlineText } from "./docx/sharedHelpers";
 
 export type BlockRole =
   | "cover"
@@ -840,6 +841,48 @@ function findCoverEndIndex(
   return 0;
 }
 
+function isDaftarLampiranIndexContinuation(
+  bodyChildren: Element[],
+  currIdx: number,
+  currTxt: string,
+  hasPageBreak: boolean,
+  precededBySectionBreak: boolean
+): boolean {
+  if (hasPageBreak || precededBySectionBreak || !DAFTAR_LAMPIRAN_ITEM_RE.test(currTxt)) {
+    return false;
+  }
+  for (let j = currIdx + 1; j < bodyChildren.length; j++) {
+    const nextEl = bodyChildren[j];
+    if (nextEl.localName === "tbl") {
+      return false;
+    }
+    if (nextEl.localName !== "p") continue;
+    const npPr = findDirectChild(nextEl, "pPr");
+    const nextHasSect = Boolean(npPr && findDirectChild(npPr, "sectPr"));
+    const nextHasPb =
+      hasExplicitPageBreak(nextEl) ||
+      Boolean(npPr && findDirectChild(npPr, "pageBreakBefore"));
+    const nextTxt = getParagraphText(nextEl).trim();
+    if (!nextTxt) {
+      if (hasParagraphDrawing(nextEl) || hasParagraphMath(nextEl)) return false;
+      if (nextHasSect || nextHasPb) return true;
+      continue;
+    }
+    if (nextHasSect || nextHasPb) return true;
+    if (DAFTAR_LAMPIRAN_ITEM_RE.test(nextTxt)) return true;
+    if (
+      TOC_HEADING_RE.test(nextTxt) ||
+      BIB_HEADING_RE.test(nextTxt) ||
+      FRONT_MATTER_H1_RE.test(nextTxt) ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(nextTxt)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function classifyDocumentBlocks(
   bodyChildren: Element[],
   rule: FormatRule,
@@ -869,6 +912,7 @@ export function classifyDocumentBlocks(
   let inFrontMatter = false;
   let inApprovalPage = false;
   let inSistematikaBlock = false;
+  let inDaftarLampiranBlock = false;
   let inTocBlock = false;
   let inMainBody = false;
   let inAbstractBlock = false;
@@ -922,6 +966,7 @@ export function classifyDocumentBlocks(
       prevWasCode = false;
       inPaperHeader = false;
       inSistematikaBlock = false;
+      inDaftarLampiranBlock = false;
       continue;
     }
 
@@ -1006,6 +1051,7 @@ export function classifyDocumentBlocks(
         push("protected-empty");
       } else if (hasDrawing) {
         protectedEmptyStreak = 0;
+        inDaftarLampiranBlock = false;
         push("media");
       } else if (
         hasSect ||
@@ -1017,6 +1063,7 @@ export function classifyDocumentBlocks(
           protectedEmptyStreak = 0;
           inTocBlock = false;
           inSistematikaBlock = false;
+          inDaftarLampiranBlock = false;
           if (hasSect) inApprovalPage = false;
         } else {
           protectedEmptyStreak++;
@@ -1107,6 +1154,7 @@ export function classifyDocumentBlocks(
     const customNumberedHeadingLvl =
       !inApprovalPage &&
       !isCode &&
+      !isBabProseOutlineText(txt) &&
       numInfo !== null &&
       !isBulletNum
         ? getCustomNumberedHeadingLevel(
@@ -1118,6 +1166,25 @@ export function classifyDocumentBlocks(
             numberingMap
           )
         : 0;
+
+    if (inDaftarLampiranBlock) {
+      if (
+        isDaftarLampiranIndexContinuation(
+          bodyChildren,
+          i,
+          txt,
+          hasPageBreak,
+          precededBySectionBreak
+        )
+      ) {
+        push(hasEffectiveNumPr ? "list" : "toc-entry");
+        inPaperHeader = false;
+        prevWasBabOnly = false;
+        prevWasLeadIn = false;
+        continue;
+      }
+      inDaftarLampiranBlock = false;
+    }
     // Paper header (untuk artikel/paper/MLA tanpa cover terpisah)
     if (inPaperHeader) {
       if (INLINE_ABSTRACT_RE.test(txt)) {
@@ -1342,13 +1409,16 @@ export function classifyDocumentBlocks(
 
     // Bullet simbolik atau list bawaan Word (<w:numPr> / ListParagraph) tidak boleh dianggap Body atau Heading palsu
     const isBulletSymbol = /^([•●○▪▫]\s*\S|[-–—*]\s+\S)/.test(txt);
+    const isBabProse = isBabProseOutlineText(txt);
     const isLongSentenceForNumPr =
       txt.length > 130 ||
+      isBabProse ||
       (/[.!?]$/.test(txt) && txt.split(/\s+/).length > 10 && !KNOWN_H1_RE.test(txt));
     const looksLikeGenuineNumberedHeading =
       customNumberedHeadingLvl > 0 ||
       (!isBulletSymbol &&
         !isBulletNum &&
+        !isBabProse &&
         (KNOWN_H1_RE.test(txt) ||
           ROMAN_H1_RE.test(txt) ||
           H2_TEXT_RE.test(txt) ||
@@ -1411,30 +1481,38 @@ export function classifyDocumentBlocks(
       /^(?:Pada\s+bab|Bab\s+(?:ini|pertama|kedua|ketiga|keempat|kelima|keenam|\d+|[IVXLCDM]+)|Berisi|Menguraikan|Menjelaskan)\b/i.test(
         nextNonEmptyTxt
       );
-    const isStandaloneBabOrChapterTitle =
-      BAB_ONLY_RE.test(txt) ||
-      TOP_LEVEL_ONLY_H1_RE.test(txt) ||
-      (nextNonEmptyTxt.length > 0 &&
-        nextNonEmptyTxt.length <= 65 &&
-        nextNonEmptyTxt === nextNonEmptyTxt.toUpperCase() &&
-        /[A-Z]{3,}/.test(nextNonEmptyTxt));
-    const isSistematikaOutline =
+    const isBabOutlineInSistematika =
+      inSistematikaBlock &&
       explicitLvl !== 1 &&
       !hasPageBreak &&
-      !TOC_HEADING_RE.test(txt) &&
-      !BIB_HEADING_RE.test(txt) &&
-      !H2_TEXT_RE.test(txt) &&
-      !H3_TEXT_RE.test(txt) &&
-      !H4_TEXT_RE.test(txt) &&
-      !isStandaloneBabOrChapterTitle &&
-      ((inSistematikaBlock &&
+      /^BAB\s+(?:\d+|[IVXLCDM]+)\b/i.test(txt) &&
+      looksLikeOutlineNextProse &&
+      !BAB_ONLY_RE.test(txt);
+    const isStandaloneBabOrChapterTitle =
+      !isBabProse &&
+      !isBabOutlineInSistematika &&
+      (BAB_ONLY_RE.test(txt) ||
+        (TOP_LEVEL_ONLY_H1_RE.test(txt) && !/\.\s*$/.test(txt)) ||
+        (nextNonEmptyTxt.length > 0 &&
+          nextNonEmptyTxt.length <= 65 &&
+          nextNonEmptyTxt === nextNonEmptyTxt.toUpperCase() &&
+          /[A-Z]{3,}/.test(nextNonEmptyTxt)));
+    const isSistematikaOutline =
+      isBabProse ||
+      isBabOutlineInSistematika ||
+      (explicitLvl !== 1 &&
+        !hasPageBreak &&
+        !TOC_HEADING_RE.test(txt) &&
+        !BIB_HEADING_RE.test(txt) &&
+        !H2_TEXT_RE.test(txt) &&
+        !H3_TEXT_RE.test(txt) &&
+        !H4_TEXT_RE.test(txt) &&
+        !isStandaloneBabOrChapterTitle &&
+        seenFirstBodyOrHeading &&
         /^BAB\s+(?:\d+|[IVXLCDM]+)\b/i.test(txt) &&
-        looksLikeOutlineNextProse) ||
-        (seenFirstBodyOrHeading &&
-          /^BAB\s+(?:\d+|[IVXLCDM]+)\b/i.test(txt) &&
-          /^Bab\s+(?:ini|pertama|kedua|ketiga|keempat|kelima|keenam|\d+|[IVXLCDM]+)\b/i.test(
-            nextNonEmptyTxt
-          )));
+        /^Bab\s+(?:ini|pertama|kedua|ketiga|keempat|kelima|keenam|\d+|[IVXLCDM]+)\b/i.test(
+          nextNonEmptyTxt
+        ));
 
     const isLongSentence =
       txt.length > 130 ||
@@ -1511,6 +1589,7 @@ export function classifyDocumentBlocks(
         inFrontMatter = false;
       }
       inTocBlock = TOC_HEADING_RE.test(txt);
+      inDaftarLampiranBlock = /^DAFTAR\s+LAMPIRAN\b/i.test(txt);
       inBibliography = BIB_HEADING_RE.test(txt);
       inFrontMatter = FRONT_MATTER_H1_RE.test(txt);
       inApprovalPage = APPROVAL_H1_RE.test(txt);
@@ -1538,6 +1617,7 @@ export function classifyDocumentBlocks(
 
     if (hLvl === 2 || hLvl === 3 || hLvl === 4 || hLvl === 5) {
       inSistematikaBlock = /sistematika\s+penulisan/i.test(txt);
+      inDaftarLampiranBlock = false;
       seenFirstBodyOrHeading = true;
       prevWasLeadIn = false;
       push(`h${hLvl}` as BlockRole);

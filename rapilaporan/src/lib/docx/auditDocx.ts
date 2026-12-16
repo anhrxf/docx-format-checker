@@ -427,7 +427,13 @@ export async function auditDocx(
       resolveStyleProp(styleCtx, blk.pStyleVal, "lineSpacing") ??
       styleCtx.defaultLineSpacing;
 
-    if (blk.role === "body" || (!isStrictTemplateMode && blk.role === "list")) {
+    const listSpacingDiffersFromBody =
+      rule.list?.lineSpacing !== undefined &&
+      Math.abs(rule.list.lineSpacing - rule.lineSpacing) > 0.05;
+    if (
+      blk.role === "body" ||
+      (!isStrictTemplateMode && blk.role === "list" && !listSpacingDiffersFromBody)
+    ) {
       spCounts.set(effSpacing, (spCounts.get(effSpacing) ?? 0) + 1);
     }
 

@@ -7,6 +7,7 @@ import type {
 } from "@/types/format";
 import { classifyDocumentBlocks, TEMPLATE_NOTE_RE, TEMPLATE_PLACEHOLDER_RE } from "./docxClassifier";
 import { auditDocx, getBodyChildren, getEffectiveRunProps } from "./docxEngine";
+import { isSignatureOrApprovalTable } from "./docx/sharedHelpers";
 import { extractDocxPaginationPlan } from "./docxPagination";
 import { isIndonesianText } from "./foreignDetector";
 import {
@@ -35,6 +36,7 @@ interface SectionSpec {
   paperLabel: string;
   isLandscape: boolean;
   marginsCm: { top: number; bottom: number; left: number; right: number };
+  headerFooterCm?: { header?: number; footer?: number };
   columns: 1 | 2;
   columnGapCm: number;
   charWeight: number;
@@ -167,6 +169,23 @@ function parseSectPrProps(
   const bottom = roundCmFromTwip(Number(getWAttr(pgMar, "bottom") ?? 1440));
   const left = roundCmFromTwip(Number(getWAttr(pgMar, "left") ?? 1440));
   const right = roundCmFromTwip(Number(getWAttr(pgMar, "right") ?? 1440));
+  const headerRaw = getWAttr(pgMar, "header");
+  const footerRaw = getWAttr(pgMar, "footer");
+  const headerCm =
+    headerRaw !== null && Number.isFinite(Number(headerRaw))
+      ? roundCmFromTwip(Number(headerRaw))
+      : undefined;
+  const footerCm =
+    footerRaw !== null && Number.isFinite(Number(footerRaw))
+      ? roundCmFromTwip(Number(footerRaw))
+      : undefined;
+  const headerFooterCm =
+    headerCm !== undefined || footerCm !== undefined
+      ? {
+          ...(headerCm !== undefined ? { header: headerCm } : {}),
+          ...(footerCm !== undefined ? { footer: footerCm } : {}),
+        }
+      : undefined;
 
   const cols = findDirectChild(sectPr, "cols");
   const colCountRaw = Number(getWAttr(cols, "num") ?? 1);
@@ -181,6 +200,7 @@ function parseSectPrProps(
     paperLabel: paperInfo.label,
     isLandscape,
     marginsCm: { top, bottom, left, right },
+    ...(headerFooterCm ? { headerFooterCm } : {}),
     columns,
     columnGapCm,
     charWeight,
@@ -202,6 +222,7 @@ function getEffectiveParagraphProps(
   jc: string;
   jcExplicit: boolean;
   lineSpacing: number;
+  spaceBeforePt: number;
   spaceAfterPt: number;
   firstLineCm: number;
   leftIndTwip: number;
@@ -223,6 +244,15 @@ function getEffectiveParagraphProps(
     computedLine !== undefined
       ? snapLineSpacing(computedLine)
       : (resolveStyleProp(styleCtx, pStyleVal, "lineSpacing") ?? styleCtx.defaultLineSpacing);
+
+  const beforeRaw = getWAttr(spacing, "before");
+  const beforeAuto = getWAttr(spacing, "beforeAutospacing");
+  let spaceBeforePt = resolveStyleProp(styleCtx, pStyleVal, "spaceBeforePt") ?? 0;
+  if (beforeRaw !== null && Number.isFinite(Number(beforeRaw))) {
+    spaceBeforePt = Math.round((Number(beforeRaw) / 20) * 10) / 10;
+  } else if (beforeAuto === "1" || beforeAuto === "true") {
+    spaceBeforePt = 8;
+  }
 
   const afterRaw = getWAttr(spacing, "after");
   const afterAuto = getWAttr(spacing, "afterAutospacing");
@@ -267,6 +297,7 @@ function getEffectiveParagraphProps(
     jc,
     jcExplicit,
     lineSpacing,
+    spaceBeforePt,
     spaceAfterPt,
     firstLineCm,
     leftIndTwip,
@@ -274,6 +305,91 @@ function getEffectiveParagraphProps(
     pageBreakBefore,
     pPrRPr,
   };
+}
+
+function detectChapterNumbering(
+  stylesDoc: Document | null,
+  numberingDoc: Document | null,
+  h1Blocks: Array<{ text: string }>
+): "arabic" | "roman" | undefined {
+  let numArabicVotes = 0;
+  let numRomanVotes = 0;
+
+  if (numberingDoc) {
+    const abstractByNumId = new Map<string, string>();
+    for (const numEl of Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "num"))) {
+      const nId = getWAttr(numEl, "numId");
+      const absRef = findDirectChild(numEl, "abstractNumId");
+      const aId = getWAttr(absRef, "val");
+      if (nId && aId) abstractByNumId.set(nId, aId);
+    }
+
+    const lvlsByAbstract = new Map<
+      string,
+      Array<{ ilvl: string; numFmt: string; lvlText: string }>
+    >();
+    for (const absEl of Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum"))) {
+      const aId = getWAttr(absEl, "abstractNumId");
+      if (!aId) continue;
+      const lvls: Array<{ ilvl: string; numFmt: string; lvlText: string }> = [];
+      for (const lvlEl of findDirectChildren(absEl, "lvl")) {
+        const ilvl = getWAttr(lvlEl, "ilvl") ?? "0";
+        const numFmt = getWAttr(findDirectChild(lvlEl, "numFmt"), "val") ?? "";
+        const lvlText = getWAttr(findDirectChild(lvlEl, "lvlText"), "val") ?? "";
+        lvls.push({ ilvl, numFmt, lvlText });
+      }
+      lvlsByAbstract.set(aId, lvls);
+    }
+
+    let h1NumId: string | null = null;
+    let h1Ilvl = "0";
+    if (stylesDoc) {
+      for (const st of Array.from(stylesDoc.getElementsByTagNameNS(W_NS, "style"))) {
+        if ((getWAttr(st, "styleId") ?? "").toLowerCase() === "heading1") {
+          const pPr = findDirectChild(st, "pPr");
+          const numPr = pPr ? findDirectChild(pPr, "numPr") : null;
+          if (numPr) {
+            h1NumId = getWAttr(findDirectChild(numPr, "numId"), "val");
+            h1Ilvl = getWAttr(findDirectChild(numPr, "ilvl"), "val") ?? "0";
+          }
+          break;
+        }
+      }
+    }
+
+    if (h1NumId && h1NumId !== "0") {
+      const aId = abstractByNumId.get(h1NumId);
+      const lvl = aId ? lvlsByAbstract.get(aId)?.find((l) => l.ilvl === h1Ilvl) : undefined;
+      if (lvl && /\b(?:BAB|CHAPTER|BAGIAN)\b/i.test(lvl.lvlText)) {
+        if (lvl.numFmt === "decimal") numArabicVotes += 3;
+        else if (lvl.numFmt === "upperRoman" || lvl.numFmt === "lowerRoman") numRomanVotes += 3;
+      }
+    }
+
+    if (numArabicVotes === 0 && numRomanVotes === 0) {
+      for (const lvls of lvlsByAbstract.values()) {
+        for (const lvl of lvls) {
+          if (/\b(?:BAB|CHAPTER|BAGIAN)\s+%\d/i.test(lvl.lvlText)) {
+            if (lvl.numFmt === "decimal") numArabicVotes++;
+            else if (lvl.numFmt === "upperRoman" || lvl.numFmt === "lowerRoman") numRomanVotes++;
+          }
+        }
+      }
+    }
+  }
+
+  for (const blk of h1Blocks) {
+    const t = blk.text.trim();
+    if (/^(?:BAB|CHAPTER|BAGIAN)\s+\d+\b/i.test(t)) {
+      numArabicVotes += 2;
+    } else if (/^(?:BAB|CHAPTER|BAGIAN)\s+[IVXLCDM]+\b/i.test(t)) {
+      numRomanVotes += 2;
+    }
+  }
+
+  if (numArabicVotes > numRomanVotes) return "arabic";
+  if (numRomanVotes > numArabicVotes) return "roman";
+  return undefined;
 }
 
 function measureParagraphTextMetrics(
@@ -544,6 +660,7 @@ export async function extractRuleFromTemplate(
     left: chosenMarginSection?.marginsCm.left ?? 4,
     right: chosenMarginSection?.marginsCm.right ?? 3,
   };
+  const headerFooterCm = chosenMarginSection?.headerFooterCm;
 
   if ((marginSignatureMode.distinctValues.length ?? 0) > 1) {
     addCorrectionUnique(corrections, seenFields, {
@@ -643,7 +760,7 @@ export async function extractRuleFromTemplate(
   const subsequentBodyIndentValues: number[] = [];
   const continuationIndentPositiveVotes: Array<{ value: number; weight: number }> = [];
   const META_INSTRUCTION_H1_RE =
-    /^(?:KETENTUAN\s+PENULISAN|CATATAN\s+PENTING|PETUNJUK\s+(?:PENGISIAN|PENULISAN)|ATURAN\s+PENULISAN)\b/i;
+    /^(?:KETENTUAN\s+PENULISAN|CATATAN\s+PENTING|PETUNJUK\s+(?:PENGISIAN|PENULISAN|PENGGUNAAN(?:\s+TEMPLATE)?)|ATURAN\s+PENULISAN)\b/i;
   const contentBlocks: typeof blocks = [];
   let skippingMetaZone = false;
   for (const blk of blocks) {
@@ -654,6 +771,12 @@ export async function extractRuleFromTemplate(
       }
       skippingMetaZone = false;
     } else if (skippingMetaZone) {
+      continue;
+    } else if (
+      (blk.role === "h2" || blk.role === "toc-heading") &&
+      META_INSTRUCTION_H1_RE.test(blk.text)
+    ) {
+      skippingMetaZone = true;
       continue;
     }
     contentBlocks.push(blk);
@@ -1150,6 +1273,130 @@ export async function extractRuleFromTemplate(
   const indentBodyUnderSubheadings =
     indentSubheadings && subBodyIndentMode.value === 1;
 
+  // Heading spacing (H1..H3) and chapter numbering style
+  const h1BeforeVotes: Array<{ value: number; weight: number }> = [];
+  const h1AfterVotes: Array<{ value: number; weight: number }> = [];
+  const BAB_ONLY_LINE_RE = /^(?:BAB|CHAPTER|BAGIAN)\s+(?:\d+|[IVXLCDM]+)\s*$/i;
+  const h1ContentForSpacing = h1Blocks.filter(
+    (b) =>
+      !FRONT_MATTER_BOILERPLATE_HEADING_RE.test(b.text.trim()) &&
+      !/^DAFTAR\s+(?:ISI|TABEL|GAMBAR|RUMUS|LAMPIRAN)\b/i.test(b.text.trim())
+  );
+  const h1SpacingPool =
+    h1ContentForSpacing.length > 0 ? h1ContentForSpacing : h1Blocks;
+  const hasNonSplitH1 = h1SpacingPool.some((b) => !BAB_ONLY_LINE_RE.test(b.text.trim()));
+  for (let i = 0; i < h1SpacingPool.length; i++) {
+    const blk = h1SpacingPool[i];
+    const pProps = getEffectiveParagraphProps(blk.el, blk.pStyleVal, styleCtx);
+    const pPr = findDirectChild(blk.el, "pPr");
+    const spEl = pPr ? findDirectChild(pPr, "spacing") : null;
+    const hasExplicitOrStyledBefore =
+      getWAttr(spEl, "before") !== null ||
+      resolveStyleProp(styleCtx, blk.pStyleVal, "spaceBeforePt") !== undefined;
+    const w = Math.max(1, blk.text.length);
+    if ((!blk.precededBySectionBreak && !pProps.pageBreakBefore) || hasExplicitOrStyledBefore) {
+      h1BeforeVotes.push({ value: pProps.spaceBeforePt, weight: w });
+    }
+    const isSplitBabMarker =
+      hasNonSplitH1 &&
+      BAB_ONLY_LINE_RE.test(blk.text.trim()) &&
+      i + 1 < h1SpacingPool.length &&
+      blocks.indexOf(h1SpacingPool[i + 1]) - blocks.indexOf(blk) <= 2;
+    if (!isSplitBabMarker) {
+      h1AfterVotes.push({ value: pProps.spaceAfterPt, weight: w });
+    }
+  }
+  const collectSpacingVotes = (
+    hBlocks: typeof blocks
+  ): { before?: number; after?: number } => {
+    const bv: Array<{ value: number; weight: number }> = [];
+    const av: Array<{ value: number; weight: number }> = [];
+    for (const blk of hBlocks) {
+      const pProps = getEffectiveParagraphProps(blk.el, blk.pStyleVal, styleCtx);
+      const w = Math.max(1, blk.text.length);
+      bv.push({ value: pProps.spaceBeforePt, weight: w });
+      av.push({ value: pProps.spaceAfterPt, weight: w });
+    }
+    return {
+      before: weightedMode(bv).value,
+      after: weightedMode(av).value,
+    };
+  };
+  const getDirectStyleSpacingPt = (
+    styleId: string
+  ): { before?: number; after?: number } => {
+    if (!stylesDoc) return {};
+    for (const st of Array.from(stylesDoc.getElementsByTagNameNS(W_NS, "style"))) {
+      if ((getWAttr(st, "styleId") ?? "").toLowerCase() === styleId.toLowerCase()) {
+        const pPr = findDirectChild(st, "pPr");
+        const sp = pPr ? findDirectChild(pPr, "spacing") : null;
+        if (!sp) return {};
+        const b = getWAttr(sp, "before");
+        const a = getWAttr(sp, "after");
+        return {
+          before: b !== null && Number.isFinite(Number(b)) ? Math.round((Number(b) / 20) * 10) / 10 : undefined,
+          after: a !== null && Number.isFinite(Number(a)) ? Math.round((Number(a) / 20) * 10) / 10 : undefined,
+        };
+      }
+    }
+    return {};
+  };
+  const h1StyleSp = getDirectStyleSpacingPt("Heading1");
+  const h2StyleSp = getDirectStyleSpacingPt("Heading2");
+  const h3StyleSp = getDirectStyleSpacingPt("Heading3");
+  const h2SpVotes = collectSpacingVotes(h2Blocks);
+  const h3SpVotes = collectSpacingVotes(h3Blocks);
+  const h1BeforePt =
+    h1StyleSp.before ??
+    weightedMode(h1BeforeVotes).value ??
+    resolveStyleProp(styleCtx, "Heading1", "spaceBeforePt");
+  const h1AfterPt =
+    weightedMode(h1AfterVotes).value ??
+    h1StyleSp.after ??
+    resolveStyleProp(styleCtx, "Heading1", "spaceAfterPt");
+  const h2BeforePt =
+    h2StyleSp.before ??
+    h2SpVotes.before ??
+    resolveStyleProp(styleCtx, "Heading2", "spaceBeforePt");
+  const h2AfterPt =
+    h2SpVotes.after ??
+    h2StyleSp.after ??
+    resolveStyleProp(styleCtx, "Heading2", "spaceAfterPt");
+  const h3BeforePt =
+    h3StyleSp.before ??
+    h3SpVotes.before ??
+    resolveStyleProp(styleCtx, "Heading3", "spaceBeforePt");
+  const h3AfterPt =
+    h3SpVotes.after ??
+    h3StyleSp.after ??
+    resolveStyleProp(styleCtx, "Heading3", "spaceAfterPt");
+  const chapterNumbering = detectChapterNumbering(stylesDoc, numberingDoc, h1Blocks);
+
+  // List spacing and spaceAfter (skipping meta instructions)
+  const listBlocks = contentBlocks.filter((b) => b.role === "list");
+  const listSpacingVotes: Array<{ value: number; weight: number }> = [];
+  const listAfterVotes: Array<{ value: number; weight: number }> = [];
+  for (const lb of listBlocks) {
+    const pProps = getEffectiveParagraphProps(lb.el, lb.pStyleVal, styleCtx);
+    const w = Math.max(1, lb.text.length);
+    listSpacingVotes.push({ value: pProps.lineSpacing, weight: w });
+    listAfterVotes.push({ value: pProps.spaceAfterPt, weight: w });
+  }
+  const styleListLine = resolveStyleProp(styleCtx, "ListParagraph", "lineSpacing");
+  const styleListAfter = resolveStyleProp(styleCtx, "ListParagraph", "spaceAfterPt");
+  const listLineSpacing =
+    weightedMode(listSpacingVotes).value ??
+    (styleListLine !== undefined ? snapLineSpacing(styleListLine) : undefined);
+  const listSpaceAfterPt =
+    weightedMode(listAfterVotes).value ?? styleListAfter;
+  const extractedListRule =
+    listLineSpacing !== undefined || listSpaceAfterPt !== undefined
+      ? {
+          ...(listLineSpacing !== undefined ? { lineSpacing: listLineSpacing } : {}),
+          ...(listSpaceAfterPt !== undefined ? { spaceAfterPt: listSpaceAfterPt } : {}),
+        }
+      : undefined;
+
   // 5. Bibliography properties
   const bibBlocks = blocks.filter(
     (b) =>
@@ -1183,8 +1430,18 @@ export async function extractRuleFromTemplate(
       Boolean(prev && hasExplicitPageBreak(prev.el));
   }
 
-  // 6. Table header shading, border style & font size (skip cover tables & meta instructions)
-  const tableBlocks = contentBlocks.filter((b) => b.role === "table");
+  // 6. Table header shading, border style & font size (skip cover, signature/approval & meta tables)
+  const tableBlocks: typeof contentBlocks = [];
+  let activeTableHeading = "";
+  for (const blk of contentBlocks) {
+    if (blk.role === "h1" || blk.role === "h2" || blk.role === "toc-heading") {
+      activeTableHeading = blk.text;
+    } else if (blk.role === "table") {
+      if (!isSignatureOrApprovalTable(blk.el, activeTableHeading)) {
+        tableBlocks.push(blk);
+      }
+    }
+  }
   const headerFillVotes: Array<{ value: string; weight: number }> = [];
   const tableSizeVotes: Array<{ value: number; weight: number }> = [];
   let apaHorizBorderTables = 0;
@@ -1271,18 +1528,46 @@ export async function extractRuleFromTemplate(
     (!justifyBody &&
       blocks.some((c) => c.role === "caption" && /^(?:Table|Figure)\s+\d+\s*$/i.test(c.text)));
 
-  // 7. Caption font size
-  const captionBlocks = blocks.filter((b) => b.role === "caption");
+  // 7. Caption properties (fontSizePt, bold, spaceBeforePt, spaceAfterPt, lineSpacing)
+  const captionBlocks = contentBlocks.filter((b) => b.role === "caption");
   const capSizeVotes: Array<{ value: number; weight: number }> = [];
+  const capBoldVotes: Array<{ value: number; weight: number }> = [];
+  const capBeforeVotes: Array<{ value: number; weight: number }> = [];
+  const capAfterVotes: Array<{ value: number; weight: number }> = [];
+  const capSpacingVotes: Array<{ value: number; weight: number }> = [];
   for (const cap of captionBlocks) {
     const pProps = getEffectiveParagraphProps(cap.el, cap.pStyleVal, styleCtx);
     const metrics = measureParagraphTextMetrics(cap.el, cap.pStyleVal, styleCtx, pProps.pPrRPr, true);
+    const w = Math.max(1, cap.text.length);
     if (metrics.dominantSizePt) {
-      capSizeVotes.push({ value: metrics.dominantSizePt, weight: Math.max(1, cap.text.length) });
+      capSizeVotes.push({ value: metrics.dominantSizePt, weight: w });
     }
+    const styleBold = resolveStyleProp(styleCtx, cap.pStyleVal, "bold") === true;
+    capBoldVotes.push({ value: isParagraphBold(cap.el, styleBold) ? 1 : 0, weight: w });
+    capBeforeVotes.push({ value: pProps.spaceBeforePt, weight: w });
+    capAfterVotes.push({ value: pProps.spaceAfterPt, weight: w });
+    capSpacingVotes.push({ value: pProps.lineSpacing, weight: w });
   }
+  const styleCapSizePt = resolveStyleProp(styleCtx, "Caption", "sizePt");
+  const styleCapBold = resolveStyleProp(styleCtx, "Caption", "bold");
+  const styleCapBefore = resolveStyleProp(styleCtx, "Caption", "spaceBeforePt");
+  const styleCapAfter = resolveStyleProp(styleCtx, "Caption", "spaceAfterPt");
+  const styleCapSpacing = resolveStyleProp(styleCtx, "Caption", "lineSpacing");
+
   const captionFontSizePt =
-    weightedMode(capSizeVotes).value ?? (fontSizePt >= 12 ? 10 : Math.max(9, fontSizePt - 1));
+    weightedMode(capSizeVotes).value ?? styleCapSizePt ?? fontSizePt;
+  const capBoldMode = weightedMode(capBoldVotes).value;
+  const captionBold =
+    capBoldMode !== undefined
+      ? capBoldMode === 1
+      : styleCapBold !== undefined
+        ? styleCapBold
+        : undefined;
+  const captionSpaceBeforePt = weightedMode(capBeforeVotes).value ?? styleCapBefore;
+  const captionSpaceAfterPt = weightedMode(capAfterVotes).value ?? styleCapAfter;
+  const captionLineSpacing =
+    weightedMode(capSpacingVotes).value ??
+    (styleCapSpacing !== undefined ? snapLineSpacing(styleCapSpacing) : undefined);
 
   // Build final FormatRule mirroring template
   const cleanName = normalizeCleanTemplateName(file.name);
@@ -1325,6 +1610,18 @@ export async function extractRuleFromTemplate(
       Boolean(s.defaultHeader?.hasPageField) &&
       !s.defaultFooter?.hasPageField
   );
+  const nonCoverRomanSec = paginationPlan.sections.find(
+    (s, idx) =>
+      (hasCoverPage ? idx > 0 : idx >= 0) &&
+      (s.pgNumFmt === "lowerRoman" || s.pgNumFmt === "upperRoman")
+  );
+  const frontMatterStart: number | undefined = hasRomanFrontMatter
+    ? nonCoverRomanSec?.pgNumStart != null
+      ? nonCoverRomanSec.pgNumStart
+      : hasCoverPage && firstSec && !firstSec.pgNumFmt && !firstSec.pgNumStart
+        ? 1
+        : undefined
+    : undefined;
   const extractedPageNumbering: FormatRule["pageNumbering"] | undefined =
     hasRomanFrontMatter && hasDecimalBody
       ? {
@@ -1334,6 +1631,7 @@ export async function extractRuleFromTemplate(
             : "bottom-center",
           suppressCover: hasCoverPage,
           frontMatterRoman: true,
+          ...(frontMatterStart !== undefined ? { frontMatterStart } : {}),
           restartBodyAtOne: true,
         }
       : hasClassicChapterSplit
@@ -1342,6 +1640,7 @@ export async function extractRuleFromTemplate(
             position: "chapter-bottom-else-top-right",
             suppressCover: hasCoverPage,
             frontMatterRoman: hasRomanFrontMatter,
+            ...(frontMatterStart !== undefined ? { frontMatterStart } : {}),
             restartBodyAtOne: true,
           }
         : hasHeaderPageNum && !hasFooterPageNum
@@ -1376,6 +1675,7 @@ export async function extractRuleFromTemplate(
     columns,
     ...(columnGapCm !== undefined ? { columnGapCm } : {}),
     marginsCm,
+    ...(headerFooterCm ? { headerFooterCm } : {}),
     fontFamily,
     fontSizePt,
     lineSpacing,
@@ -1399,9 +1699,17 @@ export async function extractRuleFromTemplate(
       ...(h3Italic ? { h3Italic: true } : {}),
       h1PageBreak,
       ...(h1Color ? { h1Color } : {}),
+      ...(h1BeforePt !== undefined ? { h1BeforePt } : {}),
+      ...(h1AfterPt !== undefined ? { h1AfterPt } : {}),
+      ...(h2BeforePt !== undefined ? { h2BeforePt } : {}),
+      ...(h2AfterPt !== undefined ? { h2AfterPt } : {}),
+      ...(h3BeforePt !== undefined ? { h3BeforePt } : {}),
+      ...(h3AfterPt !== undefined ? { h3AfterPt } : {}),
+      ...(chapterNumbering ? { chapterNumbering } : {}),
       indentSubheadings,
       indentBodyUnderSubheadings,
     },
+    ...(extractedListRule ? { list: extractedListRule } : {}),
     bibliography: {
       fontSizePt: weightedMode(bibSizeVotes).value ?? fontSizePt,
       lineSpacing: weightedMode(bibSpacingVotes).value ?? Math.min(lineSpacing, 1.5),
@@ -1416,6 +1724,10 @@ export async function extractRuleFromTemplate(
     },
     caption: {
       fontSizePt: captionFontSizePt,
+      ...(captionBold !== undefined ? { bold: captionBold } : {}),
+      ...(captionSpaceBeforePt !== undefined ? { spaceBeforePt: captionSpaceBeforePt } : {}),
+      ...(captionSpaceAfterPt !== undefined ? { spaceAfterPt: captionSpaceAfterPt } : {}),
+      ...(captionLineSpacing !== undefined ? { lineSpacing: captionLineSpacing } : {}),
     },
     toleranceCm: 0.25,
     autoCorrectStructure: autoCorrect,

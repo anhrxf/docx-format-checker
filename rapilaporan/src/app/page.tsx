@@ -727,10 +727,7 @@ export default function HomePage() {
     try {
       const isTemplateRule = Boolean(ruleSourceTab === "template" && templateAnalysis);
       const baseAutoCorrect = isTemplateRule
-        ? {
-            autoCorrectStructure:
-              processingMode === "ai" ? true : autoCorrectTemplate,
-          }
+        ? { autoCorrectStructure: autoCorrectTemplate }
         : {};
 
       let resultBlob: Blob;

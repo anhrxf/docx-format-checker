@@ -123,6 +123,35 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     raw.headings.h4Pt !== undefined
       ? readFiniteInRange(raw.headings.h4Pt, 8, 24, false) ?? undefined
       : undefined;
+  const h1BeforePt =
+    raw.headings.h1BeforePt !== undefined
+      ? readFiniteInRange(raw.headings.h1BeforePt, 0, 120, false) ?? undefined
+      : undefined;
+  const h1AfterPt =
+    raw.headings.h1AfterPt !== undefined
+      ? readFiniteInRange(raw.headings.h1AfterPt, 0, 120, false) ?? undefined
+      : undefined;
+  const h2BeforePt =
+    raw.headings.h2BeforePt !== undefined
+      ? readFiniteInRange(raw.headings.h2BeforePt, 0, 120, false) ?? undefined
+      : undefined;
+  const h2AfterPt =
+    raw.headings.h2AfterPt !== undefined
+      ? readFiniteInRange(raw.headings.h2AfterPt, 0, 120, false) ?? undefined
+      : undefined;
+  const h3BeforePt =
+    raw.headings.h3BeforePt !== undefined
+      ? readFiniteInRange(raw.headings.h3BeforePt, 0, 120, false) ?? undefined
+      : undefined;
+  const h3AfterPt =
+    raw.headings.h3AfterPt !== undefined
+      ? readFiniteInRange(raw.headings.h3AfterPt, 0, 120, false) ?? undefined
+      : undefined;
+  const chapterNumbering =
+    raw.headings.chapterNumbering === "arabic" ||
+    raw.headings.chapterNumbering === "roman"
+      ? raw.headings.chapterNumbering
+      : undefined;
   const h1Color = sanitizeHexColor(raw.headings.h1Color);
 
   const headings: FormatRule["headings"] = {
@@ -130,6 +159,13 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     h2Pt,
     h3Pt,
     ...(h4Pt !== undefined ? { h4Pt } : {}),
+    ...(h1BeforePt !== undefined ? { h1BeforePt } : {}),
+    ...(h1AfterPt !== undefined ? { h1AfterPt } : {}),
+    ...(h2BeforePt !== undefined ? { h2BeforePt } : {}),
+    ...(h2AfterPt !== undefined ? { h2AfterPt } : {}),
+    ...(h3BeforePt !== undefined ? { h3BeforePt } : {}),
+    ...(h3AfterPt !== undefined ? { h3AfterPt } : {}),
+    ...(chapterNumbering ? { chapterNumbering } : {}),
     h1Center: raw.headings.h1Center,
     ...(typeof raw.headings.h3Italic === "boolean"
       ? { h3Italic: raw.headings.h3Italic }
@@ -215,14 +251,76 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     };
   }
 
+  let headerFooterCm: FormatRule["headerFooterCm"] | undefined;
+  if (isPlainRecord(raw.headerFooterCm)) {
+    const hdr =
+      raw.headerFooterCm.header !== undefined
+        ? readFiniteInRange(raw.headerFooterCm.header, 0.2, 6, false) ?? undefined
+        : undefined;
+    const ftr =
+      raw.headerFooterCm.footer !== undefined
+        ? readFiniteInRange(raw.headerFooterCm.footer, 0.2, 6, false) ?? undefined
+        : undefined;
+    if (hdr !== undefined || ftr !== undefined) {
+      headerFooterCm = {
+        ...(hdr !== undefined ? { header: hdr } : {}),
+        ...(ftr !== undefined ? { footer: ftr } : {}),
+      };
+    }
+  }
+
+  let list: FormatRule["list"] | undefined;
+  if (isPlainRecord(raw.list)) {
+    const listLine =
+      raw.list.lineSpacing !== undefined
+        ? readFiniteInRange(raw.list.lineSpacing, 1.0, 3.0, false) ?? undefined
+        : undefined;
+    const listAfter =
+      raw.list.spaceAfterPt !== undefined
+        ? readFiniteInRange(raw.list.spaceAfterPt, 0, 36, false) ?? undefined
+        : undefined;
+    if (listLine !== undefined || listAfter !== undefined) {
+      list = {
+        ...(listLine !== undefined ? { lineSpacing: listLine } : {}),
+        ...(listAfter !== undefined ? { spaceAfterPt: listAfter } : {}),
+      };
+    }
+  }
+
   let caption: FormatRule["caption"] | undefined;
   if (isPlainRecord(raw.caption)) {
     const capSize =
       raw.caption.fontSizePt !== undefined
         ? readFiniteInRange(raw.caption.fontSizePt, 7, 16, false) ?? undefined
         : undefined;
-    if (capSize !== undefined) {
-      caption = { fontSizePt: capSize };
+    const capBefore =
+      raw.caption.spaceBeforePt !== undefined
+        ? readFiniteInRange(raw.caption.spaceBeforePt, 0, 36, false) ?? undefined
+        : undefined;
+    const capAfter =
+      raw.caption.spaceAfterPt !== undefined
+        ? readFiniteInRange(raw.caption.spaceAfterPt, 0, 36, false) ?? undefined
+        : undefined;
+    const capLine =
+      raw.caption.lineSpacing !== undefined
+        ? readFiniteInRange(raw.caption.lineSpacing, 1.0, 3.0, false) ?? undefined
+        : undefined;
+    const capBold =
+      typeof raw.caption.bold === "boolean" ? raw.caption.bold : undefined;
+    if (
+      capSize !== undefined ||
+      capBefore !== undefined ||
+      capAfter !== undefined ||
+      capLine !== undefined ||
+      capBold !== undefined
+    ) {
+      caption = {
+        ...(capSize !== undefined ? { fontSizePt: capSize } : {}),
+        ...(capBold !== undefined ? { bold: capBold } : {}),
+        ...(capBefore !== undefined ? { spaceBeforePt: capBefore } : {}),
+        ...(capAfter !== undefined ? { spaceAfterPt: capAfter } : {}),
+        ...(capLine !== undefined ? { lineSpacing: capLine } : {}),
+      };
     }
   }
 
@@ -249,6 +347,11 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
         ? raw.pageNumbering.position
         : undefined;
     if (mode && position) {
+      const frontMatterStart =
+        raw.pageNumbering.frontMatterStart !== undefined
+          ? readFiniteInRange(raw.pageNumbering.frontMatterStart, 1, 20, false) ??
+            undefined
+          : undefined;
       pageNumbering = {
         mode,
         position,
@@ -257,6 +360,9 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
           : {}),
         ...(typeof raw.pageNumbering.frontMatterRoman === "boolean"
           ? { frontMatterRoman: raw.pageNumbering.frontMatterRoman }
+          : {}),
+        ...(frontMatterStart !== undefined
+          ? { frontMatterStart: Math.round(frontMatterStart) }
           : {}),
         ...(typeof raw.pageNumbering.restartBodyAtOne === "boolean"
           ? { restartBodyAtOne: raw.pageNumbering.restartBodyAtOne }
@@ -293,6 +399,7 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     columns,
     ...(columnGapCm !== undefined ? { columnGapCm } : {}),
     marginsCm: { top, bottom, left, right },
+    ...(headerFooterCm ? { headerFooterCm } : {}),
     fontFamily,
     fontSizePt,
     lineSpacing,
@@ -312,6 +419,7 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
       ? { captionStyle: raw.captionStyle }
       : {}),
     headings,
+    ...(list ? { list } : {}),
     ...(bibliography ? { bibliography } : {}),
     ...(table ? { table } : {}),
     ...(caption ? { caption } : {}),
@@ -351,12 +459,14 @@ function stripTransientFieldsForShare(rule: FormatRule): Record<string, unknown>
   };
   if (rule.customPaperTwip) payload.customPaperTwip = rule.customPaperTwip;
   if (rule.columnGapCm !== undefined) payload.columnGapCm = rule.columnGapCm;
+  if (rule.headerFooterCm) payload.headerFooterCm = rule.headerFooterCm;
   if (rule.abstractNoIndent !== undefined) payload.abstractNoIndent = rule.abstractNoIndent;
   if (rule.noFirstLineIndentAfterHeading !== undefined) {
     payload.noFirstLineIndentAfterHeading = rule.noFirstLineIndentAfterHeading;
   }
   if (rule.hasCoverPage !== undefined) payload.hasCoverPage = rule.hasCoverPage;
   if (rule.captionStyle) payload.captionStyle = rule.captionStyle;
+  if (rule.list) payload.list = rule.list;
   if (rule.bibliography) payload.bibliography = rule.bibliography;
   if (rule.table) payload.table = rule.table;
   if (rule.caption) payload.caption = rule.caption;

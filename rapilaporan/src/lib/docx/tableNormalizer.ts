@@ -5,6 +5,7 @@ import {
   computeTocLeftTwip,
   hasApaTableBorders,
   isDarkHexFill,
+  isSignatureOrApprovalTable,
   getTableTargetWidthTwip,
   fitInlineImagesToWidth,
 } from "./sharedHelpers";
@@ -365,10 +366,13 @@ export function normalizeCoverTable(
   tbl: Element,
   rule: FormatRule,
   preserveLayoutStyle = false,
-  isTocTable = false
+  isTocTable = false,
+  contextHeadingText?: string
 ): void {
   const font = rule.fontFamily;
   const bodyHalfPt = Math.round(rule.fontSizePt * 2);
+  const isSignatureTbl =
+    !isTocTable && isSignatureOrApprovalTable(tbl, contextHeadingText);
   const hPad = 60;
   const hPadTotal = hPad * 2;
   const printable = getTableTargetWidthTwip(rule);
@@ -528,7 +532,7 @@ export function normalizeCoverTable(
         if (!txt && hasParagraphDrawing(cp)) {
           setAlignment(doc, pPr, "center");
           setIndent(doc, pPr, { left: 0, firstLine: 0 });
-          setSpacing(doc, pPr, 240, 20, 20);
+          setSpacing(doc, pPr, isSignatureTbl ? 360 : 240, 20, 20);
           continue;
         }
 
@@ -538,7 +542,7 @@ export function normalizeCoverTable(
             : 0;
         setIndent(doc, pPr, { left: tocLeft, firstLine: 0 });
         removeDirectChildren(pPr, "tabs");
-        setSpacing(doc, pPr, 240, 20, 20);
+        setSpacing(doc, pPr, isSignatureTbl ? 360 : 240, 20, 20);
         const existingJc = getWAttr(findDirectChild(pPr, "jc"), "val");
         const isCenteredCoverCell = /^\d{1,2}\.?$/.test(txt) || txt === ":";
         const isTocPageNumCell =
@@ -574,7 +578,8 @@ export function normalizeTable(
   tbl: Element,
   rule: FormatRule,
   sectionPrintableTwip?: number,
-  isTocTable = false
+  isTocTable = false,
+  contextHeadingText?: string
 ): void {
   const font = rule.fontFamily;
   const isTwoColumn = rule.columns === 2;
@@ -583,8 +588,10 @@ export function normalizeTable(
   let rows = findDirectChildren(tbl, "tr");
   if (rows.length === 0) return;
 
-  const isKeyValue = isKeyValueFormTable(rows);
-  const hasHeader = !isKeyValue && isTableHeaderRow(rows);
+  const isSignatureTbl =
+    !isTocTable && isSignatureOrApprovalTable(tbl, contextHeadingText);
+  const isKeyValue = !isSignatureTbl && isKeyValueFormTable(rows);
+  const hasHeader = !isSignatureTbl && !isKeyValue && isTableHeaderRow(rows);
   const isApaTable = hasApaTableBorders(rule);
 
   let headerRowCount = hasHeader ? 1 : 0;
@@ -772,10 +779,14 @@ export function normalizeTable(
   // Perbarui <w:tblGrid> sesuai lebar dxaWidths final
   syncTblGridAndRowWidths(doc, tbl, rows, dxaWidths);
 
-  const cellFontHalfPt = Math.round(tableFontPt * 2);
+  const cellFontHalfPt = isSignatureTbl
+    ? Math.round(rule.fontSizePt * 2)
+    : Math.round(tableFontPt * 2);
   const rawHeaderFill = rule.table?.headerFill ?? "EAEAEA";
   const headerFill =
-    isApaTable || rawHeaderFill.toLowerCase() === "none" ? "auto" : rawHeaderFill;
+    isSignatureTbl || isApaTable || rawHeaderFill.toLowerCase() === "none"
+      ? "auto"
+      : rawHeaderFill;
 
   const isCompactTable =
     maxGridCols >= 8 ||
@@ -910,7 +921,8 @@ export function normalizeTable(
           (hasNumPr ||
             CELL_BULLET_START_RE.test(txt) ||
             (cellPs.length >= 2 && isManualListText(txt)));
-        setSpacing(doc, pPr, 240, 20, 20);
+        const existingJc = getWAttr(findDirectChild(pPr, "jc"), "val");
+        setSpacing(doc, pPr, isSignatureTbl ? 360 : 240, 20, 20);
         if (isTocTable && cIdx === 0) {
           setIndent(doc, pPr, {
             left: computeTocLeftTwip(rawTxtBeforeClean, preLeftTwip),
@@ -923,16 +935,18 @@ export function normalizeTable(
         }
 
         const isShortCodeOrMark =
+          !isSignatureTbl &&
           !isKeyValue &&
           !isTocTable &&
           ((gridSpan === 1 && colAllShortCentered[effectiveColIdx]) ||
             (txt.length <= 4 && /^\d+\.?$/.test(txt)));
-        const targetCellJc =
-          isTocTable && cIdx === 0
+        const targetCellJc = isSignatureTbl
+          ? existingJc || "left"
+          : isTocTable && cIdx === 0
             ? "left"
             : isHeader || isShortCodeOrMark
-            ? "center"
-            : "left";
+              ? "center"
+              : "left";
         setAlignment(doc, pPr, targetCellJc);
 
         applyRunFormatting(doc, cp, {
@@ -942,15 +956,16 @@ export function normalizeTable(
             isHeader && isDarkHexFill(headerFill)
               ? "FFFFFF"
               : "000000",
-          bold:
-            isHeader && !isApaTable
+          bold: isSignatureTbl
+            ? undefined
+            : isHeader && !isApaTable
               ? true
               : isKeyLabelCell
-              ? true
-              : isKeyValue && rIdx === 0 && cIdx === 1
-              ? false
-              : undefined,
-          italic: isHeader && !isApaTable ? false : undefined,
+                ? true
+                : isKeyValue && rIdx === 0 && cIdx === 1
+                  ? false
+                  : undefined,
+          italic: isSignatureTbl ? undefined : isHeader && !isApaTable ? false : undefined,
           caps: false,
         });
       }

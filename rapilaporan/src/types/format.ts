@@ -35,6 +35,10 @@ export interface FormatRule {
     left: number;
     right: number;
   };
+  headerFooterCm?: {
+    header?: number;
+    footer?: number;
+  };
   fontFamily: string;
   fontSizePt: number;
   lineSpacing: number;
@@ -48,6 +52,13 @@ export interface FormatRule {
     h2Pt: number;
     h3Pt: number;
     h4Pt?: number;
+    h1BeforePt?: number;
+    h1AfterPt?: number;
+    h2BeforePt?: number;
+    h2AfterPt?: number;
+    h3BeforePt?: number;
+    h3AfterPt?: number;
+    chapterNumbering?: "arabic" | "roman";
     h1Center: boolean;
     h3Italic?: boolean;
     h1Uppercase?: boolean;
@@ -56,6 +67,10 @@ export interface FormatRule {
     h1Color?: string;
     indentSubheadings?: boolean; // H3 menjorok 0.6 cm, H4 menjorok 1.2 cm (non-bold)
     indentBodyUnderSubheadings?: boolean; // isi ikut menjorok di bawah H3/H4 (gaya Skripsi/TA)
+  };
+  list?: {
+    lineSpacing?: number;
+    spaceAfterPt?: number;
   };
   bibliography?: {
     lineSpacing?: number;
@@ -70,12 +85,17 @@ export interface FormatRule {
   };
   caption?: {
     fontSizePt?: number;
+    bold?: boolean;
+    spaceBeforePt?: number;
+    spaceAfterPt?: number;
+    lineSpacing?: number;
   };
   pageNumbering?: {
     mode: "kampus" | "international" | "standard";
     position: "bottom-center" | "top-right" | "chapter-bottom-else-top-right";
     suppressCover?: boolean;
     frontMatterRoman?: boolean;
+    frontMatterStart?: number;
     restartBodyAtOne?: boolean;
   };
   toc?: {

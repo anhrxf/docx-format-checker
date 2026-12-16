@@ -6,9 +6,11 @@ import { findForeignSpans, type HybridForeignOptions, isIndonesianText, isParagr
 import {
   R_NS,
   BIB_HEADING_RE,
+  DAFTAR_LAMPIRAN_ITEM_RE,
   FRONT_MATTER_HEADING_RE,
   getOriginalShortHeadingLevel,
   hasTextboxContent,
+  isBabProseOutlineText,
   isMandatoryChapterBreakHeading,
   isProtectedTopHeadingText,
   hasPrecedingManualOrSectionBreak,
@@ -473,6 +475,33 @@ export const BAB_ROMAN_NUMERALS: ReadonlyArray<[number, string]> = [
   [1, "I"],
 ];
 
+const BAB_ROMAN_VALUE_MAP = new Map<string, number>(
+  BAB_ROMAN_NUMERALS.length
+    ? [
+        ["I", 1],
+        ["II", 2],
+        ["III", 3],
+        ["IV", 4],
+        ["V", 5],
+        ["VI", 6],
+        ["VII", 7],
+        ["VIII", 8],
+        ["IX", 9],
+        ["X", 10],
+        ["XI", 11],
+        ["XII", 12],
+        ["XIII", 13],
+        ["XIV", 14],
+        ["XV", 15],
+        ["XVI", 16],
+        ["XVII", 17],
+        ["XVIII", 18],
+        ["XIX", 19],
+        ["XX", 20],
+      ]
+    : []
+);
+
 export function integerToUpperRoman(num: number): string {
   if (!Number.isInteger(num) || num < 1 || num > 20) return "";
   let remaining = num;
@@ -488,6 +517,9 @@ export function integerToUpperRoman(num: number): string {
 
 export const ARABIC_BAB_REF_RE =
   /\b(bab)([ \u00A0]+)(0?[1-9]|1\d|20)(?!\.\d)\b(?:([ \u00A0]*[-\u2013\u2014][ \u00A0]*)(0?[1-9]|1\d|20)(?!\.\d)\b)?(?![ \u00A0]*[-\u2013\u2014][ \u00A0]*\d)/gi;
+
+export const ROMAN_BAB_REF_RE =
+  /\b([Bb][Aa][Bb])([ \u00A0]+)(XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|XX|IX|VIII|VII|VI|IV|III|II|X|V|I)(?!\.\d|\w)(?:([ \u00A0]*[-\u2013\u2014][ \u00A0]*)(XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|XX|IX|VIII|VII|VI|IV|III|II|X|V|I)(?!\.\d|\w))?/g;
 
 export function isMonospaceOrMathRun(
   r: Element,
@@ -525,8 +557,9 @@ export function isExternalHyperlinkRun(r: Element): boolean {
   return true;
 }
 
-export function normalizeArabicBabToRomanInRuns(
+function replaceBabNumeralsInRuns(
   p: Element,
+  targetNumeral: "roman" | "arabic",
   options?: {
     allowHyperlink?: boolean;
     enforceUppercaseBab?: boolean;
@@ -572,6 +605,12 @@ export function normalizeArabicBabToRomanInRuns(
   }
   flushSegment();
 
+  const refRe = targetNumeral === "roman" ? ARABIC_BAB_REF_RE : ROMAN_BAB_REF_RE;
+  const convertToken = (raw: string): string =>
+    targetNumeral === "roman"
+      ? integerToUpperRoman(Number(raw))
+      : String(BAB_ROMAN_VALUE_MAP.get(raw) ?? "");
+
   let changed = false;
   for (const tNodes of segments) {
     if (tNodes.length === 0) continue;
@@ -579,25 +618,25 @@ export function normalizeArabicBabToRomanInRuns(
     const segText = rawTexts.join("");
     if (!/\bbab\b/i.test(segText)) continue;
 
-    ARABIC_BAB_REF_RE.lastIndex = 0;
+    refRe.lastIndex = 0;
     const replacements: Array<{
       babStart: number;
       babEnd: number;
       d1Start: number;
       d1End: number;
-      roman1: string;
+      out1: string;
       d2Start?: number;
       d2End?: number;
-      roman2?: string;
+      out2?: string;
     }> = [];
 
     let m: RegExpExecArray | null;
-    while ((m = ARABIC_BAB_REF_RE.exec(segText)) !== null) {
+    while ((m = refRe.exec(segText)) !== null) {
       const babWord = m[1];
       const gap = m[2];
       const num1Str = m[3];
-      const roman1 = integerToUpperRoman(Number(num1Str));
-      if (!roman1) continue;
+      const out1 = convertToken(num1Str);
+      if (!out1) continue;
 
       const babStart = m.index;
       const babEnd = babStart + babWord.length;
@@ -607,13 +646,13 @@ export function normalizeArabicBabToRomanInRuns(
       const dashStr = m[4];
       const num2Str = m[5];
       if (dashStr !== undefined && num2Str !== undefined) {
-        const roman2 = integerToUpperRoman(Number(num2Str));
-        if (!roman2) continue;
+        const out2 = convertToken(num2Str);
+        if (!out2) continue;
         const d2Start = d1End + dashStr.length;
         const d2End = d2Start + num2Str.length;
-        replacements.push({ babStart, babEnd, d1Start, d1End, roman1, d2Start, d2End, roman2 });
+        replacements.push({ babStart, babEnd, d1Start, d1End, out1, d2Start, d2End, out2 });
       } else {
-        replacements.push({ babStart, babEnd, d1Start, d1End, roman1 });
+        replacements.push({ babStart, babEnd, d1Start, d1End, out1 });
       }
     }
 
@@ -639,15 +678,15 @@ export function normalizeArabicBabToRomanInRuns(
       }
       if (rep) {
         if (i === rep.d1Start) {
-          outBuffers[slots[i].nodeIdx] += rep.roman1;
+          outBuffers[slots[i].nodeIdx] += rep.out1;
           continue;
         }
         if (i > rep.d1Start && i < rep.d1End) {
           continue;
         }
-        if (rep.d2Start !== undefined && rep.d2End !== undefined && rep.roman2) {
+        if (rep.d2Start !== undefined && rep.d2End !== undefined && rep.out2) {
           if (i === rep.d2Start) {
-            outBuffers[slots[i].nodeIdx] += rep.roman2;
+            outBuffers[slots[i].nodeIdx] += rep.out2;
             continue;
           }
           if (i > rep.d2Start && i < rep.d2End) {
@@ -676,9 +715,32 @@ export function normalizeArabicBabToRomanInRuns(
   return changed;
 }
 
+export function normalizeArabicBabToRomanInRuns(
+  p: Element,
+  options?: {
+    allowHyperlink?: boolean;
+    enforceUppercaseBab?: boolean;
+    styleCtx?: ResolvedStyleContext;
+  }
+): boolean {
+  return replaceBabNumeralsInRuns(p, "roman", options);
+}
+
+export function normalizeRomanBabToArabicInRuns(
+  p: Element,
+  options?: {
+    allowHyperlink?: boolean;
+    enforceUppercaseBab?: boolean;
+    styleCtx?: ResolvedStyleContext;
+  }
+): boolean {
+  return replaceBabNumeralsInRuns(p, "arabic", options);
+}
+
 export function normalizeArabicBabToRomanInTable(
   tbl: Element,
-  styleCtx: ResolvedStyleContext
+  styleCtx: ResolvedStyleContext,
+  targetNumeral: "roman" | "arabic" = "roman"
 ): boolean {
   let changed = false;
   const ps = tbl.getElementsByTagNameNS(W_NS, "p");
@@ -691,7 +753,7 @@ export function normalizeArabicBabToRomanInTable(
       continue;
     }
     if (
-      normalizeArabicBabToRomanInRuns(cp, {
+      replaceBabNumeralsInRuns(cp, targetNumeral, {
         allowHyperlink: true,
         styleCtx,
       })
@@ -798,9 +860,11 @@ export function applyAiBlueprintDirectives(
   origParaIndicesMap: WeakMap<Element, number[]>,
   aiAnalysis: AiDocumentAnalysis,
   aiSpecialRoleMap: WeakMap<Element, AiBlueprintRole>,
-  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>
+  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>,
+  options?: { editorialOnly?: boolean }
 ): number {
   if (aiAnalysis.source !== "ai") return 0;
+  const editorialOnly = Boolean(options?.editorialOnly);
 
   const decisionByIdx = new Map<number, AiParagraphItalicDecision>();
   for (const d of aiAnalysis.paragraphDecisions) {
@@ -815,6 +879,7 @@ export function applyAiBlueprintDirectives(
 
   let headingStructureCount = 0;
   let inBibliographyZone = false;
+  let inDaftarLampiranZone = false;
   const docMap = aiAnalysis.documentMap;
   const chapterIndexSet = new Set(docMap?.chapterIndices ?? []);
   const inOrigRange = (range: [number, number] | null | undefined, indices: number[]) =>
@@ -823,6 +888,10 @@ export function applyAiBlueprintDirectives(
     typeof targetIdx === "number" && indices.includes(targetIdx);
 
   for (const blk of blocks) {
+    if (blk.el.localName === "tbl") {
+      inDaftarLampiranZone = false;
+      continue;
+    }
     if (blk.el.localName !== "p") continue;
 
     const trimmed = blk.text.trim();
@@ -831,6 +900,13 @@ export function applyAiBlueprintDirectives(
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el);
+
+    if (hasProtectedMedia || blk.role === "media" || blk.precededBySectionBreak || blk.hasPageBreak) {
+      inDaftarLampiranZone = false;
+    }
+    if (/^DAFTAR\s+LAMPIRAN\b/i.test(trimmed)) {
+      inDaftarLampiranZone = true;
+    }
 
     if (
       blk.role === "code" ||
@@ -850,6 +926,24 @@ export function applyAiBlueprintDirectives(
     );
     if (dec) aiDecisionByEl.set(blk.el, dec);
 
+    if (inDaftarLampiranZone && !/^DAFTAR\s+LAMPIRAN\b/i.test(trimmed)) {
+      if (
+        DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed) &&
+        (blk.role === "list" || blk.role === "body")
+      ) {
+        if (dec) {
+          if (!editorialOnly) {
+            dec.role = blk.role === "list" ? "list_item" : "toc";
+          }
+          dec.pageBreakBefore = false;
+        }
+        continue;
+      }
+      if (trimmed) {
+        inDaftarLampiranZone = false;
+      }
+    }
+
     if (
       !hasProtectedMedia &&
       trimmed &&
@@ -857,10 +951,12 @@ export function applyAiBlueprintDirectives(
       !dec?.role
     ) {
       aiSpecialRoleMap.set(blk.el, "cover");
-      if (blk.role !== "cover" && blk.role !== "cover-table") {
-        blk.role = "cover";
+      if (!editorialOnly) {
+        if (blk.role !== "cover" && blk.role !== "cover-table") {
+          blk.role = "cover";
+        }
+        headingStructureCount++;
       }
-      headingStructureCount++;
       continue;
     }
 
@@ -876,16 +972,20 @@ export function applyAiBlueprintDirectives(
           trimmed
         )
       ) {
-        blk.role = "toc-heading";
+        if (!editorialOnly) {
+          blk.role = "toc-heading";
+          headingStructureCount++;
+        }
         aiSpecialRoleMap.set(blk.el, "front_matter_title");
-        headingStructureCount++;
       } else if (
         blk.role !== "toc" &&
         !/^TOC\d*$/i.test(blk.pStyleVal)
       ) {
         aiSpecialRoleMap.set(blk.el, "toc");
-        blk.role = "toc";
-        headingStructureCount++;
+        if (!editorialOnly) {
+          blk.role = "toc";
+          headingStructureCount++;
+        }
       }
       continue;
     }
@@ -931,7 +1031,7 @@ export function applyAiBlueprintDirectives(
     // Di dalam zona Daftar Pustaka (strictly setelah heading DAFTAR PUSTAKA dan sebelum LAMPIRAN/BIOGRAFI),
     // JANGAN pernah mempromosikan sub-label atau item ber-style Reference ke Heading1.
     if (inBibliographyZone && !isBibHeadingParagraph) {
-      if (blk.role !== "bibliography") {
+      if (!editorialOnly && blk.role !== "bibliography") {
         blk.role = "bibliography";
       }
       continue;
@@ -957,10 +1057,13 @@ export function applyAiBlueprintDirectives(
       isDocMapBab1 ||
       (inDocMapFrontMatter && FRONT_MATTER_HEADING_RE.test(trimmed));
 
+    const isBabProse = isBabProseOutlineText(trimmed);
+
     if (
-      (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
-      origApplyHeadingLevel > 0 ||
-      hasDocMapHeadingSignal
+      !isBabProse &&
+      ((isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
+        origApplyHeadingLevel > 0 ||
+        hasDocMapHeadingSignal)
     ) {
       const targetRole: BlockRole =
         isProtectedTopHeadingText(trimmed) ||
@@ -976,15 +1079,17 @@ export function applyAiBlueprintDirectives(
           : origApplyHeadingLevel === 2
             ? "h2"
             : "h3";
-      if (blk.role !== targetRole) {
-        blk.role = targetRole;
-        headingStructureCount++;
-      } else if (
-        (dec?.role && dec.role !== "body" && dec.role !== "skip") ||
-        hasDocMapHeadingSignal ||
-        origApplyHeadingLevel > 0
-      ) {
-        headingStructureCount++;
+      if (!editorialOnly) {
+        if (blk.role !== targetRole) {
+          blk.role = targetRole;
+          headingStructureCount++;
+        } else if (
+          (dec?.role && dec.role !== "body" && dec.role !== "skip") ||
+          hasDocMapHeadingSignal ||
+          origApplyHeadingLevel > 0
+        ) {
+          headingStructureCount++;
+        }
       }
       if (
         targetRole === "h1" &&
@@ -1020,7 +1125,7 @@ export function applyAiBlueprintDirectives(
       if (dec.role === "cover" || dec.role === "toc" || dec.role === "code") {
         if (trimmed.length <= 140 && (!hasListNumPr || dec.role === "code")) {
           aiSpecialRoleMap.set(blk.el, dec.role);
-          headingStructureCount++;
+          if (!editorialOnly) headingStructureCount++;
         }
         continue;
       }
@@ -1036,6 +1141,15 @@ export function applyAiBlueprintDirectives(
         dec.role === "heading3" ||
         dec.role === "heading4" ||
         dec.role === "front_matter_title";
+
+      const isBlockedHeadingPromotion =
+        isHeadingTarget &&
+        (isBabProse || (inDaftarLampiranZone && DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed)));
+      if (isBlockedHeadingPromotion) {
+        dec.pageBreakBefore = false;
+        dec.role = hasListNumPr || blk.role === "list" ? "list_item" : "body";
+        continue;
+      }
 
       const isSafeHeadingLen =
         !isHeadingTarget ||
@@ -1053,27 +1167,31 @@ export function applyAiBlueprintDirectives(
           aiSpecialRoleMap.set(blk.el, dec.role);
         }
 
-        if (mapped !== prevRole || aiSpecialRoleMap.has(blk.el)) {
-          blk.role = mapped;
-          blk.text = trimmed;
-          headingStructureCount++;
-        } else if (
-          dec.role !== "body" ||
-          (dec.alignment && dec.alignment !== "keep")
-        ) {
-          headingStructureCount++;
+        if (!editorialOnly) {
+          if (mapped !== prevRole || aiSpecialRoleMap.has(blk.el)) {
+            blk.role = mapped;
+            blk.text = trimmed;
+            headingStructureCount++;
+          } else if (
+            dec.role !== "body" ||
+            (dec.alignment && dec.alignment !== "keep")
+          ) {
+            headingStructureCount++;
+          }
         }
       }
       continue;
     }
 
     // Dukungan kompatibilitas mundur untuk roleSuggestions
-    if (origIndices.length === 1 && !hasListNumPr) {
+    if (!editorialOnly && origIndices.length === 1 && !hasListNumPr) {
       const suggestion = suggestionByIdx.get(origIndices[0]);
       if (
         suggestion &&
         AI_MUTABLE_SOURCE_ROLES.has(blk.role) &&
         !AI_ROLE_PROTECTED_TEXT_RE.test(trimmed) &&
+        !isBabProse &&
+        !(inDaftarLampiranZone && DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed)) &&
         !((suggestion.suggestedRole === "h1" ||
           suggestion.suggestedRole === "h2" ||
           suggestion.suggestedRole === "h3") &&
@@ -1154,9 +1272,11 @@ export function verifyAndConstrainAiBlueprint(
   aiAnalysis: AiDocumentAnalysis,
   rule: FormatRule,
   aiSpecialRoleMap: WeakMap<Element, AiBlueprintRole>,
-  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>
+  aiDecisionByEl: WeakMap<Element, AiParagraphItalicDecision>,
+  options?: { editorialOnly?: boolean }
 ): void {
   if (aiAnalysis.source !== "ai") return;
+  const editorialOnly = Boolean(options?.editorialOnly);
 
   const emptyRemovedSet = new Set<Element>();
   const docMap = aiAnalysis.documentMap;
@@ -1169,13 +1289,23 @@ export function verifyAndConstrainAiBlueprint(
   );
   let inCompactSheet = false;
   let inBibliographyZone = false;
+  let inDaftarLampiranZone = false;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
+    if (blk.el.localName === "tbl") {
+      inDaftarLampiranZone = false;
+      continue;
+    }
     if (blk.el.localName !== "p") continue;
 
     const trimmed = blk.text.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      if (blk.precededBySectionBreak || blk.hasPageBreak) {
+        inDaftarLampiranZone = false;
+      }
+      continue;
+    }
 
     const origIndices = origParaIndicesMap.get(blk.el) ?? [];
     const aiDec = aiDecisionByEl.get(blk.el);
@@ -1183,6 +1313,55 @@ export function verifyAndConstrainAiBlueprint(
       hasParagraphDrawing(blk.el) ||
       hasParagraphMath(blk.el) ||
       hasTextboxContent(blk.el);
+    if (hasProtectedMedia || blk.role === "media" || blk.precededBySectionBreak || blk.hasPageBreak) {
+      inDaftarLampiranZone = false;
+    }
+    if (/^DAFTAR\s+LAMPIRAN\b/i.test(trimmed)) {
+      inDaftarLampiranZone = true;
+    } else if (inDaftarLampiranZone) {
+      const isIndexLampiranItem =
+        DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed) &&
+        (blk.role === "list" || blk.role === "toc-entry" || blk.role === "body");
+      if (isIndexLampiranItem) {
+        if (aiDec) {
+          aiDec.pageBreakBefore = false;
+          if (
+            aiDec.role === "heading1" ||
+            aiDec.role === "heading2" ||
+            aiDec.role === "heading3" ||
+            aiDec.role === "front_matter_title"
+          ) {
+            aiDec.role = blk.role === "list" ? "list_item" : "toc";
+            delete aiDec.alignment;
+          }
+        }
+        continue;
+      }
+      inDaftarLampiranZone = false;
+    }
+
+    const isBabProse = isBabProseOutlineText(trimmed);
+    if (isBabProse) {
+      if (!editorialOnly && (blk.role === "h1" || blk.role === "h2" || blk.role === "h3")) {
+        blk.role =
+          getActiveNumPrInfo(findDirectChild(blk.el, "pPr")) !== null ? "list" : "body";
+      }
+      if (aiSpecialRoleMap.get(blk.el) === "front_matter_title") {
+        aiSpecialRoleMap.delete(blk.el);
+      }
+      if (aiDec) {
+        aiDec.pageBreakBefore = false;
+        if (
+          aiDec.role === "heading1" ||
+          aiDec.role === "heading2" ||
+          aiDec.role === "heading3" ||
+          aiDec.role === "front_matter_title"
+        ) {
+          aiDec.role = blk.role === "list" ? "list_item" : "body";
+          delete aiDec.alignment;
+        }
+      }
+    }
 
     const isImmutableCodeEqOrTocEntry =
       blk.role === "code" ||
@@ -1192,7 +1371,7 @@ export function verifyAndConstrainAiBlueprint(
       hasParagraphMath(blk.el) ||
       /^TOC\d*$/i.test(blk.pStyleVal);
     if (isImmutableCodeEqOrTocEntry) {
-      if (blk.role === "body" && isStandaloneCodeOrSqlText(trimmed)) {
+      if (!editorialOnly && blk.role === "body" && isStandaloneCodeOrSqlText(trimmed)) {
         blk.role = "code";
       }
       const curSpecial = aiSpecialRoleMap.get(blk.el);
@@ -1200,10 +1379,12 @@ export function verifyAndConstrainAiBlueprint(
         aiSpecialRoleMap.delete(blk.el);
       }
       if (aiDec) {
-        delete aiDec.role;
-        aiDec.pageBreakBefore = false;
-        delete aiDec.alignment;
-        delete aiDec.numberingFix;
+        if (!editorialOnly) {
+          delete aiDec.role;
+          aiDec.pageBreakBefore = false;
+          delete aiDec.alignment;
+          delete aiDec.numberingFix;
+        }
         aiDec.textPatches = [];
         aiDec.italicTerms = [];
         aiDec.excludeTerms = [];
@@ -1317,14 +1498,25 @@ export function verifyAndConstrainAiBlueprint(
 
     if (inBibZone) {
       inBibliographyZone = true;
-      if (!/^Catatan\s*:/i.test(trimmed)) {
-        blk.role = "bibliography";
+      if (!editorialOnly) {
+        if (!/^Catatan\s*:/i.test(trimmed)) {
+          blk.role = "bibliography";
+        }
+        aiSpecialRoleMap.delete(blk.el);
+        if (aiDec) {
+          aiDec.role = "bibliography";
+          aiDec.pageBreakBefore = false;
+          aiDec.alignment = "left";
+        }
+      } else {
+        aiSpecialRoleMap.set(blk.el, "bibliography");
       }
-      aiSpecialRoleMap.delete(blk.el);
-      if (aiDec) {
-        aiDec.role = "bibliography";
-        aiDec.pageBreakBefore = false;
-        aiDec.alignment = "left";
+      continue;
+    }
+
+    if (editorialOnly) {
+      if (isBibHeadingParagraph) {
+        inBibliographyZone = true;
       }
       continue;
     }

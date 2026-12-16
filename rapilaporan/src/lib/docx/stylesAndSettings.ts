@@ -22,6 +22,7 @@ export function syncStylesXml(
 ): void {
   const font = rule.fontFamily;
   const bodyHalfPt = Math.round(rule.fontSizePt * 2);
+  const captionHalfPt = Math.round((rule.caption?.fontSizePt ?? rule.fontSizePt) * 2);
   const h1HalfPt = Math.round(rule.headings.h1Pt * 2);
   const h2HalfPt = Math.round(rule.headings.h2Pt * 2);
   const h3HalfPt = Math.round(rule.headings.h3Pt * 2);
@@ -214,7 +215,7 @@ export function syncStylesXml(
         : styleId === "Heading4"
         ? h4HalfPt
         : styleId === "Caption"
-        ? bodyHalfPt
+        ? captionHalfPt
         : bodyHalfPt;
 
     const sz = getOrCreateOrderedChild(stylesDoc, rPr, "sz", RPR_SEQUENCE);
@@ -234,7 +235,15 @@ export function syncStylesXml(
       setIndent(stylesDoc, pPr, { left: 0, firstLine: firstLineTwip });
       setAlignment(stylesDoc, pPr, rule.justifyBody ? "both" : "left");
     } else if (styleId === "ListParagraph") {
-      setSpacing(stylesDoc, pPr, lineTwip, 0, Math.min(60, spaceAfterTwip));
+      const listLineTwip =
+        rule.list?.lineSpacing !== undefined
+          ? Math.round(rule.list.lineSpacing * 240)
+          : lineTwip;
+      const listAfterTwip =
+        rule.list?.spaceAfterPt !== undefined
+          ? Math.round(rule.list.spaceAfterPt * 20)
+          : Math.min(60, spaceAfterTwip);
+      setSpacing(stylesDoc, pPr, listLineTwip, 0, listAfterTwip);
       removeDirectChildren(pPr, "contextualSpacing");
       setIndent(stylesDoc, pPr, { left: 720, hanging: 360 });
       removeDirectChildren(pPr, "tabs");
@@ -269,13 +278,36 @@ export function syncStylesXml(
         removeDirectChildren(rPr, "caps");
       }
       setAlignment(stylesDoc, pPr, rule.headings.h1Center ? "center" : "left");
+      const existingH1Sp = findDirectChild(pPr, "spacing");
+      const hasExplicitH1Spacing =
+        rule.headings.h1BeforePt !== undefined || rule.headings.h1AfterPt !== undefined;
+      const existingBeforeNum = existingH1Sp
+        ? Number(getWAttr(existingH1Sp, "before") ?? 0)
+        : 0;
+      const existingAfterNum = existingH1Sp
+        ? Number(getWAttr(existingH1Sp, "after") ?? 0)
+        : 0;
+      const h1BeforeTwip =
+        rule.headings.h1BeforePt !== undefined
+          ? Math.round(rule.headings.h1BeforePt * 20)
+          : h1HasNumPr && existingH1Sp
+          ? existingBeforeNum
+          : 0;
       const h1AfterTwip =
-        rule.spaceAfterPt === 0 ? 0 : isCustomTemplate ? spaceAfterTwip : 240;
+        rule.headings.h1AfterPt !== undefined
+          ? Math.round(rule.headings.h1AfterPt * 20)
+          : h1HasNumPr && existingH1Sp
+          ? existingAfterNum
+          : rule.spaceAfterPt === 0
+          ? 0
+          : isCustomTemplate
+          ? spaceAfterTwip
+          : 240;
       if (!h1HasNumPr) {
         setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
-        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
-      } else if (!findDirectChild(pPr, "spacing")) {
-        setSpacing(stylesDoc, pPr, lineTwip, 0, h1AfterTwip);
+        setSpacing(stylesDoc, pPr, lineTwip, h1BeforeTwip, h1AfterTwip);
+      } else if (hasExplicitH1Spacing || !existingH1Sp) {
+        setSpacing(stylesDoc, pPr, lineTwip, h1BeforeTwip, h1AfterTwip);
       }
       const ol = getOrCreateOrderedChild(stylesDoc, pPr, "outlineLvl", PPR_SEQUENCE);
       setWAttr(ol, "val", "0");
@@ -309,7 +341,32 @@ export function syncStylesXml(
         }
         removeDirectChildren(rPr, "caps");
         setAlignment(stylesDoc, pPr, "left");
-        if (rule.spaceAfterPt === 0 && (!styleHasNumPr || !findDirectChild(pPr, "spacing"))) {
+        const explicitBeforePt =
+          styleId === "Heading2"
+            ? rule.headings.h2BeforePt
+            : styleId === "Heading3"
+            ? rule.headings.h3BeforePt
+            : undefined;
+        const explicitAfterPt =
+          styleId === "Heading2"
+            ? rule.headings.h2AfterPt
+            : styleId === "Heading3"
+            ? rule.headings.h3AfterPt
+            : undefined;
+        if (explicitBeforePt !== undefined || explicitAfterPt !== undefined) {
+          const existingSp = findDirectChild(pPr, "spacing");
+          const keepBefore =
+            styleHasNumPr && existingSp ? Number(getWAttr(existingSp, "before") ?? 0) : 0;
+          const keepAfter =
+            styleHasNumPr && existingSp ? Number(getWAttr(existingSp, "after") ?? 0) : 0;
+          setSpacing(
+            stylesDoc,
+            pPr,
+            lineTwip,
+            explicitBeforePt !== undefined ? Math.round(explicitBeforePt * 20) : keepBefore,
+            explicitAfterPt !== undefined ? Math.round(explicitAfterPt * 20) : keepAfter
+          );
+        } else if (rule.spaceAfterPt === 0 && (!styleHasNumPr || !findDirectChild(pPr, "spacing"))) {
           setSpacing(stylesDoc, pPr, lineTwip, 0, 0);
         }
       };
@@ -353,8 +410,16 @@ export function syncStylesXml(
         setWAttr(ol, "val", "4");
       }
     } else if (styleId === "Caption") {
+      const capBold = isApaCap ? true : (rule.caption?.bold ?? true);
       const b = getOrCreateOrderedChild(stylesDoc, rPr, "b", RPR_SEQUENCE);
-      removeWAttr(b, "val");
+      const bCs = getOrCreateOrderedChild(stylesDoc, rPr, "bCs", RPR_SEQUENCE);
+      if (capBold) {
+        removeWAttr(b, "val");
+        removeWAttr(bCs, "val");
+      } else {
+        setWAttr(b, "val", "0");
+        setWAttr(bCs, "val", "0");
+      }
       const existingCapIt = findDirectChild(rPr, "i");
       const existingCapItVal = existingCapIt
         ? (getWAttr(existingCapIt, "val") ?? "").toLowerCase()
@@ -369,6 +434,24 @@ export function syncStylesXml(
       setIndent(stylesDoc, pPr, { left: 0, firstLine: 0 });
       if (isApaCap) {
         setSpacing(stylesDoc, pPr, lineTwip, 0, 0);
+      } else if (
+        rule.caption?.lineSpacing !== undefined ||
+        rule.caption?.spaceBeforePt !== undefined ||
+        rule.caption?.spaceAfterPt !== undefined
+      ) {
+        const capLineTwip =
+          rule.caption?.lineSpacing !== undefined
+            ? Math.round(rule.caption.lineSpacing * 240)
+            : 276;
+        const capBeforeTwip =
+          rule.caption?.spaceBeforePt !== undefined
+            ? Math.round(rule.caption.spaceBeforePt * 20)
+            : 80;
+        const capAfterTwip =
+          rule.caption?.spaceAfterPt !== undefined
+            ? Math.round(rule.caption.spaceAfterPt * 20)
+            : 80;
+        setSpacing(stylesDoc, pPr, capLineTwip, capBeforeTwip, capAfterTwip);
       }
     }
     sortChildrenBySequence(pPr, PPR_SEQUENCE);

@@ -8,7 +8,9 @@ import {
   CT_NS,
   RELS_NS,
   BIB_HEADING_RE,
+  DAFTAR_LAMPIRAN_ITEM_RE,
   FRONT_MATTER_HEADING_RE,
+  isBabProseOutlineText,
   isCoverClosingParagraphText,
   getClassifiedBlocks,
   getBodyChildren,
@@ -16,6 +18,7 @@ import {
   resolvePageNumberingMode,
   type ProcessingMode,
 } from "./sharedHelpers";
+import { integerToUpperRoman } from "./aiBlueprintApplier";
 
 export function syncSectionPaperAndMargins(
   doc: Document,
@@ -88,8 +91,24 @@ export function syncSectionPaperAndMargins(
     setWAttr(pgMar, "right", String(portraitRight));
   }
 
-  if (getWAttr(pgMar, "header") === null) setWAttr(pgMar, "header", "720");
-  if (getWAttr(pgMar, "footer") === null) setWAttr(pgMar, "footer", "720");
+  const targetHeaderTwip =
+    rule.headerFooterCm?.header !== undefined
+      ? String(cmToTwip(rule.headerFooterCm.header))
+      : null;
+  const targetFooterTwip =
+    rule.headerFooterCm?.footer !== undefined
+      ? String(cmToTwip(rule.headerFooterCm.footer))
+      : null;
+  if (targetHeaderTwip !== null) {
+    setWAttr(pgMar, "header", targetHeaderTwip);
+  } else if (getWAttr(pgMar, "header") === null) {
+    setWAttr(pgMar, "header", "720");
+  }
+  if (targetFooterTwip !== null) {
+    setWAttr(pgMar, "footer", targetFooterTwip);
+  } else if (getWAttr(pgMar, "footer") === null) {
+    setWAttr(pgMar, "footer", "720");
+  }
   if (getWAttr(pgMar, "gutter") === null) setWAttr(pgMar, "gutter", "0");
 
   return {
@@ -995,6 +1014,7 @@ export async function setupSectionsAndPageNumbering(
       : lastCoverIdx + 1;
     let lastMatchedWasAppendix = false;
     let sawContentSinceLastChapter = true;
+    let inDaftarLampiranIndex = false;
 
     for (let i = Math.max(0, startScanIdx); i < initialBlocks.length; i++) {
       const b = initialBlocks[i];
@@ -1003,6 +1023,9 @@ export async function setupSectionsAndPageNumbering(
         b.role === "protected-empty" ||
         b.role === "hidden-anchor"
       ) {
+        if (b.hasPageBreak || b.precededBySectionBreak) {
+          inDaftarLampiranIndex = false;
+        }
         continue;
       }
       if (
@@ -1018,7 +1041,9 @@ export async function setupSectionsAndPageNumbering(
         b.role === "media" ||
         b.role === "bibliography"
       ) {
-        if (
+        if (b.role === "toc-heading" && /^DAFTAR\s+LAMPIRAN\b/i.test(b.text.trim())) {
+          inDaftarLampiranIndex = true;
+        } else if (
           b.role === "table" ||
           b.role === "caption" ||
           b.role === "media" ||
@@ -1026,6 +1051,7 @@ export async function setupSectionsAndPageNumbering(
           b.role === "equation" ||
           b.role === "bibliography"
         ) {
+          inDaftarLampiranIndex = false;
           sawContentSinceLastChapter = true;
         }
         continue;
@@ -1038,15 +1064,30 @@ export async function setupSectionsAndPageNumbering(
       }
 
       const trimmed = b.text.trim();
+      if (/^DAFTAR\s+LAMPIRAN\b/i.test(trimmed)) {
+        inDaftarLampiranIndex = true;
+      } else if (inDaftarLampiranIndex) {
+        if (
+          b.role !== "h1" &&
+          DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed) &&
+          !b.precededBySectionBreak &&
+          !b.hasPageBreak
+        ) {
+          continue;
+        }
+        inDaftarLampiranIndex = false;
+      }
+      if (b.role === "list" || isBabProseOutlineText(trimmed)) {
+        sawContentSinceLastChapter = true;
+        continue;
+      }
       const paraIndices = origParaIndicesMap?.get(b.el) ?? [];
       const isAiH1 = paraIndices.some((idx) => aiRoleByIdx.get(idx) === "heading1");
       const isMainEntry = b.el === mainStartEl || b.el === aiBab1El;
       const isBabHeading =
         (b.role === "h1" || isAiH1) &&
         trimmed.length <= 100 &&
-        !/^bab\s+[ivxlcdm0-9]+\s+(?:ini|tersebut|membahas|menjelaskan|berisi|merupakan|menguraikan)\b/i.test(
-          trimmed
-        ) &&
+        !isBabProseOutlineText(trimmed) &&
         (/^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
           /^CHAPTER\s+(?:[IVXLCDM]+|\d+)\b/i.test(trimmed));
       const isBibChapter = (b.role === "h1" || isAiH1) && BIB_HEADING_RE.test(trimmed);
@@ -1235,14 +1276,21 @@ export async function setupSectionsAndPageNumbering(
     };
 
     if (pnCfg.mode === "kampus") {
+      const frontStart = pnCfg.frontMatterStart;
       removeDirectChildren(sectPr, "headerReference");
       removeDirectChildren(sectPr, "footerReference");
       if (isCoverSec) {
-        const coverPnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
-        setWAttr(coverPnt, "fmt", "lowerRoman");
-        setWAttr(coverPnt, "start", "1");
+        if (frontStart === 1) {
+          removeDirectChildren(sectPr, "pgNumType");
+        } else {
+          const coverPnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
+          setWAttr(coverPnt, "fmt", "lowerRoman");
+          setWAttr(coverPnt, "start", "1");
+        }
         getOrCreateOrderedChild(doc, sectPr, "titlePg", SECTPR_SEQUENCE);
       } else if (isFrontSec) {
+        const frontStartVal =
+          frontStart !== undefined ? frontStart : hasCoverSection ? 2 : 1;
         removeDirectChildren(sectPr, "titlePg");
         if (!kampusFrontFooterRid) {
           kampusFrontFooterRid = partMgr.createPagePart(
@@ -1252,7 +1300,7 @@ export async function setupSectionsAndPageNumbering(
             "center",
             {
               fieldSwitch: " PAGE \\* roman ",
-              cachedText: hasCoverSection ? "ii" : "i",
+              cachedText: integerToUpperRoman(frontStartVal).toLowerCase() || "i",
             }
           );
         }
@@ -1269,7 +1317,7 @@ export async function setupSectionsAndPageNumbering(
         const pnt = getOrCreateOrderedChild(doc, sectPr, "pgNumType", SECTPR_SEQUENCE);
         setWAttr(pnt, "fmt", "lowerRoman");
         if (!seenFrontMatterSection) {
-          setWAttr(pnt, "start", hasCoverSection ? "2" : "1");
+          setWAttr(pnt, "start", String(frontStartVal));
           seenFrontMatterSection = true;
         } else {
           removeWAttr(pnt, "start");
