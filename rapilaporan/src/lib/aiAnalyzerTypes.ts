@@ -1113,5 +1113,13 @@ export function orderModelsWithCooldown(
       healthy.push(m);
     }
   }
-  return { ordered: [...healthy, ...cooled], cooled };
+  const orderedCooled =
+    healthy.length === 0 && cooled.length > 1
+      ? [...cooled].sort((a, b) => {
+          const aLite = /-lite(?:-|$)/i.test(a) ? 0 : 1;
+          const bLite = /-lite(?:-|$)/i.test(b) ? 0 : 1;
+          return aLite - bLite;
+        })
+      : cooled;
+  return { ordered: [...healthy, ...orderedCooled], cooled };
 }

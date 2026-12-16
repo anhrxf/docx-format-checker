@@ -294,6 +294,7 @@ Return STRICT JSON matching the schema with SPARSE "paragraphDecisions" ONLY for
 const TOTAL_SERVER_BUDGET_MS = 56_000;
 const PASS1_TIMEOUT_MS = 32_000;
 const PASS2_TIMEOUT_MS = 20_000;
+const PASS2_FREE_FLASH_TIMEOUT_MS = 12_000;
 const VERIFY_FIX_TIMEOUT_MS = 28_000;
 const LITE_TIMEOUT_MS = 18_000;
 const MAX_KEY_ROTATIONS_PER_MODEL = 3;
@@ -1200,14 +1201,29 @@ export async function POST(req: Request) {
 
   const { ordered: cooledOrderedChain, cooled: cooledModels } =
     orderModelsWithCooldown(modelCooldownUntil, modelChain);
-  if (cooledModels.length > 0) {
-    console.warn(
-      `[ai-analyze] Cooldown active mode=${mode} demoted=[${cooledModels.join(",")}] chain=[${cooledOrderedChain.join(" -> ")}]`
-    );
-  }
-  const activeModels = cooledOrderedChain.filter(
+  const cooledSetLower = new Set(cooledModels.map((m) => m.toLowerCase()));
+  const unexhaustedModels = cooledOrderedChain.filter(
     (m) => !exhaustedModels.has(m.toLowerCase())
   );
+  const skipCooledFlash37OnFreePass2 =
+    tier === "free" &&
+    mode === "pass2-audit" &&
+    cooledSetLower.has("gemini-3.7-flash");
+  const filteredPass2Models = skipCooledFlash37OnFreePass2
+    ? unexhaustedModels.filter((m) => m.toLowerCase() !== "gemini-3.7-flash")
+    : unexhaustedModels;
+  const activeModels =
+    filteredPass2Models.length > 0 ? filteredPass2Models : unexhaustedModels;
+  const skippedFlash37DueToCooldown =
+    skipCooledFlash37OnFreePass2 &&
+    filteredPass2Models.length < unexhaustedModels.length &&
+    filteredPass2Models.length > 0;
+  if (cooledModels.length > 0) {
+    console.warn(
+      `[ai-analyze] Cooldown active mode=${mode} demoted=[${cooledModels.join(",")}]${skippedFlash37DueToCooldown ? " skipped=[gemini-3.7-flash]" : ""} chain=[${activeModels.join(" -> ")}]`
+    );
+  }
+  let liteEncountered503 = false;
   if (activeModels.length === 0) {
     const quotaReason = modelChain
       .map((m) => `${m}: 429 (kuota)`)
@@ -1457,17 +1473,19 @@ export async function POST(req: Request) {
 
     const isProModel = /-pro(?:-|$)/i.test(model);
     const isLiteModel = /-lite(?:-|$)/i.test(model);
+    const isGemini37 = /^gemini-3\.7(?:-|$)/i.test(model);
     const perModelTimeoutMs = isLiteModel
       ? LITE_TIMEOUT_MS
       : mode === "pass1-map"
         ? PASS1_TIMEOUT_MS
         : mode === "verify-fix"
           ? VERIFY_FIX_TIMEOUT_MS
-          : PASS2_TIMEOUT_MS;
+          : tier === "free" && isGemini37
+            ? PASS2_FREE_FLASH_TIMEOUT_MS
+            : PASS2_TIMEOUT_MS;
     const isThinkingCapable =
       /^gemini-3\.(?:7|8)(?:-|$)/i.test(model) &&
       !/(?:lite|tts|image|live|native-audio|embedding)/i.test(model);
-    const isGemini37 = /^gemini-3\.7(?:-|$)/i.test(model);
     const thinkingConfigsToTry: Array<Record<string, unknown> | undefined> =
       !isThinkingCapable
         ? [undefined]
@@ -1784,6 +1802,9 @@ export async function POST(req: Request) {
           // Error level-model (503/500/502/504/404/400): JANGAN rotasi key pada model yang sama!
           // Segera keluar dari loop model ini, tandai cooldown bila 503/504, dan pindah ke model berikutnya.
           flushPendingProviderDiag();
+          if (isLiteModel && status === 503) {
+            liteEncountered503 = true;
+          }
           if (status === 503 || status === 504) {
             markModelCooldown(modelCooldownUntil, model);
           }
@@ -1888,25 +1909,46 @@ export async function POST(req: Request) {
     }
   }
 
-  // Brief backoff retry on transient all-503 spikes when > 10s server budget remains
+  // Brief backoff retry on transient 503 spikes on lite model
   const all503RetryModel = "gemini-3.5-flash-lite";
-  if (
-    lastStatus === 503 &&
-    !stopChain &&
+  const allowLiteRetryAfterFlashTimeout =
+    tier === "free" &&
+    mode === "pass2-audit" &&
+    lastStatus === 504 &&
+    liteEncountered503;
+  const shouldRetryLite503 =
     !exhaustedModels.has(all503RetryModel) &&
-    deadlineAt - Date.now() > 10_000
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    const nextRetryKeyIdx = findNextAvailableKeyIndex(
-      invalidKeyIndexes,
-      apiKeys.length,
-      currentKeyIdx
-    );
-    if (nextRetryKeyIdx !== -1) {
-      currentKeyIdx = nextRetryKeyIdx;
-    }
-    const retryKey = apiKeys[currentKeyIdx];
-    if (retryKey) {
+    invalidKeyIndexes.size < apiKeys.length &&
+    ((lastStatus === 503 && !stopChain) || allowLiteRetryAfterFlashTimeout);
+  if (shouldRetryLite503) {
+    const backoffScheduleMs =
+      tier === "free" && mode === "pass2-audit"
+        ? skippedFlash37DueToCooldown
+          ? [1_200, 2_500]
+          : [1_500, 2_500]
+        : [1_500];
+    for (let rIdx = 0; rIdx < backoffScheduleMs.length; rIdx++) {
+      const backoffMs = backoffScheduleMs[rIdx];
+      const minRequiredBudgetMs =
+        rIdx === 0 && !skippedFlash37DueToCooldown
+          ? 10_000
+          : backoffMs + 2_500;
+      if (deadlineAt - Date.now() <= minRequiredBudgetMs) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      const nextRetryKeyIdx = findNextAvailableKeyIndex(
+        invalidKeyIndexes,
+        apiKeys.length,
+        currentKeyIdx
+      );
+      if (nextRetryKeyIdx !== -1) {
+        currentKeyIdx = nextRetryKeyIdx;
+      }
+      const retryKey = apiKeys[currentKeyIdx];
+      if (!retryKey) {
+        break;
+      }
       const retryProvider = resolveInitialProviderForKey(retryKey);
       const retryAttemptStartedAt = Date.now();
       const { endpoint, requestHeaders, providerTag } = buildAttemptTarget(
@@ -1921,7 +1963,7 @@ export async function POST(req: Request) {
       );
       console.warn(
         redactApiKeys(
-          `[ai-analyze] All-503 final retry mode=${mode} model=${all503RetryModel} key#${currentKeyIdx + 1}/${apiKeys.length} after 1500ms backoff`,
+          `[ai-analyze] Lite-503 retry#${rIdx + 1}/${backoffScheduleMs.length} mode=${mode} model=${all503RetryModel} key#${currentKeyIdx + 1}/${apiKeys.length} after ${backoffMs}ms backoff`,
           apiKeys
         )
       );
@@ -1947,37 +1989,48 @@ export async function POST(req: Request) {
           lastError = "AI_EMPTY_RESPONSE";
           lastStatus = 502;
           lastReason = attemptErrors.join(" | ");
-        } else {
-          const { errorStatus, errorMessage, fullErrorMessage, errorReason } =
-            await parseGeminiErrorBody(retryRes, apiKeys);
-          const rStatus = retryRes.status;
-          const retryKeyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
-          recordDiagnostic(
-            formatConciseAttemptError(
-              all503RetryModel,
-              rStatus,
-              errorStatus,
-              errorMessage,
-              errorReason,
-              retryKeyLabel
-            ),
-            `[${providerTag}] ${all503RetryModel}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${rStatus}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""} (final-503-retry)`
-          );
-          const summary = formatConciseAttemptError(
+          break;
+        }
+        const { errorStatus, errorMessage, fullErrorMessage, errorReason } =
+          await parseGeminiErrorBody(retryRes, apiKeys);
+        const rStatus = retryRes.status;
+        const retryKeyLabel = apiKeys.length > 1 ? `[key#${currentKeyIdx + 1}]` : "";
+        recordDiagnostic(
+          formatConciseAttemptError(
             all503RetryModel,
             rStatus,
             errorStatus,
             errorMessage,
-            errorReason
-          );
-          attemptErrors.push(summary);
-          lastError = "AI_UPSTREAM_ERROR";
-          lastStatus = rStatus === 503 ? 503 : rStatus === 504 ? 504 : 502;
-          lastReason = attemptErrors.join(" | ");
-          if (rStatus === 503 || rStatus === 504) {
-            markModelCooldown(modelCooldownUntil, all503RetryModel);
+            errorReason,
+            retryKeyLabel
+          ),
+          `[${providerTag}] ${all503RetryModel}[key#${currentKeyIdx + 1}/${apiKeys.length}] HTTP ${rStatus}${fullErrorMessage ? ` message="${fullErrorMessage}"` : ""} (lite-503-retry#${rIdx + 1})`
+        );
+        const summary = formatConciseAttemptError(
+          all503RetryModel,
+          rStatus,
+          errorStatus,
+          errorMessage,
+          errorReason
+        );
+        attemptErrors.push(summary);
+        lastError = "AI_UPSTREAM_ERROR";
+        lastStatus = rStatus === 503 ? 503 : rStatus === 504 ? 504 : 502;
+        lastReason = attemptErrors.join(" | ");
+        if (rStatus === 503 || rStatus === 504) {
+          markModelCooldown(modelCooldownUntil, all503RetryModel);
+          continue;
+        }
+        if (rStatus === 401) {
+          invalidKeyIndexes.add(currentKeyIdx);
+          if (invalidKeyIndexes.size < apiKeys.length) {
+            continue;
           }
         }
+        if (rStatus === 429 && apiKeys.length > 1) {
+          continue;
+        }
+        break;
       } catch (retryErr) {
         const isTimeout =
           retryErr instanceof Error &&

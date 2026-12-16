@@ -10310,7 +10310,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       console.warn = (...args) => capturedWarnLogs.push(args.map((a) => String(a)).join(" "));
 
       try {
-        // 6a. Pass 2 on gemini-3.7-flash sends thinkingBudget: 0; 400 fallback -> thinkingLevel: MINIMAL; timeout = 20_000ms
+        // 6a. Pass 2 on gemini-3.7-flash sends thinkingBudget: 0; 400 fallback -> thinkingLevel: MINIMAL; free tier timeout = 12_000ms
         process.env.GEMINI_BATCH_MODEL = "gemini-3.7-flash";
         const p2Configs = [];
         globalThis.fetch = async (_url, init) => {
@@ -10346,7 +10346,7 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         assert.equal(p2Configs.length, 2);
         assert.equal(p2Configs[0]?.thinkingConfig?.thinkingBudget, 0);
         assert.equal(p2Configs[1]?.thinkingConfig?.thinkingLevel, "MINIMAL");
-        assert.equal(recordedTimeouts[0], 20_000, `pass2 3.7-flash timeout must be 20_000ms, got ${recordedTimeouts[0]}`);
+        assert.equal(recordedTimeouts[0], 12_000, `free tier pass2 3.7-flash timeout must be 12_000ms, got ${recordedTimeouts[0]}`);
 
         // 6b. pass1-map (32_000ms, thinkingBudget: 512), verify-fix (28_000ms, thinkingBudget: 512), flash-lite fallback (18_000ms) & same-request non-repeat check
         recordedTimeouts.length = 0;
@@ -11664,6 +11664,231 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     }
     const flatBlocks = extractFlattenedArticleBlocks(mArt);
     assert.equal(flatBlocks.length, 3, "extractFlattenedArticleBlocks must flatten 3 data-docx-toc-line rows for pagination");
+  }
+
+  console.log("Test 33: Free-tier pass2-audit 503 optimization, cooled 3.7-flash skip & all-cooled ordering...");
+  {
+    const prevFetch = globalThis.fetch;
+    const prevAbortTimeout = AbortSignal.timeout;
+    const prevKeys = process.env.GEMINI_API_KEYS;
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevBatchModel = process.env.GEMINI_BATCH_MODEL;
+    const prevStructModel = process.env.GEMINI_STRUCTURAL_MODEL;
+    const origWarn = console.warn;
+    console.warn = () => {};
+
+    try {
+      delete process.env.GEMINI_BATCH_MODEL;
+      delete process.env.GEMINI_STRUCTURAL_MODEL;
+
+      // 33a. orderModelsWithCooldown puts -lite first when ALL models are in cooldown; pass1-map & verify-fix try -lite first
+      modelCooldownUntil.clear();
+      markModelCooldown(modelCooldownUntil, "gemini-3.7-flash");
+      markModelCooldown(modelCooldownUntil, "gemini-3.5-flash-lite");
+      const allCooled = orderModelsWithCooldown(modelCooldownUntil, [
+        "gemini-3.7-flash",
+        "gemini-3.5-flash-lite",
+      ]);
+      assert.deepEqual(
+        allCooled.ordered,
+        ["gemini-3.5-flash-lite", "gemini-3.7-flash"],
+        "When all models are cooled, -lite must be sorted first"
+      );
+
+      process.env.GEMINI_API_KEYS = "test-33a-key1,test-33a-key2";
+      delete process.env.GEMINI_API_KEY;
+      for (const [mIdx, testMode] of ["pass1-map", "verify-fix"].entries()) {
+        modelCooldownUntil.clear();
+        markModelCooldown(modelCooldownUntil, "gemini-3.7-flash");
+        markModelCooldown(modelCooldownUntil, "gemini-3.5-flash-lite");
+        const seenModels = [];
+        globalThis.fetch = async (url) => {
+          seenModels.push(String(url));
+          const payload =
+            testMode === "pass1-map"
+              ? { documentLanguage: "id", structuralDecisions: [], headingGroups: [] }
+              : { verifiedFixes: [], paragraphDecisions: [] };
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const resCooled = await aiAnalyzePost(
+          new Request("http://127.0.0.1/api/ai-analyze", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-forwarded-for": `127.0.33.${10 + mIdx}`,
+            },
+            body: JSON.stringify({
+              mode: testMode,
+              tier: "free",
+              paragraphs: [{ index: 0, text: "Paragraf uji cooldown.", localRole: "body" }],
+            }),
+          })
+        );
+        assert.equal(resCooled.status, 200, `${testMode} must succeed cleanly when all models cooled`);
+        assert.ok(
+          seenModels[0]?.includes("gemini-3.5-flash-lite"),
+          `${testMode} must call gemini-3.5-flash-lite first when both models are cooled, got ${seenModels[0]}`
+        );
+      }
+
+      // 33b. Free-tier pass2-audit skips cooled gemini-3.7-flash completely & runs 2 quick backoff retries on -lite rotating keys
+      for (const [aliasIdx, modeAlias] of ["pass2-audit", "pass2"].entries()) {
+        modelCooldownUntil.clear();
+        markModelCooldown(modelCooldownUntil, "gemini-3.7-flash");
+        process.env.GEMINI_API_KEYS = "test-33b-k1,test-33b-k2,test-33b-k3";
+        delete process.env.GEMINI_API_KEY;
+        const calls = [];
+        const usedKeys = [];
+        globalThis.fetch = async (url, init) => {
+          const urlStr = String(url);
+          calls.push(urlStr);
+          const hdrs = init?.headers;
+          const headerKey =
+            hdrs instanceof Headers
+              ? hdrs.get("x-goog-api-key")
+              : hdrs?.["x-goog-api-key"] ?? hdrs?.["X-Goog-Api-Key"];
+          const urlKey = new URL(urlStr).searchParams.get("key");
+          usedKeys.push(headerKey || urlKey || "");
+          if (calls.length <= 2) {
+            return new Response(
+              JSON.stringify({ error: { status: "UNAVAILABLE", message: "Service unavailable" } }),
+              { status: 503 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          documentLanguage: "id",
+                          detectedProperNouns: [],
+                          paragraphDecisions: [],
+                          editorialWarnings: [],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+        const t0 = Date.now();
+        const resSkip = await aiAnalyzePost(
+          new Request("http://127.0.0.1/api/ai-analyze", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-forwarded-for": `127.0.33.${20 + aliasIdx}`,
+            },
+            body: JSON.stringify({
+              mode: modeAlias,
+              tier: "free",
+              paragraphs: [{ index: 0, text: "Paragraf uji skip 3.7-flash.", localRole: "body" }],
+            }),
+          })
+        );
+        const elapsedMs = Date.now() - t0;
+        assert.equal(resSkip.status, 200, `${modeAlias} must recover on 2nd lite backoff retry`);
+        assert.equal(calls.length, 3, `${modeAlias} must make 3 calls (initial + 2 lite retries)`);
+        assert.ok(
+          calls.every((u) => u.includes("gemini-3.5-flash-lite") && !u.includes("gemini-3.7-flash")),
+          `${modeAlias} must skip cooled gemini-3.7-flash completely, calls=${JSON.stringify(calls)}`
+        );
+        assert.equal(new Set(usedKeys.filter(Boolean)).size, 3, "Each -lite 503 retry must rotate to next API key");
+        assert.ok(elapsedMs >= 3300, `Expected 1200+2500ms backoff before 3rd attempt, took ${elapsedMs}ms`);
+      }
+
+      // 33c. Free-tier pass2-audit caps healthy 3.7-flash at 12_000ms and recovers via -lite retry if 3.7-flash times out (504)
+      modelCooldownUntil.clear();
+      process.env.GEMINI_API_KEYS = "test-33c-k1,test-33c-k2";
+      delete process.env.GEMINI_API_KEY;
+      const recordedTimeouts33c = [];
+      AbortSignal.timeout = (ms) => {
+        recordedTimeouts33c.push(ms);
+        return prevAbortTimeout.call(AbortSignal, ms);
+      };
+      const calls33c = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        calls33c.push(u);
+        if (u.includes("gemini-3.5-flash-lite") && calls33c.length === 1) {
+          return new Response(
+            JSON.stringify({ error: { status: "UNAVAILABLE", message: "Lite spike 503" } }),
+            { status: 503 }
+          );
+        }
+        if (u.includes("gemini-3.7-flash")) {
+          const timeoutErr = new Error("Aborted due to timeout");
+          timeoutErr.name = "TimeoutError";
+          throw timeoutErr;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        documentLanguage: "id",
+                        detectedProperNouns: [],
+                        paragraphDecisions: [],
+                        editorialWarnings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const t33c = Date.now();
+      const res33c = await aiAnalyzePost(
+        new Request("http://127.0.0.1/api/ai-analyze", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-forwarded-for": "127.0.33.30",
+          },
+          body: JSON.stringify({
+            mode: "pass2-audit",
+            tier: "free",
+            paragraphs: [{ index: 0, text: "Paragraf uji timeout 3.7-flash.", localRole: "body" }],
+          }),
+        })
+      );
+      const elapsed33c = Date.now() - t33c;
+      assert.equal(res33c.status, 200, "Must recover via -lite retry after 503 on lite + 504 timeout on 3.7-flash");
+      assert.equal(calls33c.length, 3, "Must attempt lite -> 3.7-flash (timeout) -> lite recovery");
+      assert.equal(recordedTimeouts33c[1], 12_000, `Healthy 3.7-flash timeout on free pass2-audit must be 12_000ms, got ${recordedTimeouts33c[1]}`);
+      assert.ok((modelCooldownUntil.get("gemini-3.7-flash") ?? 0) > Date.now(), "Timed-out 3.7-flash must be placed in cooldown");
+      assert.ok(elapsed33c >= 1350, `Expected post-loop -lite recovery backoff, took ${elapsed33c}ms`);
+    } finally {
+      console.warn = origWarn;
+      globalThis.fetch = prevFetch;
+      AbortSignal.timeout = prevAbortTimeout;
+      if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevKeys;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+      if (prevBatchModel === undefined) delete process.env.GEMINI_BATCH_MODEL;
+      else process.env.GEMINI_BATCH_MODEL = prevBatchModel;
+      if (prevStructModel === undefined) delete process.env.GEMINI_STRUCTURAL_MODEL;
+      else process.env.GEMINI_STRUCTURAL_MODEL = prevStructModel;
+      modelCooldownUntil.clear();
+    }
   }
 }
 
