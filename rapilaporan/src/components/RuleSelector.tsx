@@ -394,17 +394,19 @@ export function RuleSelector({
     <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="mb-3 flex items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <h2 className="text-base font-semibold text-slate-900">1. Pilih Aturan Format</h2>
-          <p className="text-xs text-slate-500">
+          <h2 className="text-balance text-base font-semibold text-slate-900">
+            1. Pilih Aturan Format
+          </h2>
+          <p className="text-pretty text-xs text-slate-500">
             Pilih preset bawaan atau ikuti langsung contoh file template .docx kamu.
           </p>
         </div>
         <button
           type="button"
           onClick={handleToggleCustom}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+          className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
         >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
+          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
           {showCustom ? "Tutup Custom" : "Atur Manual"}
         </button>
       </div>
@@ -414,7 +416,7 @@ export function RuleSelector({
         <button
           type="button"
           onClick={() => setSourceTab("preset")}
-          className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+          className={`min-h-11 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
             activeSourceTab === "preset"
               ? "bg-white text-slate-900 shadow-xs"
               : "text-slate-600 hover:text-slate-900"
@@ -425,13 +427,13 @@ export function RuleSelector({
         <button
           type="button"
           onClick={() => setSourceTab("template")}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+          className={`inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
             activeSourceTab === "template"
               ? "bg-white text-indigo-700 shadow-xs"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Sparkles className="h-3.5 w-3.5" />
+          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Ikuti Template (.docx)</span>
           {templateAnalysis && (
             <span className="h-2 w-2 rounded-full bg-emerald-500" title="Template aktif" />
@@ -452,29 +454,30 @@ export function RuleSelector({
               aria-checked={autoCorrectStructure}
               disabled={templateLoading}
               onClick={() => onAutoCorrectChange?.(!autoCorrectStructure)}
-              className={`flex w-full items-center justify-between gap-3 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+              className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                 templateLoading ? "cursor-wait opacity-60" : "cursor-pointer"
               }`}
             >
-              <span
-                className="min-w-0 text-xs font-semibold text-slate-800"
-              >
+              <span className="min-w-0 text-xs font-semibold text-slate-800">
                 Auto-Correct Struktur &amp; Format
               </span>
               <span
                 aria-hidden="true"
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
                   autoCorrectStructure ? "bg-indigo-600" : "bg-slate-300"
                 }`}
               >
                 <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition ${
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
                     autoCorrectStructure ? "translate-x-4" : "translate-x-0.5"
                   }`}
                 />
               </span>
             </button>
-            <p id="description-autocorrect-template" className="text-[11px] leading-relaxed text-slate-600">
+            <p
+              id="description-autocorrect-template"
+              className="text-pretty text-[11px] leading-relaxed text-slate-600"
+            >
               {autoCorrectStructure
                 ? "Mode Perbaikan Penuh: otomatis memperbaiki ketidakkonsistenan struktur, section, tabel, dan penomoran halaman."
                 : "Mode Murni: mengikuti format template apa adanya tanpa mengubah struktur halaman, section, header/footer, atau nomor halaman."}
@@ -483,6 +486,15 @@ export function RuleSelector({
 
           {!templateAnalysis ? (
             <div
+              role="button"
+              tabIndex={0}
+              aria-label="Upload contoh template .docx"
+              onKeyDown={(e) => {
+                if (!templateLoading && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  templateInputRef.current?.click();
+                }
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setTemplateDragActive(true);
@@ -494,7 +506,7 @@ export function RuleSelector({
                 onTemplateUpload?.(e.dataTransfer.files[0]);
               }}
               onClick={() => !templateLoading && templateInputRef.current?.click()}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition ${
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                 templateDragActive
                   ? "border-indigo-500 bg-indigo-50/80"
                   : "border-indigo-200 bg-indigo-50/30 hover:border-indigo-400 hover:bg-indigo-50/50"
@@ -502,11 +514,11 @@ export function RuleSelector({
             >
               {templateLoading ? (
                 <>
-                  <Loader2 className="h-7 w-7 animate-spin text-indigo-600" />
+                  <Loader2 className="h-7 w-7 animate-spin text-indigo-600" aria-hidden="true" />
                   <p className="mt-2.5 text-xs font-semibold text-slate-800">
                     Menganalisis struktur & format template...
                   </p>
-                  <p className="mt-0.5 text-[11px] text-slate-500">
+                  <p className="mt-0.5 text-pretty text-[11px] text-slate-500">
                     {autoCorrectStructure
                       ? "Mendeteksi margin, font, hierarki bab, tabel, sekaligus auto-correct kekeliruan."
                       : "Mendeteksi margin, font, hierarki bab, tabel, dan spasi sesuai template asli."}
@@ -514,11 +526,11 @@ export function RuleSelector({
                 </>
               ) : (
                 <>
-                  <FileUp className="h-7 w-7 text-indigo-600" />
+                  <FileUp className="h-7 w-7 text-indigo-600" aria-hidden="true" />
                   <p className="mt-2.5 text-xs font-semibold text-slate-800">
                     Upload contoh template .docx kamu di sini
                   </p>
-                  <p className="mt-1 text-[11px] text-slate-500">
+                  <p className="mt-1 text-pretty text-[11px] text-slate-500">
                     {autoCorrectStructure
                       ? "Sistem otomatis meniru formatnya persis & memperbaiki ketidakkonsistenan di dalam template."
                       : "Sistem meniru tipografi dan aturan template apa adanya (Mode Murni)."}
@@ -526,6 +538,9 @@ export function RuleSelector({
                 </>
               )}
               <input
+                id="template-file-input-empty"
+                name="templateFile"
+                aria-label="Upload contoh template .docx"
                 ref={templateInputRef}
                 type="file"
                 accept=".docx"
@@ -546,7 +561,7 @@ export function RuleSelector({
                     </span>
                     {autoCorrectStructure ? (
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
                           templateAnalysis.templateScore >= 90
                             ? "bg-emerald-100 text-emerald-800"
                             : templateAnalysis.templateScore >= 70
@@ -562,18 +577,18 @@ export function RuleSelector({
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-600">
+                  <p className="mt-1 text-[11px] tabular-nums text-slate-600">
                     {templateAnalysis.rule.customPaperTwip?.label ?? templateAnalysis.rule.paper} ·{" "}
                     {templateAnalysis.rule.columns} Kolom · Margin{" "}
                     {templateAnalysis.rule.marginsCm.top}-{templateAnalysis.rule.marginsCm.left}-
                     {templateAnalysis.rule.marginsCm.bottom}-{templateAnalysis.rule.marginsCm.right} cm
                   </p>
-                  <p className="mt-0.5 text-[11px] text-slate-600">
-                    {templateAnalysis.rule.fontFamily} {templateAnalysis.rule.fontSizePt}pt · Spasi{" "}
+                  <p className="mt-0.5 text-[11px] tabular-nums text-slate-600">
+                    {templateAnalysis.rule.fontFamily} {templateAnalysis.rule.fontSizePt} pt · Spasi{" "}
                     {templateAnalysis.rule.lineSpacing} · Indent{" "}
                     {templateAnalysis.rule.firstLineIndentCm} cm · H1/H2/H3{" "}
                     {templateAnalysis.rule.headings.h1Pt}/{templateAnalysis.rule.headings.h2Pt}/
-                    {templateAnalysis.rule.headings.h3Pt}pt
+                    {templateAnalysis.rule.headings.h3Pt} pt
                   </p>
                 </div>
 
@@ -581,15 +596,16 @@ export function RuleSelector({
                   type="button"
                   onClick={() => onClearTemplate?.()}
                   title="Hapus template"
-                  className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-white hover:text-rose-600"
+                  aria-label="Hapus template"
+                  className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md p-1 text-slate-500 transition-colors hover:bg-white hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>
 
               {/* Fitur struktur terdeteksi */}
               <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-slate-600">
-                <span className="rounded-md bg-white px-2 py-0.5 ring-1 ring-slate-200">
+                <span className="rounded-md bg-white px-2 py-0.5 tabular-nums ring-1 ring-slate-200">
                   Bab/H1: {templateAnalysis.summary.headingCounts.h1} · H2:{" "}
                   {templateAnalysis.summary.headingCounts.h2} · H3:{" "}
                   {templateAnalysis.summary.headingCounts.h3}
@@ -630,26 +646,26 @@ export function RuleSelector({
 
               {/* Daftar Auto-Correct ketidakkonsistenan template / status Mode Murni */}
               {!autoCorrectStructure ? (
-                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-2 text-[11px] font-medium text-emerald-900">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-2 text-pretty text-[11px] font-medium text-emerald-900">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
                   <span>
                     Mode Murni aktif: struktur section, orientasi halaman, header/footer, dan penomoran template dipertahankan utuh.
                   </span>
                 </div>
               ) : templateAnalysis.corrections.length === 0 ? (
-                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] font-medium text-emerald-800">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-pretty text-[11px] font-medium text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
                   <span>Template sudah konsisten — tidak ditemukan kekeliruan internal.</span>
                 </div>
               ) : (
                 <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50/90 p-2.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold tabular-nums text-amber-900">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
                     <span>
                       {templateAnalysis.corrections.length} Ketidakkonsistenan Template Di-Auto-Correct:
                     </span>
                   </div>
-                  <ul className="max-h-36 space-y-1 overflow-y-auto pr-2.5 [scrollbar-gutter:stable] text-[11px] text-amber-950">
+                  <ul className="max-h-36 space-y-1 overflow-y-auto pr-2.5 [scrollbar-gutter:stable] text-pretty text-[11px] text-amber-950">
                     {templateAnalysis.corrections.map((corr, idx) => (
                       <li key={idx} className="rounded-md bg-white/80 px-2 py-1 ring-1 ring-amber-200/70">
                         <span className="font-semibold">{corr.field}:</span> {corr.issue}{" "}
@@ -664,15 +680,15 @@ export function RuleSelector({
                 <button
                   type="button"
                   onClick={() => selectPreset(templateAnalysis.rule)}
-                  className="w-full rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
+                  className="min-h-11 w-full cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                 >
                   Aktifkan Lagi Aturan Template Ini
                 </button>
               )}
 
               {savedNotice && (
-                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-pretty text-[11px] font-medium text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
                   <span>{savedNotice}</span>
                 </div>
               )}
@@ -682,12 +698,12 @@ export function RuleSelector({
                   type="button"
                   onClick={() => onFixTemplate?.()}
                   disabled={fixingTemplate}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+                  className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:opacity-50 sm:min-h-8"
                 >
                   {fixingTemplate ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                   ) : (
-                    <Download className="h-3.5 w-3.5" />
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                   Unduh Template Bersih
                 </button>
@@ -696,19 +712,22 @@ export function RuleSelector({
                   onClick={() =>
                     handleSaveCustom(templateAnalysis.templateFileName.replace(/\.docx$/i, ""))
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50"
+                  className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                 >
-                  <BookmarkPlus className="h-3.5 w-3.5" />
+                  <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
                   Simpan ke Preset
                 </button>
                 <button
                   type="button"
                   onClick={() => templateInputRef.current?.click()}
-                  className="ml-auto text-[11px] font-medium text-indigo-700 hover:underline"
+                  className="ml-auto inline-flex min-h-11 cursor-pointer items-center rounded-md px-2 text-[11px] font-medium text-indigo-700 transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                 >
                   Ganti Template
                 </button>
                 <input
+                  id="template-file-input-replace"
+                  name="templateFileReplace"
+                  aria-label="Ganti contoh template .docx"
                   ref={templateInputRef}
                   type="file"
                   accept=".docx"
@@ -723,7 +742,7 @@ export function RuleSelector({
           )}
 
           {templateError && (
-            <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+            <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-pretty text-xs font-medium text-rose-700">
               {templateError}
             </p>
           )}
@@ -741,7 +760,7 @@ export function RuleSelector({
                   role="tab"
                   aria-selected={active}
                   onClick={() => setCategory(cat)}
-                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+                  className={`min-h-11 cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 ${
                     active
                       ? "bg-slate-900 text-white"
                       : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -758,7 +777,7 @@ export function RuleSelector({
             <button
               type="button"
               onClick={() => void handleSharePreset(rule, "toolbar")}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
             >
               {copiedShareKey === "toolbar" ? (
                 <>
@@ -775,7 +794,7 @@ export function RuleSelector({
             <button
               type="button"
               onClick={() => handleExportPresetJson([rule], rule.name)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
             >
               <Download className="h-3 w-3" aria-hidden="true" />
               <span>Export JSON</span>
@@ -783,12 +802,15 @@ export function RuleSelector({
             <button
               type="button"
               onClick={() => jsonImportInputRef.current?.click()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
             >
               <Upload className="h-3 w-3" aria-hidden="true" />
               <span>Import JSON</span>
             </button>
             <input
+              id="preset-json-import"
+              name="presetJsonFile"
+              aria-label="Import file JSON preset"
               ref={jsonImportInputRef}
               type="file"
               accept=".json,application/json"
@@ -804,7 +826,7 @@ export function RuleSelector({
           {importFeedback && (
             <div
               role="status"
-              className={`mb-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+              className={`mb-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-pretty text-xs font-medium ${
                 importFeedback.type === "error"
                   ? "border-rose-200 bg-rose-50 text-rose-800"
                   : "border-emerald-200 bg-emerald-50 text-emerald-800"
@@ -815,7 +837,7 @@ export function RuleSelector({
                 type="button"
                 onClick={() => setImportFeedback(null)}
                 aria-label="Tutup pesan preset"
-                className="shrink-0 rounded p-0.5 hover:bg-black/5"
+                className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded p-0.5 transition-colors hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -845,7 +867,7 @@ export function RuleSelector({
                         selectPreset(preset);
                       }
                     }}
-                    className={`flex min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3.5 py-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+                    className={`flex min-w-0 cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                       active
                         ? "border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-600"
                         : "border-slate-200 hover:border-slate-300 hover:bg-slate-50"
@@ -866,10 +888,10 @@ export function RuleSelector({
                           </span>
                         )}
                       </div>
-                      <p className="mt-1 whitespace-normal break-words text-xs leading-relaxed text-slate-600">
+                      <p className="mt-1 whitespace-normal break-words text-pretty text-xs leading-relaxed text-slate-600">
                         {preset.description}
                         {active && (
-                          <span className="font-medium text-indigo-700">
+                          <span className="font-medium tabular-nums text-indigo-700">
                             {" "}
                             · Hal: {pagePositionSummaryLabel}
                           </span>
@@ -888,7 +910,7 @@ export function RuleSelector({
                               e.stopPropagation();
                               void handleSharePreset(preset, preset.id);
                             }}
-                            className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md p-1 text-slate-400 transition-colors hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                           >
                             {copiedShareKey === preset.id ? (
                               <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
@@ -904,7 +926,7 @@ export function RuleSelector({
                               e.stopPropagation();
                               handleExportPresetJson([preset], preset.name);
                             }}
-                            className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                           >
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -919,14 +941,14 @@ export function RuleSelector({
                             e.stopPropagation();
                             handleDeleteCustom(preset.id);
                           }}
-                          className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                          className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md p-1 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       )}
                       {active ? (
                         <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-white">
-                          <Check className="h-3.5 w-3.5" />
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
                         </span>
                       ) : (
                         <span className="h-5 w-5" aria-hidden="true" />
@@ -938,7 +960,7 @@ export function RuleSelector({
             )}
           </div>
 
-          <p className="mt-2.5 text-[11px] leading-relaxed text-slate-500">
+          <p className="mt-2.5 text-pretty text-[11px] leading-relaxed text-slate-500">
             Pilih preset akademis, jurnal, atau umum sesuai panduan; sesuaikan detailnya lewat{" "}
             <strong>Atur Manual</strong> atau <strong>Ikuti Template (.docx)</strong>.
             {rule.id === "custom" && (
@@ -964,7 +986,7 @@ export function RuleSelector({
             role="radio"
             aria-checked={processingMode === "standard"}
             onClick={() => onProcessingModeChange?.("standard")}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
               processingMode === "standard"
                 ? "border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600"
                 : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
@@ -983,7 +1005,7 @@ export function RuleSelector({
                 }`}
               />
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="mt-1 text-pretty text-[11px] leading-relaxed text-slate-600">
               Rapikan format dasar &amp; tata letak sesuai preset (margin, kertas, font, ukuran, spasi, indentasi, heading &amp; tabel standar) secara cepat dan lokal.
             </p>
           </button>
@@ -994,7 +1016,7 @@ export function RuleSelector({
             role="radio"
             aria-checked={processingMode === "ai"}
             onClick={() => onProcessingModeChange?.("ai")}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
               processingMode === "ai"
                 ? "border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600"
                 : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
@@ -1018,11 +1040,11 @@ export function RuleSelector({
                 }`}
               />
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="mt-1 text-pretty text-[11px] leading-relaxed text-slate-600">
               Next-level otomatis — semua fitur Mode Standar + audit struktur &amp; heading cerdas, page break &amp; zona nomor halaman, perbaikan spasi judul/penomoran, anti-judul yatim (<code>keepNext</code>), serta cetak miring kata asing (EYD) kontekstual.
             </p>
             {processingMode === "ai" && (
-              <p className="mt-1.5 text-[10px] font-medium text-indigo-800">
+              <p className="mt-1.5 text-pretty text-[10px] font-medium text-indigo-800">
                 Hanya teks polos paragraf dikirim sementara ke AI (tanpa gambar/file).
               </p>
             )}
@@ -1046,9 +1068,11 @@ export function RuleSelector({
                 ["bottom", "Bawah (cm)"],
               ] as const
             ).map(([side, label]) => (
-              <label key={side} className="block">
+              <label key={side} htmlFor={`margin-${side}`} className="block">
                 <span className="text-xs font-medium text-slate-600">{label}</span>
                 <input
+                  id={`margin-${side}`}
+                  name={`margin-${side}`}
                   type="text"
                   inputMode="decimal"
                   value={marginDraft[side]}
@@ -1056,16 +1080,18 @@ export function RuleSelector({
                   onBlur={() =>
                     setMarginDraft((prev) => ({ ...prev, [side]: String(rule.marginsCm[side]) }))
                   }
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base tabular-nums text-slate-900 focus:border-indigo-500 focus:outline-none"
                 />
               </label>
             ))}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-            <label className="block">
+            <label htmlFor="rule-paper" className="block">
               <span className="text-xs font-medium text-slate-600">Kertas</span>
               <select
+                id="rule-paper"
+                name="paper"
                 value={rule.paper}
                 onChange={(e) =>
                   onChange({
@@ -1085,9 +1111,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-columns" className="block">
               <span className="text-xs font-medium text-slate-600">Kolom</span>
               <select
+                id="rule-columns"
+                name="columns"
                 value={rule.columns}
                 onChange={(e) =>
                   onChange({
@@ -1104,9 +1132,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-space-after" className="block">
               <span className="text-xs font-medium text-slate-600">Jarak Paragraf</span>
               <select
+                id="rule-space-after"
+                name="spaceAfterPt"
                 value={rule.spaceAfterPt}
                 onChange={(e) =>
                   onChange({
@@ -1116,7 +1146,7 @@ export function RuleSelector({
                     spaceAfterPt: Number(e.target.value),
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base tabular-nums text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 {!BASE_SPACE_AFTER_OPTIONS.includes(
                   rule.spaceAfterPt as (typeof BASE_SPACE_AFTER_OPTIONS)[number]
@@ -1128,9 +1158,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-font-family" className="block">
               <span className="text-xs font-medium text-slate-600">Font</span>
               <select
+                id="rule-font-family"
+                name="fontFamily"
                 value={rule.fontFamily}
                 onChange={(e) =>
                   onChange({ ...rule, id: "custom", name: "Aturan Custom", fontFamily: e.target.value })
@@ -1147,21 +1179,25 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-font-size" className="block">
               <span className="text-xs font-medium text-slate-600">Ukuran (pt)</span>
               <input
+                id="rule-font-size"
+                name="fontSizePt"
                 type="text"
                 inputMode="decimal"
                 value={fontSizeDraft}
                 onChange={(e) => handleFontSizeInput(e.target.value)}
                 onBlur={() => setFontSizeDraft(String(rule.fontSizePt))}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base tabular-nums text-slate-900 focus:border-indigo-500 focus:outline-none"
               />
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-line-spacing" className="block">
               <span className="text-xs font-medium text-slate-600">Spasi Baris</span>
               <select
+                id="rule-line-spacing"
+                name="lineSpacing"
                 value={rule.lineSpacing}
                 onChange={(e) =>
                   onChange({
@@ -1171,7 +1207,7 @@ export function RuleSelector({
                     lineSpacing: parseFloat(e.target.value),
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base tabular-nums text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 {!BASE_LINE_SPACING_OPTIONS.includes(
                   rule.lineSpacing as (typeof BASE_LINE_SPACING_OPTIONS)[number]
@@ -1183,9 +1219,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-justify-body" className="block">
               <span className="text-xs font-medium text-slate-600">Perataan Isi</span>
               <select
+                id="rule-justify-body"
+                name="justifyBody"
                 value={rule.justifyBody ? "both" : "left"}
                 onChange={(e) =>
                   onChange({
@@ -1202,9 +1240,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-first-line-indent" className="block">
               <span className="text-xs font-medium text-slate-600">Indentasi Awal</span>
               <select
+                id="rule-first-line-indent"
+                name="firstLineIndentCm"
                 value={rule.firstLineIndentCm}
                 onChange={(e) =>
                   onChange({
@@ -1214,7 +1254,7 @@ export function RuleSelector({
                     firstLineIndentCm: parseFloat(e.target.value),
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base tabular-nums text-slate-900 focus:border-indigo-500 focus:outline-none"
               >
                 {!BASE_INDENT_OPTIONS.includes(
                   rule.firstLineIndentCm as (typeof BASE_INDENT_OPTIONS)[number]
@@ -1231,9 +1271,11 @@ export function RuleSelector({
               </select>
             </label>
 
-            <label className="block">
+            <label htmlFor="rule-h1-center" className="block">
               <span className="text-xs font-medium text-slate-600">Posisi H1</span>
               <select
+                id="rule-h1-center"
+                name="h1Center"
                 value={rule.headings.h1Center ? "center" : "left"}
                 onChange={(e) => updateHeadings({ h1Center: e.target.value === "center" })}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-base text-slate-900 focus:border-indigo-500 focus:outline-none"
@@ -1253,6 +1295,7 @@ export function RuleSelector({
             </label>
             <select
               id="page-number-position"
+              name="pageNumberPosition"
               value={currentPagePosition}
               onChange={(e) =>
                 updatePageNumberingPosition(
@@ -1267,7 +1310,7 @@ export function RuleSelector({
                 Skripsi Klasik (Awal Bab Bawah, Lanjutan Atas)
               </option>
             </select>
-            <p className="text-[11px] leading-relaxed text-slate-500">
+            <p className="text-pretty text-[11px] leading-relaxed text-slate-500">
               {currentPagePosition === "chapter-bottom-else-top-right"
                 ? processingMode === "standard"
                   ? "Awal bab di bawah tengah, halaman lanjutan bab di kanan atas. Aktifkan Mode AI Pintar agar section bab dibentuk otomatis."
@@ -1279,8 +1322,13 @@ export function RuleSelector({
           </div>
 
           <div className="flex flex-wrap gap-2 pt-0.5 text-xs text-slate-700">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+            <label
+              htmlFor="rule-h1-uppercase"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 sm:min-h-9"
+            >
               <input
+                id="rule-h1-uppercase"
+                name="h1Uppercase"
                 type="checkbox"
                 checked={Boolean(rule.headings.h1Uppercase)}
                 onChange={(e) => updateHeadings({ h1Uppercase: e.target.checked })}
@@ -1288,8 +1336,13 @@ export function RuleSelector({
               />
               <span>H1 Huruf Kapital</span>
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+            <label
+              htmlFor="rule-h1-page-break"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 sm:min-h-9"
+            >
               <input
+                id="rule-h1-page-break"
+                name="h1PageBreak"
                 type="checkbox"
                 checked={Boolean(rule.headings.h1PageBreak)}
                 onChange={(e) => updateHeadings({ h1PageBreak: e.target.checked })}
@@ -1297,8 +1350,13 @@ export function RuleSelector({
               />
               <span>H1 Pindah Halaman</span>
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+            <label
+              htmlFor="rule-indent-subheadings"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 sm:min-h-9"
+            >
               <input
+                id="rule-indent-subheadings"
+                name="indentSubheadings"
                 type="checkbox"
                 checked={Boolean(rule.headings.indentSubheadings)}
                 onChange={(e) => updateHeadings({ indentSubheadings: e.target.checked })}
@@ -1306,8 +1364,13 @@ export function RuleSelector({
               />
               <span>H3/H4 Menjorok</span>
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+            <label
+              htmlFor="rule-indent-body"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 sm:min-h-9"
+            >
               <input
+                id="rule-indent-body"
+                name="indentBodyUnderSubheadings"
                 type="checkbox"
                 checked={Boolean(rule.headings.indentBodyUnderSubheadings)}
                 onChange={(e) =>
@@ -1317,8 +1380,13 @@ export function RuleSelector({
               />
               <span>Isi Ikut Indent Sub-bab</span>
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+            <label
+              htmlFor="rule-no-first-line-after-heading"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 sm:min-h-9"
+            >
               <input
+                id="rule-no-first-line-after-heading"
+                name="noFirstLineIndentAfterHeading"
                 type="checkbox"
                 checked={Boolean(rule.noFirstLineIndentAfterHeading)}
                 onChange={(e) =>
@@ -1337,6 +1405,9 @@ export function RuleSelector({
 
           <div className="flex gap-2 pt-1">
             <input
+              id="custom-preset-name"
+              name="customPresetName"
+              aria-label="Nama preset kampus"
               type="text"
               placeholder="Nama preset kampus (mis. Laporan MDP)"
               value={customName}
@@ -1347,9 +1418,9 @@ export function RuleSelector({
               type="button"
               onClick={() => handleSaveCustom()}
               disabled={!customName.trim()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <BookmarkPlus className="h-3.5 w-3.5" />
+              <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
               Simpan
             </button>
           </div>

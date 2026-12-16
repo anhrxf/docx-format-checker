@@ -1044,25 +1044,29 @@ export default function HomePage() {
   const isAwaitingTemplate = ruleSourceTab === "template" && !templateAnalysis;
 
   return (
-    <main className="min-h-screen px-4 py-8 sm:px-6 lg:px-8">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="min-h-screen px-4 py-8 focus:outline-none sm:px-6 lg:px-8"
+    >
       <div className="mx-auto max-w-5xl">
         {/* Header */}
         <header className="mb-8 flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
           <div className="min-w-0 flex-1">
             <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
-              <FileCheck2 className="h-3.5 w-3.5" />
+              <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
               RapiLaporan
             </div>
-            <h1 className="mt-2 text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
+            <h1 className="mt-2 text-balance text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
               Cek & Rapikan Format Dokumen Akademik
             </h1>
-            <p className="mt-1 text-sm text-slate-600">
+            <p className="mt-1 text-pretty text-sm text-slate-600">
               Deteksi otomatis margin, kertas A4, font, dan spasi laporan atau skripsi .docx kamu.
             </p>
           </div>
           <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 self-start rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:self-auto md:whitespace-nowrap">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-            <span>100% diproses di browser · Privasi aman</span>
+            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+            <span className="text-pretty">100% diproses di browser · Privasi aman</span>
           </div>
         </header>
 
@@ -1074,7 +1078,7 @@ export default function HomePage() {
           >
             <div className="flex min-w-0 items-center gap-2">
               <Sparkles className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
-              <p className="min-w-0">
+              <p className="min-w-0 text-pretty">
                 Preset dibagikan:{" "}
                 <strong className="font-semibold">&ldquo;{sharedPresetBanner.name}&rdquo;</strong>{" "}
                 aktif
@@ -1095,7 +1099,7 @@ export default function HomePage() {
                     setRule(target);
                     setSharedPresetSaved(true);
                   }}
-                  className="cursor-pointer rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-800"
+                  className="inline-flex min-h-11 cursor-pointer items-center rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                 >
                   Simpan ke Preset Saya
                 </button>
@@ -1104,7 +1108,7 @@ export default function HomePage() {
                 type="button"
                 onClick={() => setSharedPresetBanner(null)}
                 aria-label="Tutup banner preset dibagikan"
-                className="rounded-md p-1 text-indigo-700 hover:bg-indigo-100"
+                className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md p-1 text-indigo-700 transition-colors hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -1141,21 +1145,23 @@ export default function HomePage() {
             />
 
             <div
-              className={`rounded-2xl border p-5 shadow-sm transition ${
+              className={`rounded-2xl border p-5 shadow-sm transition-opacity ${
                 isAwaitingTemplate
                   ? "border-slate-200/80 bg-white/75 opacity-70"
                   : "border-slate-200 bg-white"
               }`}
             >
               <div className="mb-3 flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-slate-900">2. Upload Laporan Target (.docx)</h2>
+                <h2 className="text-balance text-base font-semibold text-slate-900">
+                  2. Upload Laporan Target (.docx)
+                </h2>
                 {file && !isAwaitingTemplate && (
                   <button
                     type="button"
                     onClick={handleReset}
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600"
+                    className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-600 transition-colors hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     Ganti File
                   </button>
                 )}
@@ -1163,12 +1169,22 @@ export default function HomePage() {
 
               {isAwaitingTemplate && (
                 <div className="mb-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-                  <span>Unggah contoh template dulu di langkah 1.</span>
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+                  <span className="text-pretty">Unggah contoh template dulu di langkah 1.</span>
                 </div>
               )}
 
               <div
+                role="button"
+                tabIndex={isAwaitingTemplate ? -1 : 0}
+                aria-label="Upload file laporan target .docx"
+                onKeyDown={(e) => {
+                  if (isAwaitingTemplate) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    inputRef.current?.click();
+                  }
+                }}
                 onDragOver={(e) => {
                   if (isAwaitingTemplate) return;
                   e.preventDefault();
@@ -1186,7 +1202,7 @@ export default function HomePage() {
                   inputRef.current?.click();
                 }}
                 aria-disabled={isAwaitingTemplate}
-                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition ${
+                className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                   isAwaitingTemplate
                     ? "cursor-not-allowed border-slate-200 bg-slate-100/80 text-slate-400"
                     : dragActive
@@ -1196,26 +1212,29 @@ export default function HomePage() {
               >
                 {isAwaitingTemplate ? (
                   <>
-                    <Lock className="h-8 w-8 text-slate-400" />
+                    <Lock className="h-8 w-8 text-slate-400" aria-hidden="true" />
                     <p className="mt-3 text-sm font-semibold text-slate-600">
                       Menunggu contoh template (.docx)
                     </p>
-                    <p className="mt-1 text-xs text-slate-500">
+                    <p className="mt-1 text-pretty text-xs text-slate-500">
                       Unggah contoh template dulu di langkah 1 untuk mengaktifkan upload laporan.
                     </p>
                   </>
                 ) : (
                   <>
-                    <Upload className="h-8 w-8 text-indigo-600" />
+                    <Upload className="h-8 w-8 text-indigo-600" aria-hidden="true" />
                     <p className="mt-3 text-sm font-semibold text-slate-800">
                       {file ? file.name : "Tarik file .docx ke sini atau klik untuk memilih"}
                     </p>
-                    <p className="mt-1 text-xs text-slate-500">
+                    <p className="mt-1 text-pretty text-xs text-slate-500">
                       Hanya mendukung Microsoft Word (.docx)
                     </p>
                   </>
                 )}
                 <input
+                  id="target-docx-file"
+                  name="targetDocxFile"
+                  aria-label="Pilih file laporan .docx"
                   ref={inputRef}
                   type="file"
                   accept=".docx"
@@ -1226,7 +1245,7 @@ export default function HomePage() {
               </div>
 
               {error && (
-                <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-pretty text-xs font-medium text-rose-700">
                   {error}
                 </p>
               )}
@@ -1236,7 +1255,7 @@ export default function HomePage() {
                   type="button"
                   disabled={isAwaitingTemplate || loading || sampleLoading}
                   onClick={handleLoadDemoReport}
-                  className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {sampleLoading ? (
                     <>
@@ -1251,7 +1270,7 @@ export default function HomePage() {
                   )}
                 </button>
 
-                <p className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
+                <p className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-pretty text-xs leading-relaxed text-slate-600">
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                   <span>
                     {processingMode === "ai"
@@ -1267,8 +1286,10 @@ export default function HomePage() {
           <div className="min-w-0 lg:col-span-7">
             {loading ? (
               <div className="flex h-64 flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-8 text-slate-500 shadow-sm">
-                <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
-                <p className="mt-3 text-sm font-medium">Menganalisis struktur dokumen...</p>
+                <Loader2 className="h-8 w-8 animate-spin text-indigo-600" aria-hidden="true" />
+                <p className="mt-3 text-pretty text-sm font-medium">
+                  Menganalisis struktur dokumen...
+                </p>
               </div>
             ) : report ? (
               <div className="space-y-4">
@@ -1278,7 +1299,7 @@ export default function HomePage() {
                       type="button"
                       aria-pressed={resultTab === "audit"}
                       onClick={() => setResultTab("audit")}
-                      className={`min-h-11 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                      className={`min-h-11 rounded-lg px-4 text-base font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                         resultTab === "audit"
                           ? "bg-slate-800 text-white"
                           : "text-slate-700 hover:bg-slate-100"
@@ -1290,7 +1311,7 @@ export default function HomePage() {
                       type="button"
                       aria-pressed={resultTab === "preview"}
                       onClick={() => setResultTab("preview")}
-                      className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-4 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                      className={`inline-flex min-h-11 items-center gap-2 rounded-lg px-4 text-base font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
                         resultTab === "preview"
                           ? "bg-slate-800 text-white"
                           : "text-slate-700 hover:bg-slate-100"
@@ -1311,7 +1332,7 @@ export default function HomePage() {
                       setFeedbackCopied(false);
                       setFeedbackOpen(true);
                     }}
-                    className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                    className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-10"
                   >
                     <MessageSquareWarning className="h-3.5 w-3.5" aria-hidden="true" />
                     Laporkan Hasil Aneh
@@ -1328,7 +1349,7 @@ export default function HomePage() {
                     }`}
                   >
                     <span
-                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-pretty text-[11px] font-semibold tabular-nums ring-1 ${
                         aiStatusPill.tone === "ai"
                           ? "bg-white text-emerald-800 ring-emerald-200"
                           : "bg-white text-amber-900 ring-amber-300"
@@ -1340,7 +1361,7 @@ export default function HomePage() {
                       type="button"
                       onClick={() => setAiResultStatus(null)}
                       aria-label="Tutup status AI"
-                      className="rounded p-0.5 text-slate-500 hover:bg-white/70 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded p-0.5 text-slate-500 transition-colors hover:bg-white/70 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -1401,7 +1422,7 @@ export default function HomePage() {
                           <button
                             type="button"
                             onClick={handleDownloadFixedDocx}
-                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700 focus-visible:ring-offset-2"
+                            className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
                           >
                             <Download className="h-4 w-4" aria-hidden="true" />
                             Unduh .docx
@@ -1410,7 +1431,7 @@ export default function HomePage() {
                             type="button"
                             disabled={pdfProgress !== null}
                             onClick={handleDownloadPdf}
-                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                            className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold tabular-nums text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
                           >
                             <FileDown className="h-4 w-4" aria-hidden="true" />
                             {pdfProgress
@@ -1424,13 +1445,13 @@ export default function HomePage() {
                             disabled={exportingVectorPdf}
                             onClick={handleVectorPdfPrint}
                             title="Disarankan untuk dokumen panjang 50+ halaman agar teks tetap dapat dipilih."
-                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-4 text-base font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                            className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-4 text-base font-medium text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
                           >
                             <Printer className="h-4 w-4" aria-hidden="true" />
                             {exportingVectorPdf ? "Menyiapkan cetak..." : "PDF Vektor (Cetak)"}
                           </button>
                         </div>
-                        <p className="mt-2 text-sm text-slate-600">
+                        <p className="mt-2 text-pretty text-sm text-slate-600">
                           PDF vektor disarankan untuk skripsi atau dokumen 50+ halaman yang
                           membutuhkan teks tetap dapat dipilih.
                         </p>
@@ -1448,7 +1469,7 @@ export default function HomePage() {
                             <p className="font-bold text-emerald-950">
                               1 Langkah Terakhir di Microsoft Word
                             </p>
-                            <p className="mt-0.5 text-emerald-900">
+                            <p className="mt-0.5 text-pretty text-emerald-900">
                               Buka file <code>.docx</code> hasil unduhan → tekan{" "}
                               <strong>Ctrl + A</strong> lalu <strong>F9</strong> (Windows) atau{" "}
                               <strong>Cmd + A</strong> → klik kanan → <strong>Update Field</strong>{" "}
@@ -1462,7 +1483,7 @@ export default function HomePage() {
                           type="button"
                           onClick={() => setShowWordChecklist(false)}
                           aria-label="Tutup panduan Word"
-                          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-emerald-800 hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                          className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-emerald-800 transition-colors hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:h-8 sm:w-8 sm:min-h-8 sm:min-w-8"
                         >
                           <X className="h-4 w-4" aria-hidden="true" />
                         </button>
@@ -1525,11 +1546,11 @@ export default function HomePage() {
               </div>
             ) : (
               <div className="flex h-full min-h-70 flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white/70 p-8 text-center">
-                <FileCheck2 className="h-10 w-10 text-slate-300" />
+                <FileCheck2 className="h-10 w-10 text-slate-300" aria-hidden="true" />
                 <p className="mt-3 text-sm font-semibold text-slate-700">
                   Belum ada dokumen yang diperiksa
                 </p>
-                <p className="mt-1 max-w-sm text-xs text-slate-500">
+                <p className="mt-1 max-w-sm text-pretty text-xs text-slate-500">
                   Pilih preset aturan atau unggah contoh template di sebelah kiri, lalu upload file{" "}
                   <code>.docx</code> laporan yang ingin dirapikan agar formatnya mengikuti aturan tersebut.
                 </p>
@@ -1550,13 +1571,13 @@ export default function HomePage() {
           }}
         >
           <div className="mb-2 flex items-center justify-between gap-3">
-            <h2 className="min-w-0 truncate text-base font-semibold text-slate-900">
+            <h2 className="min-w-0 truncate text-balance text-base font-semibold text-slate-900">
               Preview Dokumen
             </h2>
             <button
               type="button"
               onClick={() => setPreviewFullscreen(false)}
-              className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-base font-semibold text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
             >
               <X className="h-4 w-4" aria-hidden="true" />
               Tutup
@@ -1602,8 +1623,10 @@ export default function HomePage() {
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-lg">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Laporkan Hasil Aneh</h2>
-                <p className="mt-0.5 text-xs text-slate-600">
+                <h2 className="text-balance text-base font-bold text-slate-900">
+                  Laporkan Hasil Aneh
+                </h2>
+                <p className="mt-0.5 text-pretty text-xs text-slate-600">
                   Hanya metadata teknis di bawah ini yang disertakan — isi dokumen Anda tidak pernah dikirim.
                 </p>
               </div>
@@ -1611,7 +1634,7 @@ export default function HomePage() {
                 type="button"
                 onClick={() => setFeedbackOpen(false)}
                 aria-label="Tutup dialog laporan"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:h-8 sm:w-8 sm:min-h-8 sm:min-w-8"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -1625,7 +1648,7 @@ export default function HomePage() {
               <button
                 type="button"
                 onClick={handleCopyFeedbackMetadata}
-                className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-sm font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
               >
                 {feedbackCopied ? (
                   <>
@@ -1647,7 +1670,7 @@ export default function HomePage() {
                     ? "noopener noreferrer"
                     : undefined
                 }
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-sm font-semibold text-white hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-sm font-semibold text-white transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
               >
                 <ExternalLink className="h-4 w-4" aria-hidden="true" />
                 Kirim Laporan

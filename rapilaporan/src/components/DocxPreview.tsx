@@ -693,7 +693,7 @@ export function DocxPreview({
   ];
 
   const buttonClass =
-    "inline-flex min-h-11 items-center justify-center rounded-lg border px-3 text-base font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1";
+    "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-lg border px-3 text-base font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1";
 
   return (
     <section
@@ -709,12 +709,12 @@ export function DocxPreview({
               <p className="truncate text-sm font-semibold text-slate-800">{fileName}</p>
             )}
             {undoCount > 0 && (
-              <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+              <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold tabular-nums text-indigo-800">
                 {undoCount} edit
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-600">
+          <p className="text-sm tabular-nums text-slate-600">
             {pageCount === null ? "Jumlah halaman belum tersedia" : `${pageCount} halaman`}
           </p>
         </div>
@@ -867,7 +867,7 @@ export function DocxPreview({
         >
           <div className="flex min-w-0 items-start gap-2">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-            <p className="leading-relaxed">
+            <p className="text-pretty leading-relaxed">
               {tocFieldNotice} Buka di Word lalu tekan <strong>Ctrl + A</strong> →{" "}
               <strong>F9</strong> agar nomor halaman otomatis menyesuaikan.
             </p>
@@ -877,7 +877,7 @@ export function DocxPreview({
               type="button"
               onClick={onDismissTocFieldNotice}
               aria-label="Tutup pemberitahuan Daftar Isi Field"
-              className="rounded p-0.5 text-emerald-800 hover:bg-emerald-100"
+              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded p-0.5 text-emerald-800 transition-colors hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -916,12 +916,12 @@ export function DocxPreview({
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
             <div>
               <p className="font-semibold">Preview tidak dapat dimuat</p>
-              <p className="mt-1 break-words text-sm">{error}</p>
+              <p className="mt-1 break-words text-pretty text-sm">{error}</p>
             </div>
           </div>
         )}
         {!activeBlob && !error && (
-          <p className="flex min-h-48 items-center justify-center text-base text-slate-600">
+          <p className="flex min-h-48 items-center justify-center text-pretty text-base text-slate-600">
             Belum ada dokumen untuk ditampilkan.
           </p>
         )}
@@ -965,7 +965,7 @@ export function DocxPreview({
             type="button"
             onClick={() => setLockNotice(null)}
             aria-label="Tutup pemberitahuan"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-amber-800 hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+            className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-amber-800 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:h-8 sm:w-8 sm:min-h-8 sm:min-w-8"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -981,7 +981,7 @@ export function DocxPreview({
         >
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold text-white">
+              <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold tabular-nums text-white">
                 Paragraf #{selectedMeta.paragraphIndex + 1}
               </span>
               <span className="text-xs text-slate-500">
@@ -1000,7 +1000,7 @@ export function DocxPreview({
                       disabled={applying}
                       aria-pressed={active}
                       onClick={() => handleAlignQuick(value)}
-                      className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50 ${
+                      className={`inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:opacity-50 sm:min-h-9 ${
                         active
                           ? "border-slate-800 bg-slate-800 text-white"
                           : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
@@ -1013,9 +1013,14 @@ export function DocxPreview({
                 })}
               </div>
 
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+              <label
+                htmlFor="paragraph-role-select"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600"
+              >
                 <span>Peran:</span>
                 <select
+                  id="paragraph-role-select"
+                  name="paragraphRole"
                   aria-label="Peran blok paragraf"
                   disabled={applying}
                   value={selectedMeta.currentRole ?? ""}
@@ -1023,7 +1028,7 @@ export function DocxPreview({
                     const val = e.target.value as ParagraphRole | "";
                     if (val) handleRoleChange(val);
                   }}
-                  className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base font-medium text-slate-800 focus:border-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-600/20 disabled:opacity-50"
+                  className="min-h-11 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base font-medium text-slate-800 focus:border-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-600/20 disabled:opacity-50 sm:min-h-9"
                 >
                   <option value="" disabled>
                     Pilih peran...
@@ -1038,6 +1043,8 @@ export function DocxPreview({
           </div>
 
           <textarea
+            id="paragraph-draft-textarea"
+            name="paragraphDraftText"
             ref={textareaRef}
             rows={3}
             value={draftText}
@@ -1058,7 +1065,7 @@ export function DocxPreview({
           {editError && (
             <p
               role="alert"
-              className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+              className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-pretty text-xs font-medium text-rose-800"
             >
               {editError}
             </p>
@@ -1071,7 +1078,7 @@ export function DocxPreview({
                   type="button"
                   disabled={applying}
                   onClick={handleDeleteParagraph}
-                  className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-base font-medium text-rose-700 transition hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-base font-medium text-rose-700 transition-colors hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                   Hapus Paragraf
@@ -1084,7 +1091,7 @@ export function DocxPreview({
                 type="button"
                 disabled={applying}
                 onClick={handleCancelEdit}
-                className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 text-base font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:opacity-50"
+                className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-lg border border-slate-300 bg-white px-4 text-base font-medium text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:opacity-50"
               >
                 Batal
               </button>
@@ -1092,7 +1099,7 @@ export function DocxPreview({
                 type="button"
                 disabled={applying}
                 onClick={handleSaveText}
-                className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-700 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
+                className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-base font-semibold text-white transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
               >
                 {applying ? (
                   <>
@@ -1111,7 +1118,7 @@ export function DocxPreview({
         </div>
       )}
 
-      <p className="border-t border-slate-100 bg-white px-3 py-2 text-xs leading-relaxed text-slate-500">
+      <p className="border-t border-slate-100 bg-white px-3 py-2 text-pretty text-xs leading-relaxed text-slate-500">
         {PREVIEW_NOTE}
       </p>
     </section>

@@ -79,7 +79,7 @@ export function QualityDiagnosticsCard({
           type="button"
           aria-expanded={openPlaceholder}
           onClick={() => setOpenPlaceholder((prev) => !prev)}
-          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <FileWarning
@@ -92,7 +92,7 @@ export function QualityDiagnosticsCard({
               Sisa Placeholder Template
             </span>
             <span
-              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
                 placeholders.length > 0
                   ? "bg-amber-100 text-amber-900"
                   : "bg-emerald-100 text-emerald-800"
@@ -111,12 +111,12 @@ export function QualityDiagnosticsCard({
         {openPlaceholder && (
           <div className="border-t border-slate-100 px-4 py-3">
             {loading ? (
-              <div className="flex items-center gap-2 text-xs text-slate-500">
+              <div className="flex items-center gap-2 text-pretty text-xs text-slate-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 Memindai sisa placeholder dan catatan template...
               </div>
             ) : placeholders.length === 0 ? (
-              <div className="flex items-center gap-2 text-xs font-medium text-emerald-800">
+              <div className="flex items-center gap-2 text-pretty text-xs font-medium text-emerald-800">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
                 Tidak ada sisa panduan template, kurung placeholder, atau token dummy.
               </div>
@@ -144,7 +144,7 @@ export function QualityDiagnosticsCard({
                       <button
                         type="button"
                         onClick={() => onJumpToParagraph(item.paragraphIndex!)}
-                        className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                        className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9"
                       >
                         Edit / Hapus
                         <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -164,7 +164,7 @@ export function QualityDiagnosticsCard({
           type="button"
           aria-expanded={openCitation}
           onClick={() => setOpenCitation((prev) => !prev)}
-          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <BookOpenCheck
@@ -177,7 +177,7 @@ export function QualityDiagnosticsCard({
               Cross-Check Sitasi &amp; Daftar Pustaka
             </span>
             <span
-              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
                 citationIssueCount > 0
                   ? "bg-amber-100 text-amber-900"
                   : "bg-emerald-100 text-emerald-800"
@@ -196,24 +196,24 @@ export function QualityDiagnosticsCard({
         {openCitation && (
           <div className="border-t border-slate-100 px-4 py-3">
             {loading || !citationAudit ? (
-              <div className="flex items-center gap-2 text-xs text-slate-500">
+              <div className="flex items-center gap-2 text-pretty text-xs text-slate-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 Mencocokkan sitasi dalam teks dengan Daftar Pustaka...
               </div>
             ) : !citationAudit.hasBibliography &&
               citationAudit.totalInTextCitations === 0 ? (
-              <p className="text-xs text-slate-600">
+              <p className="text-pretty text-xs text-slate-600">
                 Belum terdeteksi sitasi bergaya APA maupun bagian Daftar Pustaka pada dokumen.
               </p>
             ) : (
               <div className="space-y-3">
-                <p className="text-xs text-slate-600">
+                <p className="text-pretty text-xs tabular-nums text-slate-600">
                   Terdeteksi <strong>{citationAudit.totalInTextCitations}</strong> sitasi dalam teks dan{" "}
                   <strong>{citationAudit.totalBibliographyEntries}</strong> entri Daftar Pustaka.
                 </p>
 
                 {citationIssueCount === 0 ? (
-                  <div className="flex items-center gap-2 text-xs font-medium text-emerald-800">
+                  <div className="flex items-center gap-2 text-pretty text-xs font-medium text-emerald-800">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
                     Seluruh sitasi dan entri Daftar Pustaka cocok serta tersusun alfabetis A–Z.
                   </div>
@@ -221,7 +221,7 @@ export function QualityDiagnosticsCard({
                   <div className="space-y-2.5">
                     {citationAudit.missingFromBibliography.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="flex items-center gap-1.5 text-xs font-semibold text-rose-800">
+                        <p className="flex items-center gap-1.5 text-xs font-semibold tabular-nums text-rose-800">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           Sitasi belum ada di Daftar Pustaka ({citationAudit.missingFromBibliography.length})
                         </p>
@@ -238,7 +238,7 @@ export function QualityDiagnosticsCard({
                                 <button
                                   type="button"
                                   onClick={() => onJumpToParagraph(item.paragraphIndex)}
-                                  className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border border-rose-200 bg-white px-2 text-[11px] font-semibold text-rose-800 hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600"
+                                  className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md border border-rose-200 bg-white px-2 text-[11px] font-semibold text-rose-800 transition-colors hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                                 >
                                   Lihat Paragraf
                                   <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
@@ -252,7 +252,7 @@ export function QualityDiagnosticsCard({
 
                     {citationAudit.uncitedInText.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="text-xs font-semibold text-amber-900">
+                        <p className="text-xs font-semibold tabular-nums text-amber-900">
                           Entri Daftar Pustaka belum dikutip di naskah ({citationAudit.uncitedInText.length})
                         </p>
                         <ul className="space-y-1.5">
@@ -268,7 +268,7 @@ export function QualityDiagnosticsCard({
                                 <button
                                   type="button"
                                   onClick={() => onJumpToParagraph(item.paragraphIndex)}
-                                  className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-200 bg-white px-2 text-[11px] font-semibold text-amber-900 hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-200 bg-white px-2 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                                 >
                                   Buka Entri
                                   <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
@@ -283,7 +283,7 @@ export function QualityDiagnosticsCard({
                     {citationAudit.alphabeticalIssues.length > 0 && (
                       <div className="space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-xs font-semibold text-slate-800">
+                          <p className="text-xs font-semibold tabular-nums text-slate-800">
                             Urutan Daftar Pustaka belum alfabetis A–Z ({citationAudit.alphabeticalIssues.length})
                           </p>
                           {onSortBibliography && (
@@ -291,7 +291,7 @@ export function QualityDiagnosticsCard({
                               type="button"
                               disabled={sortingBibliography}
                               onClick={onSortBibliography}
-                              className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-900 transition hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-900 transition-colors hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60 sm:min-h-8"
                             >
                               {sortingBibliography ? (
                                 <>
@@ -322,7 +322,7 @@ export function QualityDiagnosticsCard({
                                 <button
                                   type="button"
                                   onClick={() => onJumpToParagraph(item.paragraphIndex)}
-                                  className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-800 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                                 >
                                   Buka Entri
                                   <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
@@ -347,7 +347,7 @@ export function QualityDiagnosticsCard({
           type="button"
           aria-expanded={openCaption}
           onClick={() => setOpenCaption((prev) => !prev)}
-          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+          className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <ListOrdered
@@ -360,7 +360,7 @@ export function QualityDiagnosticsCard({
               Audit Caption Tabel &amp; Gambar
             </span>
             <span
-              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${
                 captionIssueCount > 0
                   ? "bg-amber-100 text-amber-900"
                   : "bg-emerald-100 text-emerald-800"
@@ -383,18 +383,18 @@ export function QualityDiagnosticsCard({
         {openCaption && (
           <div className="border-t border-slate-100 px-4 py-3">
             {loading || !captionAudit ? (
-              <div className="flex items-center gap-2 text-xs text-slate-500">
+              <div className="flex items-center gap-2 text-pretty text-xs text-slate-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 Memeriksa nomor urut &amp; posisi caption Tabel/Gambar...
               </div>
             ) : totalCaptions === 0 ? (
-              <p className="text-xs text-slate-600">
+              <p className="text-pretty text-xs text-slate-600">
                 Belum terdeteksi caption Tabel atau Gambar pada dokumen.
               </p>
             ) : (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs text-slate-600">
+                  <p className="text-pretty text-xs tabular-nums text-slate-600">
                     Terdeteksi <strong>{captionAudit.tables.length}</strong> caption Tabel dan{" "}
                     <strong>{captionAudit.figures.length}</strong> caption Gambar.
                   </p>
@@ -404,7 +404,7 @@ export function QualityDiagnosticsCard({
                         type="button"
                         disabled={renumberingCaptions}
                         onClick={() => onRenumberCaptions("sequential")}
-                        className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-900 transition hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                        className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-900 transition-colors hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60 sm:min-h-8"
                       >
                         {renumberingCaptions ? (
                           <>
@@ -419,7 +419,7 @@ export function QualityDiagnosticsCard({
                         type="button"
                         disabled={renumberingCaptions}
                         onClick={() => onRenumberCaptions("per-chapter")}
-                        className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 disabled:cursor-wait disabled:opacity-60"
+                        className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60 sm:min-h-8"
                       >
                         Per Bab (1.1, 2.1)
                       </button>
@@ -430,7 +430,7 @@ export function QualityDiagnosticsCard({
                 {captionNotice && (
                   <div
                     role="status"
-                    className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-950"
+                    className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-pretty text-xs text-emerald-950"
                   >
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
@@ -441,7 +441,7 @@ export function QualityDiagnosticsCard({
                         type="button"
                         onClick={onDismissCaptionNotice}
                         aria-label="Tutup pemberitahuan sinkronisasi caption"
-                        className="rounded p-0.5 text-emerald-800 hover:bg-emerald-100"
+                        className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded p-0.5 text-emerald-800 transition-colors hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                       >
                         <X className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -450,7 +450,7 @@ export function QualityDiagnosticsCard({
                 )}
 
                 {captionIssueCount === 0 ? (
-                  <div className="flex items-center gap-2 text-xs font-medium text-emerald-800">
+                  <div className="flex items-center gap-2 text-pretty text-xs font-medium text-emerald-800">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
                     Urutan nomor dan posisi caption Tabel/Gambar sudah sesuai.
                   </div>
@@ -458,7 +458,7 @@ export function QualityDiagnosticsCard({
                   <div className="space-y-2.5">
                     {captionAudit.sequenceIssues.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                        <p className="flex items-center gap-1.5 text-xs font-semibold tabular-nums text-amber-900">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           Nomor Urut Caption Tidak Konsisten ({captionAudit.sequenceIssues.length})
                         </p>
@@ -480,7 +480,7 @@ export function QualityDiagnosticsCard({
                                 <button
                                   type="button"
                                   onClick={() => onJumpToParagraph(item.paragraphIndex)}
-                                  className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-200 bg-white px-2 text-[11px] font-semibold text-amber-900 hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-200 bg-white px-2 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                                 >
                                   Lihat Paragraf
                                   <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
@@ -494,7 +494,7 @@ export function QualityDiagnosticsCard({
 
                     {captionAudit.positionIssues.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="flex items-center gap-1.5 text-xs font-semibold text-rose-800">
+                        <p className="flex items-center gap-1.5 text-xs font-semibold tabular-nums text-rose-800">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           Posisi Caption Perlu Dipindahkan ({captionAudit.positionIssues.length})
                         </p>
@@ -516,7 +516,7 @@ export function QualityDiagnosticsCard({
                                 <button
                                   type="button"
                                   onClick={() => onJumpToParagraph(item.paragraphIndex)}
-                                  className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-rose-200 bg-white px-2 text-[11px] font-semibold text-rose-800 hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600"
+                                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-rose-200 bg-white px-2 text-[11px] font-semibold text-rose-800 transition-colors hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8"
                                 >
                                   Lihat Paragraf
                                   <ArrowUpRight className="h-3 w-3" aria-hidden="true" />

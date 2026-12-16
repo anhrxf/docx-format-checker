@@ -83,3 +83,14 @@ body {
 .docx-pdf-capture .docx-wrapper td[style*="border-top-style: none"][style*="border-bottom-style: none"][style*="border-left-style: none"][style*="border-right-style: none"] {
   border-width: 0 !important;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
