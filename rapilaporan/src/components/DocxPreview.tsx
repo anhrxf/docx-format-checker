@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
   AlignCenter,
@@ -798,55 +799,6 @@ export function DocxPreview({
               </button>
             )}
 
-          {originalBlob && (
-            <div className="flex rounded-lg border border-slate-300 p-0.5">
-              {[
-                { label: "Hasil Dirapikan", original: false },
-                { label: "Dokumen Asli", original: true },
-              ].map(({ label, original }) => (
-                <button
-                  key={label}
-                  type="button"
-                  aria-pressed={showOriginal === original}
-                  onClick={() => {
-                    setShowOriginal(original);
-                    if (original) {
-                      setEditMode(false);
-                      setSelectedMeta(null);
-                      setLockNotice(null);
-                      setEditError(null);
-                    }
-                  }}
-                  className={`${buttonClass} border-transparent px-2 ${
-                    showOriginal === original
-                      ? "bg-slate-800 text-white"
-                      : "bg-white text-slate-700 hover:bg-slate-100"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-1">
-            {zoomOptions.map(({ label, value }) => (
-              <button
-                key={label}
-                type="button"
-                aria-pressed={zoomMode === value}
-                onClick={() => setZoomMode(value)}
-                className={`${buttonClass} px-2 ${
-                  zoomMode === value
-                    ? "border-slate-700 bg-slate-800 text-white"
-                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
           {onOpenFullscreen && (
             <button
               type="button"
@@ -896,89 +848,191 @@ export function DocxPreview({
         </div>
       )}
 
-      <div
-        ref={viewportRef}
-        className={`docx-preview-canvas relative min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 ${
-          isFullscreen ? "h-full" : "max-h-[75vh]"
-        }`}
-      >
-        {isLoading && (
-          <div className="flex min-h-48 items-center justify-center gap-3 text-base font-medium text-slate-700">
-            <Loader2 className="h-5 w-5 animate-spin text-indigo-700" aria-hidden="true" />
-            Memuat preview dokumen...
-          </div>
-        )}
-        {error && (
+      <div className="relative flex min-h-0 min-w-0 w-full flex-1 flex-col">
+        <div
+          ref={viewportRef}
+          className={`docx-preview-canvas relative min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 pb-20 sm:pb-16 ${
+            isFullscreen ? "h-full" : "max-h-[75vh]"
+          }`}
+        >
+          {isLoading && (
+            <div className="flex min-h-48 items-center justify-center gap-3 text-base font-medium text-slate-700">
+              <Loader2 className="h-5 w-5 animate-spin text-indigo-700" aria-hidden="true" />
+              Memuat preview dokumen...
+            </div>
+          )}
+          {error && (
+            <div
+              role="alert"
+              className="mx-auto flex max-w-xl items-start gap-3 rounded-lg border border-rose-300 bg-white p-4 text-base text-rose-900"
+            >
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">Preview tidak dapat dimuat</p>
+                <p className="mt-1 break-words text-pretty text-sm">{error}</p>
+              </div>
+            </div>
+          )}
+          {!activeBlob && !error && (
+            <p className="flex min-h-48 items-center justify-center text-pretty text-base text-slate-600">
+              Belum ada dokumen untuk ditampilkan.
+            </p>
+          )}
           <div
-            role="alert"
-            className="mx-auto flex max-w-xl items-start gap-3 rounded-lg border border-rose-300 bg-white p-4 text-base text-rose-900"
+            ref={sizerRef}
+            style={{ margin: "0 auto" }}
+            className={
+              error || !activeBlob
+                ? "hidden"
+                : isLoading
+                  ? "pointer-events-none invisible fixed -left-[99999px] top-0 opacity-0"
+                  : "relative"
+            }
           >
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-semibold">Preview tidak dapat dimuat</p>
-              <p className="mt-1 break-words text-pretty text-sm">{error}</p>
+            <div
+              ref={renderContainerRef}
+              onClick={handleParagraphClick}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                transformOrigin: "top left",
+              }}
+              className="[&[data-edit-mode='true']_p[data-surgical-editable='true']]:cursor-pointer [&[data-edit-mode='true']_p[data-surgical-editable='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:bg-slate-100/70 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-slate-500 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-locked='true']]:cursor-not-allowed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:bg-amber-50/60 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-amber-600 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-selected='true']]:bg-indigo-50/70 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-indigo-700 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-offset-2"
+            />
+          </div>
+          <div ref={styleContainerRef} className="hidden" aria-hidden="true" />
+        </div>
+
+        {/* Floating Pill Kontrol Perbandingan & Zoom */}
+        {activeBlob && !error && (
+          <div className="pointer-events-none absolute inset-x-2 bottom-3 z-20 flex justify-center">
+            <div
+              role="toolbar"
+              aria-label="Kontrol tampilan dan zoom preview"
+              className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-slate-200/90 bg-white/92 px-2 py-1.5 shadow-md backdrop-blur-md"
+            >
+              {originalBlob && (
+                <div
+                  role="group"
+                  aria-label="Pembanding dokumen"
+                  className="flex items-center gap-0.5 rounded-full bg-slate-100/90 p-0.5"
+                >
+                  {[
+                    { label: "Hasil Dirapikan", original: false },
+                    { label: "Dokumen Asli", original: true },
+                  ].map(({ label, original }) => {
+                    const active = showOriginal === original;
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setShowOriginal(original);
+                          if (original) {
+                            setEditMode(false);
+                            setSelectedMeta(null);
+                            setLockNotice(null);
+                            setEditError(null);
+                          }
+                        }}
+                        className={`relative inline-flex min-h-10 cursor-pointer items-center rounded-full px-3 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 ${
+                          active ? "text-white" : "text-slate-700 hover:text-slate-900"
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId={`${isFullscreen ? "fs-" : ""}preview-compare-pill`}
+                            transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                            className="absolute inset-0 rounded-full bg-slate-900 shadow-xs"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="relative z-10">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {originalBlob && (
+                <span aria-hidden="true" className="hidden h-5 w-px bg-slate-200 sm:inline-block" />
+              )}
+
+              <div
+                role="group"
+                aria-label="Ukuran zoom preview"
+                className="flex flex-wrap items-center gap-0.5 rounded-full bg-slate-100/90 p-0.5"
+              >
+                {zoomOptions.map(({ label, value }) => {
+                  const active = zoomMode === value;
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setZoomMode(value)}
+                      className={`relative inline-flex min-h-10 cursor-pointer items-center rounded-full px-2.5 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 ${
+                        active ? "text-white" : "text-slate-700 hover:text-slate-900"
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId={`${isFullscreen ? "fs-" : ""}preview-zoom-pill`}
+                          transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                          className="absolute inset-0 rounded-full bg-indigo-700 shadow-xs"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="relative z-10">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )}
-        {!activeBlob && !error && (
-          <p className="flex min-h-48 items-center justify-center text-pretty text-base text-slate-600">
-            Belum ada dokumen untuk ditampilkan.
-          </p>
-        )}
-        <div
-          ref={sizerRef}
-          style={{ margin: "0 auto" }}
-          className={
-            error || !activeBlob
-              ? "hidden"
-              : isLoading
-                ? "pointer-events-none invisible fixed -left-[99999px] top-0 opacity-0"
-                : "relative"
-          }
-        >
-          <div
-            ref={renderContainerRef}
-            onClick={handleParagraphClick}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              transformOrigin: "top left",
-            }}
-            className="[&[data-edit-mode='true']_p[data-surgical-editable='true']]:cursor-pointer [&[data-edit-mode='true']_p[data-surgical-editable='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:bg-slate-100/70 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-slate-500 [&[data-edit-mode='true']_p[data-surgical-editable='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-locked='true']]:cursor-not-allowed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:bg-amber-50/60 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-1 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-dashed [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-amber-600 [&[data-edit-mode='true']_p[data-surgical-locked='true']:hover]:outline-offset-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:rounded-xs [&[data-edit-mode='true']_p[data-surgical-selected='true']]:bg-indigo-50/70 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-2 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-indigo-700 [&[data-edit-mode='true']_p[data-surgical-selected='true']]:outline-offset-2"
-          />
-        </div>
-        <div ref={styleContainerRef} className="hidden" aria-hidden="true" />
       </div>
 
-      {/* Notifikasi lock paragraf */}
-      {lockNotice && effectiveEditMode && !selectedMeta && (
-        <div
-          role="status"
-          className="flex shrink-0 items-center justify-between gap-3 border-t border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-900"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <Lock className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-            <span className="truncate">{lockNotice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setLockNotice(null)}
-            aria-label="Tutup pemberitahuan"
-            className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-amber-800 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:h-8 sm:w-8 sm:min-h-8 sm:min-w-8"
+      {/* Notifikasi lock paragraf & Panel Sticky Editor Bawah */}
+      <AnimatePresence>
+        {lockNotice && effectiveEditMode && !selectedMeta && (
+          <motion.div
+            key="preview-lock-notice"
+            role="status"
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.18, ease: "easeOut" }}
+            className="flex shrink-0 items-center justify-between gap-3 border-t border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-900"
           >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
+            <div className="flex min-w-0 items-center gap-2">
+              <Lock className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span className="truncate">{lockNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLockNotice(null)}
+              aria-label="Tutup pemberitahuan"
+              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-amber-800 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:h-8 sm:w-8 sm:min-h-8 sm:min-w-8"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </motion.div>
+        )}
 
-      {/* Panel Sticky Editor Bawah */}
-      {selectedMeta && effectiveEditMode && (
-        <div
-          role="region"
-          aria-label={`Edit Paragraf #${selectedMeta.paragraphIndex + 1}`}
-          className="sticky bottom-0 z-20 shrink-0 border-t-2 border-slate-300 bg-white p-3.5 sm:p-4"
-        >
+        {selectedMeta && effectiveEditMode && (
+          <motion.div
+            key="preview-quick-edit-panel"
+            role="region"
+            aria-label={`Edit Paragraf #${selectedMeta.paragraphIndex + 1}`}
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.18, ease: "easeOut" }}
+            className="sticky bottom-0 z-20 shrink-0 border-t-2 border-slate-300 bg-white p-3.5 sm:p-4"
+          >
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold tabular-nums text-white">
@@ -1115,8 +1169,9 @@ export function DocxPreview({
               </button>
             </div>
           </div>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <p className="border-t border-slate-100 bg-white px-3 py-2 text-pretty text-xs leading-relaxed text-slate-500">
         {PREVIEW_NOTE}

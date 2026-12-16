@@ -16,9 +16,11 @@
     "jspdf": "^4.2.1",
     "jszip": "^3.10.2",
     "lucide-react": "^1.84.0",
+    "motion": "^15.0.3",
     "next": "16.4.6",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",

@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState, useSyncExternalStore } from "react";
+import { motion } from "motion/react";
 import {
   SlidersHorizontal,
   Check,
@@ -415,29 +416,49 @@ export function RuleSelector({
       <div className="mb-3 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
         <button
           type="button"
+          aria-pressed={activeSourceTab === "preset"}
           onClick={() => setSourceTab("preset")}
-          className={`min-h-11 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
+          className={`relative min-h-11 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
             activeSourceTab === "preset"
-              ? "bg-white text-slate-900 shadow-xs"
+              ? "text-slate-900"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          Preset Bawaan ({allPresets.length})
+          {activeSourceTab === "preset" && (
+            <motion.span
+              layoutId="rule-source-tab-pill"
+              transition={{ type: "spring", stiffness: 460, damping: 36 }}
+              className="absolute inset-0 rounded-lg bg-white shadow-xs"
+              aria-hidden="true"
+            />
+          )}
+          <span className="relative z-10">Preset Bawaan ({allPresets.length})</span>
         </button>
         <button
           type="button"
+          aria-pressed={activeSourceTab === "template"}
           onClick={() => setSourceTab("template")}
-          className={`inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
+          className={`relative inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9 ${
             activeSourceTab === "template"
-              ? "bg-white text-indigo-700 shadow-xs"
+              ? "text-indigo-700"
               : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Ikuti Template (.docx)</span>
-          {templateAnalysis && (
-            <span className="h-2 w-2 rounded-full bg-emerald-500" title="Template aktif" />
+          {activeSourceTab === "template" && (
+            <motion.span
+              layoutId="rule-source-tab-pill"
+              transition={{ type: "spring", stiffness: 460, damping: 36 }}
+              className="absolute inset-0 rounded-lg bg-white shadow-xs"
+              aria-hidden="true"
+            />
           )}
+          <span className="relative z-10 inline-flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Ikuti Template (.docx)</span>
+            {templateAnalysis && (
+              <span className="h-2 w-2 rounded-full bg-emerald-500" title="Template aktif" />
+            )}
+          </span>
         </button>
       </div>
 

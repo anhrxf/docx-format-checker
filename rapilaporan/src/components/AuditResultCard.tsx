@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { motion } from "motion/react";
 import {
   CheckCircle2,
   AlertTriangle,
@@ -14,6 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { AuditReport } from "@/types/format";
+import { AuditScoreRadial } from "@/components/AuditScoreRadial";
 import type { AutoFixStats } from "@/lib/docxEngine";
 import type {
   AiEditorialCategory,
@@ -267,17 +269,16 @@ export function AuditResultCard({
 }: AuditResultCardProps) {
   const [editorialOpen, setEditorialOpen] = useState(true);
   const [busyWarningKey, setBusyWarningKey] = useState<string | null>(null);
-  const scoreColor =
-    report.score >= 80
-      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
-      : report.score >= 50
-      ? "text-amber-700 bg-amber-50 border-amber-200"
-      : "text-rose-700 bg-rose-50 border-rose-200";
-
   const hasFixableIssues = report.issues.some((i) => i.autoFixable);
+  const headlineReport = afterReport ?? report;
 
   return (
-    <div className="space-y-4">
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
+      className="space-y-4"
+    >
       {/* Kartu Skor */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -315,17 +316,16 @@ export function AuditResultCard({
               )}
             </div>
             <p className="text-pretty text-xs tabular-nums text-slate-500">
-              {report.passedChecks} dari {report.totalChecks} kriteria terpenuhi ·{" "}
-              {report.stats.paragraphCount} paragraf · {report.stats.detectedColumns} kolom
+              {headlineReport.passedChecks} dari {headlineReport.totalChecks} kriteria terpenuhi ·{" "}
+              {headlineReport.stats.paragraphCount} paragraf ·{" "}
+              {headlineReport.stats.detectedColumns} kolom
             </p>
           </div>
 
-          <div className={`rounded-2xl border px-4 py-2.5 text-center ${scoreColor}`}>
-            <p className="text-2xl font-extrabold leading-none tabular-nums">
-              {report.score}%
-            </p>
-            <p className="mt-1 text-[11px] font-semibold uppercase tracking-wide">Skor Format</p>
-          </div>
+          <AuditScoreRadial
+            score={headlineReport.score}
+            beforeScore={afterReport ? report.score : null}
+          />
         </div>
 
         {aiStatusPill?.tone === "fallback" && (
@@ -601,6 +601,6 @@ export function AuditResultCard({
           )}
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }

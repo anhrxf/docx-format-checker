@@ -18,6 +18,7 @@ import {
   Copy,
   Check,
   ExternalLink,
+  Search,
 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import {
@@ -68,6 +69,14 @@ import {
 } from "@/components/AuditResultCard";
 import { QualityDiagnosticsCard } from "@/components/QualityDiagnosticsCard";
 import { DocxPreview } from "@/components/DocxPreview";
+import {
+  MobileBottomNav,
+  type MobileNavSection,
+} from "@/components/MobileBottomNav";
+import {
+  CommandPalette,
+  type CommandPaletteItem,
+} from "@/components/CommandPalette";
 
 type ResultTab = "audit" | "preview";
 
@@ -140,6 +149,7 @@ export default function HomePage() {
   const [showWordChecklist, setShowWordChecklist] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackCopied, setFeedbackCopied] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -1043,11 +1053,154 @@ export default function HomePage() {
 
   const isAwaitingTemplate = ruleSourceTab === "template" && !templateAnalysis;
 
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, []);
+
+  const navigateToSection = (section: MobileNavSection) => {
+    if (section === "audit" && report) {
+      setResultTab("audit");
+    } else if (section === "preview" && (fixedBlob || file)) {
+      setResultTab("preview");
+    }
+    requestAnimationFrame(() => {
+      const target = document.getElementById(`section-${section}`);
+      if (!target) return;
+      const reduce =
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({
+        behavior: reduce ? "auto" : "smooth",
+        block: "start",
+      });
+    });
+  };
+
+  const hasPreviewContent = Boolean(fixedBlob ?? file);
+
+  const commandItems: CommandPaletteItem[] = [
+    {
+      id: "nav-aturan",
+      group: "Navigasi",
+      label: "Lompat ke Aturan Format",
+      subtitle: "Langkah 1 · Pilih preset atau contoh template",
+      keywords: "aturan preset template margin font",
+      icon: "sliders",
+      onSelect: () => navigateToSection("aturan"),
+    },
+    {
+      id: "nav-upload",
+      group: "Navigasi",
+      label: "Lompat ke Upload Dokumen",
+      subtitle: "Langkah 2 · Pilih file .docx atau dokumen contoh",
+      keywords: "upload berkas file docx",
+      icon: "upload",
+      onSelect: () => navigateToSection("upload"),
+    },
+    {
+      id: "nav-audit",
+      group: "Navigasi",
+      label: "Lihat Hasil Audit",
+      subtitle: report
+        ? `Skor ${(afterReport ?? report).score}% · ${(afterReport ?? report).passedChecks}/${(afterReport ?? report).totalChecks} kriteria`
+        : "Unggah dokumen terlebih dahulu",
+      keywords: "skor temuan hasil audit",
+      disabled: !report,
+      icon: "audit",
+      onSelect: () => navigateToSection("audit"),
+    },
+    {
+      id: "nav-preview",
+      group: "Navigasi",
+      label: "Lihat Preview Dokumen",
+      subtitle: hasPreviewContent
+        ? "Pratinjau halaman, zoom, & Edit Cepat"
+        : "Unggah dokumen terlebih dahulu",
+      keywords: "preview pratinjau edit cepat zoom",
+      disabled: !hasPreviewContent,
+      icon: "preview",
+      onSelect: () => navigateToSection("preview"),
+    },
+    {
+      id: "act-autofix",
+      group: "Aksi Cepat",
+      label: "Jalankan Rapikan Otomatis (Auto-Fix)",
+      subtitle: file ? `Proses ${file.name}` : "Unggah dokumen terlebih dahulu",
+      keywords: "rapikan autofix perbaiki",
+      disabled: !file || fixing || isAwaitingTemplate,
+      icon: "sparkles",
+      onSelect: () => {
+        void handleAutoFix();
+      },
+    },
+    {
+      id: "act-fullscreen",
+      group: "Aksi Cepat",
+      label: "Buka Layar Penuh Preview",
+      subtitle: hasPreviewContent
+        ? "Perluas pratinjau ke layar penuh"
+        : "Unggah dokumen terlebih dahulu",
+      keywords: "fullscreen layar penuh",
+      disabled: !hasPreviewContent,
+      icon: "maximize",
+      onSelect: () => {
+        setResultTab("preview");
+        setPreviewFullscreen(true);
+      },
+    },
+    {
+      id: "act-download-docx",
+      group: "Aksi Cepat",
+      label: "Unduh .docx Hasil",
+      subtitle: fixedBlob
+        ? "Simpan file Word yang sudah dirapikan"
+        : "Jalankan Auto-Fix terlebih dahulu",
+      keywords: "download unduh simpan docx word",
+      disabled: !fixedBlob,
+      icon: "download",
+      onSelect: () => handleDownloadFixedDocx(),
+    },
+    {
+      id: "act-toggle-mode",
+      group: "Aksi Cepat",
+      label: autoCorrectTemplate
+        ? "Beralih ke Mode Murni (Ikuti Template)"
+        : "Beralih ke Mode Auto-Correct Struktur",
+      subtitle: `Saat ini: ${autoCorrectTemplate ? "Auto-Correct Aktif" : "Mode Murni"}`,
+      keywords: "mode murni autocorrect template struktur",
+      disabled: templateLoading,
+      icon: "toggle",
+      onSelect: () => {
+        setRuleSourceTab("template");
+        void handleToggleAutoCorrectTemplate(!autoCorrectTemplate);
+      },
+    },
+    ...FORMAT_PRESETS.map((presetItem) => ({
+      id: `preset-${presetItem.id}`,
+      group: "Preset Cepat" as const,
+      label: presetItem.name,
+      subtitle: presetItem.description,
+      keywords: `${presetItem.badge} ${presetItem.paper} ${presetItem.fontFamily}`,
+      icon: "preset" as const,
+      onSelect: () => {
+        setRuleSourceTab("preset");
+        handleRuleChange(presetItem);
+      },
+    })),
+  ];
+
   return (
     <main
       id="main-content"
       tabIndex={-1}
-      className="min-h-screen px-4 py-8 focus:outline-none sm:px-6 lg:px-8"
+      className="min-h-screen px-4 pt-8 pb-24 focus:outline-none sm:px-6 md:pb-8 lg:px-8"
     >
       <div className="mx-auto max-w-5xl">
         {/* Header */}
@@ -1064,9 +1217,23 @@ export default function HomePage() {
               Deteksi otomatis margin, kertas A4, font, dan spasi laporan atau skripsi .docx kamu.
             </p>
           </div>
-          <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 self-start rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:self-auto md:whitespace-nowrap">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-            <span className="text-pretty">100% diproses di browser · Privasi aman</span>
+          <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Buka Command Palette (Ctrl+K)"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 shadow-2xs transition-colors hover:border-indigo-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9"
+            >
+              <Search className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+              <span>Cari Aksi</span>
+              <kbd className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500">
+                Ctrl K
+              </kbd>
+            </button>
+            <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:whitespace-nowrap">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+              <span className="text-pretty">100% diproses di browser · Privasi aman</span>
+            </div>
           </div>
         </header>
 
@@ -1119,33 +1286,36 @@ export default function HomePage() {
         <div className="grid gap-6 lg:grid-cols-12">
           {/* Kolom Kiri: Aturan & Upload */}
           <div className="min-w-0 space-y-5 lg:col-span-5">
-            <RuleSelector
-              rule={rule}
-              onChange={handleRuleChange}
-              sourceTab={ruleSourceTab}
-              onSourceTabChange={setRuleSourceTab}
-              autoCorrectStructure={autoCorrectTemplate}
-              onAutoCorrectChange={handleToggleAutoCorrectTemplate}
-              processingMode={processingMode}
-              onProcessingModeChange={(nextMode) => {
-                cancelPendingOperations();
-                clearFixedPreview();
-                setProcessingMode(nextMode);
-                if (file) {
-                  void runAudit(file, rule, nextMode);
-                }
-              }}
-              templateAnalysis={templateAnalysis}
-              templateLoading={templateLoading}
-              templateError={templateError}
-              fixingTemplate={fixingTemplate}
-              onTemplateUpload={handleTemplateUpload}
-              onClearTemplate={handleClearTemplate}
-              onFixTemplate={handleFixTemplate}
-            />
+            <div id="section-aturan" className="scroll-mt-4">
+              <RuleSelector
+                rule={rule}
+                onChange={handleRuleChange}
+                sourceTab={ruleSourceTab}
+                onSourceTabChange={setRuleSourceTab}
+                autoCorrectStructure={autoCorrectTemplate}
+                onAutoCorrectChange={handleToggleAutoCorrectTemplate}
+                processingMode={processingMode}
+                onProcessingModeChange={(nextMode) => {
+                  cancelPendingOperations();
+                  clearFixedPreview();
+                  setProcessingMode(nextMode);
+                  if (file) {
+                    void runAudit(file, rule, nextMode);
+                  }
+                }}
+                templateAnalysis={templateAnalysis}
+                templateLoading={templateLoading}
+                templateError={templateError}
+                fixingTemplate={fixingTemplate}
+                onTemplateUpload={handleTemplateUpload}
+                onClearTemplate={handleClearTemplate}
+                onFixTemplate={handleFixTemplate}
+              />
+            </div>
 
             <div
-              className={`rounded-2xl border p-5 shadow-sm transition-opacity ${
+              id="section-upload"
+              className={`scroll-mt-4 rounded-2xl border p-5 shadow-sm transition-opacity ${
                 isAwaitingTemplate
                   ? "border-slate-200/80 bg-white/75 opacity-70"
                   : "border-slate-200 bg-white"
@@ -1369,7 +1539,7 @@ export default function HomePage() {
                 )}
 
                 {resultTab === "audit" ? (
-                  <div className="space-y-4">
+                  <div id="section-audit" className="scroll-mt-4 space-y-4">
                     <AuditResultCard
                       report={report}
                       afterReport={afterReport}
@@ -1491,29 +1661,31 @@ export default function HomePage() {
                     )}
 
                     {!previewFullscreen && (
-                      <DocxPreview
-                        fixedBlob={fixedBlob ?? file}
-                        originalBlob={fixedBlob ? file : null}
-                        rule={rule}
-                        fileName={
-                          fixedBlob && file
-                            ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
-                            : file?.name
-                        }
-                        onOpenFullscreen={() => setPreviewFullscreen(true)}
-                        canEdit={Boolean(fixedBlob ?? file)}
-                        onApplyEdit={handleApplySurgicalEdit}
-                        onUndoEdit={handleUndoEdit}
-                        onRedoEdit={handleRedoEdit}
-                        undoCount={editHistory.length}
-                        redoCount={redoHistory.length}
-                        focusParagraphRequest={focusParagraphRequest}
-                        staticTocSections={staticTocSections}
-                        onConvertTocFields={handleConvertTocFields}
-                        convertingTocFields={convertingTocFields}
-                        tocFieldNotice={tocFieldNotice}
-                        onDismissTocFieldNotice={() => setTocFieldNotice(null)}
-                      />
+                      <div id="section-preview" className="scroll-mt-4">
+                        <DocxPreview
+                          fixedBlob={fixedBlob ?? file}
+                          originalBlob={fixedBlob ? file : null}
+                          rule={rule}
+                          fileName={
+                            fixedBlob && file
+                              ? `${getCleanDocxBaseName(file.name)}_rapi.docx`
+                              : file?.name
+                          }
+                          onOpenFullscreen={() => setPreviewFullscreen(true)}
+                          canEdit={Boolean(fixedBlob ?? file)}
+                          onApplyEdit={handleApplySurgicalEdit}
+                          onUndoEdit={handleUndoEdit}
+                          onRedoEdit={handleRedoEdit}
+                          undoCount={editHistory.length}
+                          redoCount={redoHistory.length}
+                          focusParagraphRequest={focusParagraphRequest}
+                          staticTocSections={staticTocSections}
+                          onConvertTocFields={handleConvertTocFields}
+                          convertingTocFields={convertingTocFields}
+                          tocFieldNotice={tocFieldNotice}
+                          onDismissTocFieldNotice={() => setTocFieldNotice(null)}
+                        />
+                      </div>
                     )}
 
                     {(placeholders.length > 0 ||
@@ -1679,6 +1851,20 @@ export default function HomePage() {
           </div>
         </div>
       )}
+
+      <MobileBottomNav
+        hasReport={Boolean(report)}
+        hasPreview={hasPreviewContent}
+        resultTab={resultTab}
+        hidden={previewFullscreen || commandPaletteOpen}
+        onNavigate={navigateToSection}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        items={commandItems}
+      />
     </main>
   );
 }
