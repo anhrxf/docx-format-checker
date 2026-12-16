@@ -1484,7 +1484,11 @@ export async function analyzeDocumentWithAi(
         if (!properNounSet.has(key)) properNounSet.set(key, noun);
       }
       for (const dec of clean.paragraphDecisions) {
-        decisionsByIndex.set(dec.index, dec);
+        const srcText = dec.sourceText ?? originalTextByIndex.get(dec.index);
+        decisionsByIndex.set(
+          dec.index,
+          srcText && !dec.sourceText ? { ...dec, sourceText: srcText } : dec
+        );
       }
       for (const sug of clean.roleSuggestions) {
         suggestionsByIndex.set(sug.index, sug);
@@ -1844,8 +1848,13 @@ export async function runVerifyFixMicroPass(
 
     for (const vDec of verifyClean.paragraphDecisions) {
       const prev = decisionByIdx.get(vDec.index);
+      const srcText =
+        prev?.sourceText ?? vDec.sourceText ?? originalTextByIndex.get(vDec.index);
       if (!prev) {
-        decisionByIdx.set(vDec.index, vDec);
+        decisionByIdx.set(
+          vDec.index,
+          srcText && !vDec.sourceText ? { ...vDec, sourceText: srcText } : vDec
+        );
         continue;
       }
       const mergedExclude = Array.from(

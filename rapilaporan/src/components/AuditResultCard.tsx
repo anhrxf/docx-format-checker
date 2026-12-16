@@ -304,7 +304,7 @@ export function AuditResultCard({
               {aiStatusPill && (
                 <span
                   role="status"
-                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-pretty text-[11px] font-semibold tabular-nums ring-1 ${
+                  className={`inline-flex min-w-0 max-w-full flex-wrap items-center break-words rounded-2xl px-2.5 py-0.5 text-pretty text-[11px] leading-snug font-semibold tabular-nums ring-1 ${
                     aiStatusPill.tone === "ai"
                       ? "bg-emerald-50 text-emerald-800 ring-emerald-200"
                       : "bg-amber-50 text-amber-900 ring-amber-300"

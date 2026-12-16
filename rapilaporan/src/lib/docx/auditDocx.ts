@@ -2,7 +2,11 @@ import JSZip from "jszip";
 import { type AuditIssue, type AuditReport, type FormatRule } from "@/types/format";
 import { W_NS, cmToTwip, computeLineSpacingFromElement, extractParagraphRunTextMap, findDirectChild, findDirectChildren, findUnitalicizedSpansInParagraph, getActiveNumPrInfo, getParagraphVisibleRuns, getRunText, getWAttr, hasLeadingIndentTab, hasParagraphMath, isHyperlinkRun, isParagraphBold, parseBulletNumKeys, parseStylesContext, resolveStyleProp, twipToCm } from "../ooxml";
 import { ClassifiedBlock, getParagraphDominantMonospaceFont, isStandaloneCodeOrSqlText, parseNumberingMap } from "../docxClassifier";
-import { type AiDocumentAnalysis } from "../aiAnalyzerTypes";
+import {
+  type AiDocumentAnalysis,
+  type AiParagraphItalicDecision,
+  type AiTextPatch,
+} from "../aiAnalyzerTypes";
 import {
   isLikelyTocTable,
   isStrictDataTable,
@@ -25,7 +29,149 @@ import {
   detectDominantBodyLanguage,
   shouldCheckForeignTerms,
   buildHybridForeignFinder,
+  mapAiBlueprintToBlockRole,
 } from "./aiBlueprintApplier";
+
+function normalizeAuditAiMatchText(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function applyDecisionPatchesForAuditMatch(
+  text: string,
+  patches?: AiTextPatch[]
+): string {
+  if (!patches || patches.length === 0) return text;
+  let updated = text;
+  for (const patch of patches) {
+    if (!patch.find || patch.replace === undefined) continue;
+    if (updated.includes(patch.find)) {
+      updated = updated.split(patch.find).join(patch.replace);
+    }
+  }
+  return updated;
+}
+
+function hasDecisionTermInText(normTextLower: string, term: string): boolean {
+  const clean = term.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!clean) return true;
+  const escaped = clean
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\s+/g, "\\s+");
+  const pre = /^[a-z0-9]/.test(clean) ? "(?<![a-z0-9_-])" : "";
+  const suf = /[a-z0-9]$/.test(clean) ? "(?![a-z0-9_-])" : "";
+  return new RegExp(`${pre}${escaped}${suf}`, "i").test(normTextLower);
+}
+
+function isAiRoleCompatibleWithBlockRole(
+  aiRole: AiParagraphItalicDecision["role"],
+  blkRole: ClassifiedBlock["role"]
+): boolean {
+  if (!aiRole || aiRole === "skip") return true;
+  const mapped = mapAiBlueprintToBlockRole(aiRole);
+  if (!mapped) return true;
+  const isAiHeading =
+    mapped === "h1" || mapped === "h2" || mapped === "h3" || mapped === "h4";
+  const isBlkHeading =
+    blkRole === "h1" ||
+    blkRole === "h2" ||
+    blkRole === "h3" ||
+    blkRole === "h4" ||
+    blkRole === "h5" ||
+    blkRole === "toc-heading" ||
+    blkRole === "abstract-heading";
+  if (isAiHeading !== isBlkHeading) return false;
+  if (
+    (mapped === "cover" || mapped === "toc" || mapped === "bibliography") &&
+    blkRole !== mapped
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function computeNormalizedTokenJaccard(aNorm: string, bNorm: string): number {
+  const tokensA = new Set(aNorm.split(/\s+/).filter((t) => t.length >= 2));
+  const tokensB = new Set(bNorm.split(/\s+/).filter((t) => t.length >= 2));
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+  let inter = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) inter++;
+  }
+  const union = tokensA.size + tokensB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function getDecisionNormalizedVariants(dec: AiParagraphItalicDecision): string[] {
+  if (!dec.sourceText || !dec.sourceText.trim()) return [];
+  const variants = new Set<string>([normalizeAuditAiMatchText(dec.sourceText)]);
+  if (dec.numberingFix) {
+    variants.add(normalizeAuditAiMatchText(dec.numberingFix));
+  }
+  if (dec.textPatches && dec.textPatches.length > 0) {
+    variants.add(
+      normalizeAuditAiMatchText(
+        applyDecisionPatchesForAuditMatch(dec.sourceText, dec.textPatches)
+      )
+    );
+  }
+  return Array.from(variants).filter(Boolean);
+}
+
+function isAiDecisionCompatibleWithParagraph(
+  dec: AiParagraphItalicDecision,
+  blkRole: ClassifiedBlock["role"],
+  fullText: string,
+  normFull: string
+): boolean {
+  if (!isAiRoleCompatibleWithBlockRole(dec.role, blkRole)) return false;
+
+  const sourceVariants = getDecisionNormalizedVariants(dec);
+  if (sourceVariants.length > 0) {
+    if (sourceVariants.includes(normFull)) return true;
+    if (normFull.length >= 16) {
+      for (const variant of sourceVariants) {
+        if (
+          variant.length >= 16 &&
+          (variant.slice(0, 28) === normFull.slice(0, 28) ||
+            computeNormalizedTokenJaccard(normFull, variant) >= 0.72)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  const patchedFinds = new Set(
+    (dec.textPatches ?? [])
+      .map((p) => p.find.replace(/\s+/g, " ").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (
+    dec.textPatches &&
+    dec.textPatches.some((p) => !fullText.includes(p.replace) && !fullText.includes(p.find))
+  ) {
+    return false;
+  }
+  if (
+    dec.italicTerms.some((term) => {
+      const clean = term.replace(/\s+/g, " ").trim().toLowerCase();
+      return clean && !patchedFinds.has(clean) && !hasDecisionTermInText(normFull, clean);
+    })
+  ) {
+    return false;
+  }
+  if (
+    dec.excludeTerms &&
+    dec.excludeTerms.some((term) => {
+      const clean = term.replace(/\s+/g, " ").trim().toLowerCase();
+      return clean && !patchedFinds.has(clean) && !hasDecisionTermInText(normFull, clean);
+    })
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export async function classifyDocxBlocksForAnalysis(
   file: Blob,
@@ -457,6 +603,13 @@ export async function auditDocx(
           ? 5
           : 1;
       const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+      const isApaCap = hasApaCaption(rule);
+      const hasOutlineNum =
+        getActiveNumPrInfo(pPr) !== null ||
+        Boolean(
+          resolveStyleProp(styleCtx, `Heading${hNum}`, "hasNumPr") ||
+            resolveStyleProp(styleCtx, blk.pStyleVal, "hasNumPr")
+        );
       if (blk.role === "h1" || blk.role === "toc-heading") {
         auditCurrentSectionLeftIndent = 0;
         if (/^LAMPIRAN\s+C\b/i.test(blk.text)) {
@@ -467,9 +620,17 @@ export async function auditDocx(
       } else if (blk.role === "h2") {
         auditCurrentSectionLeftIndent = headingIndent.visualLeftTwip;
       } else if (blk.role === "h3" || blk.role === "h4" || blk.role === "h5") {
-        auditCurrentSectionLeftIndent = rule.headings.indentBodyUnderSubheadings
-          ? headingIndent.leftTwip
-          : headingIndent.visualLeftTwip;
+        const usesManualHangingTab =
+          blk.role === "h3" &&
+          !isApaCap &&
+          !hasOutlineNum &&
+          rule.headings.h3HangingCm !== undefined &&
+          rule.headings.h3HangingCm > 0 &&
+          /^\s*\d+\.\d+(?:\.\d+)?\s+\S/.test(blk.text);
+        auditCurrentSectionLeftIndent =
+          rule.headings.indentBodyUnderSubheadings && !usesManualHangingTab
+            ? headingIndent.leftTwip
+            : headingIndent.visualLeftTwip;
       }
 
       if (blk.role === "h1" || blk.role === "toc-heading") headingCounts.h1++;
@@ -499,7 +660,6 @@ export async function auditDocx(
         : null;
       const inheritedBold = resolveStyleProp(styleCtx, blk.pStyleVal, "bold") ?? false;
       const isBold = isParagraphBold(blk.el, inheritedBold);
-      const isApaCap = hasApaCaption(rule);
       const isH3Italic = hasH3Italic(rule);
 
       let hasHeadingProblem = false;
@@ -512,8 +672,10 @@ export async function auditDocx(
       if (blk.role === "h1" || blk.role === "toc-heading") {
         const expectedJc = rule.headings.h1Center ? "center" : "left";
         const expectedBold = rule.headings.h1Bold !== false;
+        const h1CaseText = blk.text.replace(/\r?\n/g, " ");
         const badCase =
-          rule.headings.h1Uppercase === true && blk.text !== blk.text.toUpperCase();
+          rule.headings.h1Uppercase === true &&
+          h1CaseText !== h1CaseText.toUpperCase();
         const badAlign = jcEff !== expectedJc;
         const badSize =
           firstRunEff !== null && Math.abs(firstRunEff.sizePt - rule.headings.h1Pt) > 0.5;
@@ -536,14 +698,8 @@ export async function auditDocx(
         const badBold = isBold !== expectedBold;
         const actualLeftTwip = Number(getWAttr(hIndEl, "left") ?? 0);
         const actualHangingTwip = Number(getWAttr(hIndEl, "hanging") ?? 0);
-        const hasOutlineNum =
-          getActiveNumPrInfo(pPr) !== null ||
-          Boolean(
-            resolveStyleProp(styleCtx, `Heading${hNum}`, "hasNumPr") ||
-              resolveStyleProp(styleCtx, blk.pStyleVal, "hasNumPr")
-          );
         const visualLeftTwip =
-          hasOutlineNum && actualHangingTwip > 0
+          actualHangingTwip > 0
             ? Math.max(0, actualLeftTwip - actualHangingTwip)
             : actualLeftTwip;
         const expectedLeftTwip =
@@ -802,6 +958,82 @@ export async function auditDocx(
     let unitalicizedForeignCount = 0;
     const foreignExamples: string[] = [];
     const seenExamples = new Set<string>();
+    const aiDecisionByIdx = new Map<number, AiParagraphItalicDecision>();
+    const aiDecisionsByNormText = new Map<string, AiParagraphItalicDecision[]>();
+    const aiDecisionsWithSource: Array<{
+      dec: AiParagraphItalicDecision;
+      normVariants: string[];
+    }> = [];
+    if (options?.aiAnalysis?.source === "ai") {
+      for (const dec of options.aiAnalysis.paragraphDecisions) {
+        aiDecisionByIdx.set(dec.index, dec);
+        const normVariants = getDecisionNormalizedVariants(dec);
+        if (normVariants.length > 0) {
+          for (const variant of normVariants) {
+            const list = aiDecisionsByNormText.get(variant) ?? [];
+            list.push(dec);
+            aiDecisionsByNormText.set(variant, list);
+          }
+          aiDecisionsWithSource.push({ dec, normVariants });
+        }
+      }
+    }
+
+    const resolveMatchedAiDecisionIndices = (
+      blkRole: ClassifiedBlock["role"],
+      fullText: string,
+      pIdx: number | undefined
+    ): number[] => {
+      if (options?.aiAnalysis?.source !== "ai") {
+        return pIdx !== undefined ? [pIdx] : [];
+      }
+      const normFull = normalizeAuditAiMatchText(fullText);
+      const rawCandidate = pIdx !== undefined ? aiDecisionByIdx.get(pIdx) : undefined;
+      if (
+        rawCandidate &&
+        isAiDecisionCompatibleWithParagraph(rawCandidate, blkRole, fullText, normFull)
+      ) {
+        return [rawCandidate.index];
+      }
+
+      const exactMatches = (aiDecisionsByNormText.get(normFull) ?? []).filter((cand) =>
+        isAiRoleCompatibleWithBlockRole(cand.role, blkRole)
+      );
+      if (exactMatches.length > 0) {
+        const best = exactMatches.slice().sort((a, b) => {
+          const distA = pIdx !== undefined ? Math.abs(a.index - pIdx) : a.index;
+          const distB = pIdx !== undefined ? Math.abs(b.index - pIdx) : b.index;
+          return distA - distB;
+        })[0];
+        return [best.index];
+      }
+
+      if (normFull.length >= 16 && aiDecisionsWithSource.length > 0) {
+        let bestDec: AiParagraphItalicDecision | null = null;
+        let bestScore = 0;
+        let bestDist = Infinity;
+        for (const item of aiDecisionsWithSource) {
+          if (!isAiRoleCompatibleWithBlockRole(item.dec.role, blkRole)) continue;
+          for (const variant of item.normVariants) {
+            if (variant.length < 16) continue;
+            const prefixMatch = variant.slice(0, 28) === normFull.slice(0, 28);
+            const jaccard = computeNormalizedTokenJaccard(normFull, variant);
+            const score = prefixMatch ? Math.max(jaccard, 0.85) : jaccard;
+            if (score < 0.78) continue;
+            const dist = pIdx !== undefined ? Math.abs(item.dec.index - pIdx) : item.dec.index;
+            if (score > bestScore || (score === bestScore && dist < bestDist)) {
+              bestDec = item.dec;
+              bestScore = score;
+              bestDist = dist;
+            }
+          }
+        }
+        if (bestDec) return [bestDec.index];
+      }
+
+      return [];
+    };
+
     for (const blk of collectForeignEligibleBlocks(blocks)) {
       const { fullText, chunks } = extractParagraphRunTextMap(
         blk.el,
@@ -809,9 +1041,10 @@ export async function auditDocx(
         styleCtx
       );
       const pIdx = auditDirectParaIndexMap.get(blk.el);
+      const matchedIndices = resolveMatchedAiDecisionIndices(blk.role, fullText, pIdx);
       const finder = buildHybridForeignFinder(
         options?.aiAnalysis,
-        pIdx !== undefined ? [pIdx] : [],
+        matchedIndices,
         auditDominantLang,
         blk.role === "caption" || blk.role === "caption-cont"
       );

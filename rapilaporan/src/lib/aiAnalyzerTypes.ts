@@ -143,6 +143,7 @@ export interface AiTextPatch {
 
 export interface AiParagraphItalicDecision {
   index: number;
+  sourceText?: string;
   role?: AiBlueprintRole;
   pageBreakBefore?: boolean;
   alignment?: AiAlignmentChoice;

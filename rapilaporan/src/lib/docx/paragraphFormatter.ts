@@ -1027,10 +1027,12 @@ export function formatParagraphBlocksPass(
         (getActiveNumPrInfo(pPr) !== null || h1StyleHasNumPr);
 
       const isBibHeading = BIB_HEADING_RE.test(txt);
+      const isLampiranHeading =
+        /^LAMPIRAN(?:\s+(?:\d+|[IVXLCDM]+|[A-Z])(?:\b|$)|\s*$)/i.test(txt.trim());
       const isBackMatterTitle =
         isBibHeading ||
         /^DAFTAR\s+LAMPIRAN\b/i.test(txt.trim()) ||
-        /^LAMPIRAN$/i.test(txt.trim());
+        isLampiranHeading;
       const isFrontOrBackMatterHeading = isFrontMatterTitle || isBackMatterTitle;
       let prevNonEmptyBlk: ClassifiedBlock | null = null;
       for (let k = bIdx - 1; k >= 0; k--) {
@@ -1221,12 +1223,15 @@ export function formatParagraphBlocksPass(
         rule.headings.h2BeforePt !== undefined
           ? Math.round(rule.headings.h2BeforePt * 20)
           : Math.round(Number(resolveStyleProp(styleCtx, "Heading2", "spaceBeforePt") ?? 0) * 20);
-      const afterTwip =
+      const uncappedAfterTwip =
         canMergeSplitBab && h2BeforeTwip >= 240
           ? Math.min(baseAfterTwip, 480)
           : isSplitBabMarker && !canMergeSplitBab
           ? 60
           : baseAfterTwip;
+      const afterTwip = isLampiranHeading
+        ? Math.min(uncappedAfterTwip, 480)
+        : uncappedAfterTwip;
 
       const hasExplicitH1Spacing =
         rule.headings.h1BeforePt !== undefined || rule.headings.h1AfterPt !== undefined;
@@ -1646,6 +1651,9 @@ export function formatParagraphBlocksPass(
       if (blk.precededBySectionBreak) {
         inCompactFrontMatterSheet = false;
       }
+      if (inCompactFrontMatterSheet) {
+        stripDotLeaderTabs(pPr);
+      }
       if (!autoCorrect) continue;
       const existingJc =
         getWAttr(findDirectChild(pPr, "jc"), "val") ??
@@ -1654,12 +1662,21 @@ export function formatParagraphBlocksPass(
       const looksLikeRealSig =
         (STRICT_SIGNATURE_DATE_RE.test(txt) || STRICT_SIGNATURE_LABEL_RE.test(txt)) &&
         !isAllCapsInstitutionOrTitle(txt, blk.hasSoftBreak);
-      const isOlehLine = /^oleh\s*:?$/i.test(txt.trim());
+      const trimmedSigTxt = txt.trim();
+      const isOlehLine = /^oleh\s*(?::|$)/i.test(trimmedSigTxt);
+      const isAllCapsApprovalLine =
+        inCompactFrontMatterSheet &&
+        trimmedSigTxt.length <= 240 &&
+        /[A-Z]{3,}/.test(trimmedSigTxt) &&
+        trimmedSigTxt === trimmedSigTxt.toUpperCase();
       const isSigBoldTitleOrInst =
         isAllCapsInstitutionOrTitle(txt, blk.hasSoftBreak) ||
-        /^(?:TAHUN\s+)?(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/i.test(txt.trim()) ||
+        isAllCapsApprovalLine ||
+        /^(?:TAHUN\s+)?(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/i.test(
+          trimmedSigTxt
+        ) ||
         /^LAPORAN\s+(?:PROYEK|TUGAS\s+AKHIR|MAGANG|KERJA\s+PRAKTIK|SKRIPSI)\b/i.test(
-          txt.trim()
+          trimmedSigTxt
         );
       const targetSigJc = inCompactFrontMatterSheet
         ? existingJc === "right" &&
@@ -2167,7 +2184,21 @@ function splitPrefixMarkerToTab(
   return true;
 }
 
-/** Memisahkan nomor subbab manual ("1.1 Latar", "1.1.1 Tujuan") menjadi <w:tab/> idempoten. */
+function stripDotLeaderTabs(pPr: Element): void {
+  const tabsEl = findDirectChild(pPr, "tabs");
+  if (!tabsEl) return;
+  for (const tabEl of findDirectChildren(tabsEl, "tab")) {
+    if (getWAttr(tabEl, "leader") === "dot") {
+      tabsEl.removeChild(tabEl);
+    }
+  }
+  if (findDirectChildren(tabsEl, "tab").length === 0) {
+    pPr.removeChild(tabsEl);
+  }
+}
+
+/**
+ * Memisahkan nomor subbab manual ("1.1 Latar", "1.1.1 Tujuan") menjadi <w:tab/> idempoten. */
 export function splitNumberedHeadingToTab(
   doc: Document,
   el: Element,

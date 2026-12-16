@@ -1342,14 +1342,14 @@ export default function HomePage() {
                 {aiStatusPill && (
                   <div
                     role="status"
-                    className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                    className={`flex max-w-full items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
                       aiStatusPill.tone === "fallback"
                         ? "border-amber-200 bg-amber-50 text-amber-900"
                         : "border-emerald-200 bg-emerald-50/70 text-emerald-900"
                     }`}
                   >
                     <span
-                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-pretty text-[11px] font-semibold tabular-nums ring-1 ${
+                      className={`inline-flex min-w-0 max-w-full flex-1 flex-wrap items-center break-words rounded-2xl px-3 py-1 text-pretty text-[11px] leading-snug font-semibold tabular-nums ring-1 ${
                         aiStatusPill.tone === "ai"
                           ? "bg-white text-emerald-800 ring-emerald-200"
                           : "bg-white text-amber-900 ring-amber-300"
@@ -1361,7 +1361,7 @@ export default function HomePage() {
                       type="button"
                       onClick={() => setAiResultStatus(null)}
                       aria-label="Tutup status AI"
-                      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded p-0.5 text-slate-500 transition-colors hover:bg-white/70 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
+                      className="inline-flex shrink-0 min-h-11 min-w-11 cursor-pointer items-center justify-center rounded p-0.5 text-slate-500 transition-colors hover:bg-white/70 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>

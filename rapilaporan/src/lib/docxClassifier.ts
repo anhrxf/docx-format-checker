@@ -437,8 +437,8 @@ const TITLE_CASE_H1_WORDS = new Set([
   "bibliography",
 ]);
 
-const TOC_DOTS_RE = /(?:\.{3,}|(?:\.\s){3,})\s*(?:[ivxlcdm]+|\d+)?\s*$/i;
-const TOC_TAB_PAGE_RE = /\t\s*([ivxlcdm]+|\d+)\s*$/i;
+const TOC_DOTS_RE = /(?:\.{3,}|(?:\.\s){3,})\s*(?:[ivxlcdm]+|\d{1,4})?\s*$/i;
+const TOC_TAB_PAGE_RE = /\t\s*(?:[ivxlcdm]+|\d{1,4})\s*$/i;
 
 const SIGNATURE_DATE_MONTH_RE =
   "(?:Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|September|Oktober|November|Desember|January|February|March|April|May|June|July|August|September|October|November|December)";
@@ -1108,17 +1108,42 @@ export function classifyDocumentBlocks(
       continue;
     }
 
+    // Halaman Lembar Pengesahan / Persetujuan: jaga SEBELUM deteksi TOC agar nama/NIM (mis. \t2428240158)
+    // tidak pernah diklasifikasikan sebagai "toc-entry" atau terpecah menjadi Heading1 baru.
+    if (inApprovalPage) {
+      const explicitLvlApproval = getExplicitHeadingLevel(pStyleVal, outlineLvl);
+      const inheritedBoldApproval =
+        resolveStyleProp(styleCtx, pStyleVal, "bold") ?? false;
+      const isBoldApproval = isParagraphBold(el, inheritedBoldApproval);
+      const exitsApproval =
+        TOP_LEVEL_ONLY_H1_RE.test(txt) ||
+        KNOWN_H1_RE.test(txt) ||
+        STANDALONE_ABSTRACT_RE.test(txt) ||
+        (explicitLvlApproval === 1 &&
+          !APPROVAL_H1_RE.test(txt) &&
+          jcVal !== "center") ||
+        (txt.length > 160 && jcVal !== "center" && !isBoldApproval);
+      if (!exitsApproval) {
+        push("signature");
+        prevWasBabOnly = false;
+        prevWasLeadIn = false;
+        continue;
+      }
+      inApprovalPage = false;
+    }
+
     // TOC line check
     const tocEntryLines = getParagraphText(el, {
       preserveTab: true,
       preserveBr: true,
     });
+    const tocLinesArr = tocEntryLines.split(/[\r\n\u2028]+/);
     if (
       !inMainBody &&
+      !inApprovalPage &&
       (inTocBlock || inFrontMatter) &&
-      (/\t\s*(?:\d+|[ivxlcdm]+)\b/i.test(tabText) ||
-        tocEntryLines
-          .split(/[\r\n\u2028]+/)
+      (tocLinesArr.some((line) => /\t\s*(?:\d{1,4}|[ivxlcdm]+)\s*$/i.test(line.trim())) ||
+        tocLinesArr
           .map((line) => line.trim())
           .filter((line) =>
             /^(?:Tabel\s+\d+(?:\.\d+)*|Gambar\s+\d+(?:\.\d+)*|BAB\s+[IVXLCDM0-9]+|(?:\d+(?:\.\d+)*)\b)/i.test(
@@ -1132,7 +1157,7 @@ export function classifyDocumentBlocks(
       prevWasLeadIn = false;
       continue;
     }
-    if (isTocLine(el, pStyleVal, tabText, inTocBlock)) {
+    if (!inApprovalPage && isTocLine(el, pStyleVal, tabText, inTocBlock)) {
       push("toc");
       inPaperHeader = false;
       prevWasCode = false;
@@ -1267,23 +1292,6 @@ export function classifyDocumentBlocks(
       continue;
     }
     prevWasCode = false;
-
-    // Halaman Lembar Pengesahan / Persetujuan: jaga baris judul, nama/NIM, tanggal, & prodi agar tidak terpecah menjadi Heading1 baru
-    if (inApprovalPage) {
-      const exitsApproval =
-        TOP_LEVEL_ONLY_H1_RE.test(txt) ||
-        KNOWN_H1_RE.test(txt) ||
-        STANDALONE_ABSTRACT_RE.test(txt) ||
-        (explicitLvl === 1 && !APPROVAL_H1_RE.test(txt) && jcVal !== "center") ||
-        (txt.length > 160 && jcVal !== "center" && !isBold);
-      if (!exitsApproval) {
-        push("signature");
-        prevWasBabOnly = false;
-        prevWasLeadIn = false;
-        continue;
-      }
-      inApprovalPage = false;
-    }
 
     // Daftar Pustaka: jangan pernah keluar ke Heading1 hanya karena sub-label ALL-CAPS (mis. PUSTAKA BUKU),
     // paragraph ber-style Reference/ListParagraph, atau penomoran internal sebelum LAMPIRAN/BAB.

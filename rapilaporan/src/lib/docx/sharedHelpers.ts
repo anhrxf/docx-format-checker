@@ -978,18 +978,15 @@ export function isSignatureOrApprovalTable(
   tbl: Element,
   contextHeadingText?: string
 ): boolean {
-  if (
-    contextHeadingText &&
-    /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|SURAT\s+PERNYATAAN)\b/i.test(
-      contextHeadingText.trim()
-    )
-  ) {
-    return true;
-  }
   const rows = findDirectChildren(tbl, "tr");
-  if (rows.length === 0) return false;
-  const rowTexts = rows.map((tr) =>
-    findDirectChildren(tr, "tc").map((tc) =>
+  if (rows.length === 0 || rows.length >= 4) return false;
+
+  const rowCells = rows.map((tr) => findDirectChildren(tr, "tc"));
+  const maxCols = rowCells.reduce((max, cells) => Math.max(max, cells.length), 0);
+  if (maxCols >= 4) return false;
+
+  const rowTexts = rowCells.map((cells) =>
+    cells.map((tc) =>
       findDirectChildren(tc, "p")
         .map((p) => getParagraphText(p))
         .join(" ")
@@ -997,19 +994,22 @@ export function isSignatureOrApprovalTable(
     )
   );
   const fullText = rowTexts.flat().join(" ").replace(/\s+/g, " ").trim();
+  if (fullText.length > 500) return false;
+
+  if (
+    contextHeadingText &&
+    /^(?:(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN|PERNYATAAN)|SURAT\s+PERNYATAAN)\b/i.test(
+      contextHeadingText.trim()
+    )
+  ) {
+    return rows.length <= 3 && maxCols <= 3;
+  }
+
   if (!fullText) return false;
   if (/\b(?:LEMBAR|HALAMAN)\s+(?:PENGESAHAN|PERSETUJUAN)\b/i.test(fullText)) {
     return true;
   }
   if (!SIGNATURE_TABLE_KEYWORDS_RE.test(fullText)) return false;
-  const r0 = rowTexts[0] ?? [];
-  if (
-    rows.length >= 4 &&
-    r0.length >= 3 &&
-    /^(?:no|kode|id|nim|npm)\b/i.test(r0[0] ?? "")
-  ) {
-    return false;
-  }
   return true;
 }
 

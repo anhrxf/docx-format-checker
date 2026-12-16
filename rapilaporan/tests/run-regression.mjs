@@ -106,6 +106,7 @@ const {
 const { applyResolvedPageNumbersToDom, applyResolvedTocTabStops, extractFlattenedArticleBlocks, extractPreviewListFormattingData } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
+const { isSignatureOrApprovalTable } = require(path.join(PROJECT_ROOT, "src/lib/docx/sharedHelpers.ts"));
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -11889,6 +11890,394 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       else process.env.GEMINI_STRUCTURAL_MODEL = prevStructModel;
       modelCooldownUntil.clear();
     }
+  }
+
+  console.log("Test 34: Post-fix auditDocx hanging-indent headings, <w:br/> BAB case & shifted paragraph AI index lookup...");
+  {
+    const parser = new DOMParser();
+    const baseSkripsi = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
+    assert.ok(baseSkripsi, "skripsi-4433 preset must exist");
+    const kpTemplateRule = {
+      ...baseSkripsi,
+      id: "custom-template-test-34",
+      name: "Template KP Test 34",
+      badge: "Dari Template",
+      autoCorrectStructure: true,
+      italicizeForeignTerms: true,
+      headings: {
+        ...baseSkripsi.headings,
+        h1Uppercase: true,
+        h1Center: true,
+        h1Bold: true,
+        h2HangingCm: 1.5,
+        h3HangingCm: 1.5,
+        indentSubheadings: false,
+        chapterNumbering: "arabic",
+      },
+    };
+
+    const origParasXml = [
+      // 0: Cover title
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>LAPORAN KERJA PRAKTIK</w:t></w:r></w:p>`,
+      // 1: Cover subtitle
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+      // 2..4: Excess empty paragraphs that autoFixDocx deletes (shifts downstream indices)
+      `<w:p/>`,
+      `<w:p/>`,
+      `<w:p/>`,
+      // 5: DAFTAR ISI
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+      // 6: TOC line
+      `<w:p><w:r><w:t>BAB 1 PENDAHULUAN ................................................ 1</w:t></w:r></w:p>`,
+      // 7..8: Excess empty paragraphs deleted before BAB 1
+      `<w:p/>`,
+      `<w:p/>`,
+      // 9..10: Split BAB 1 + PENDAHULUAN (autoFixDocx merges into 1 para with <w:br/> -> shifts indices further!)
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>pendahuluan</w:t></w:r></w:p>`,
+      // 11: H2 with manual section number (will receive left=851 hanging=851 without numPr)
+      `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>`,
+      // 12: H3 with manual section number (will receive left=851 hanging=851 without numPr)
+      `<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t>1.1.1 Tujuan Proyek</w:t></w:r></w:p>`,
+      // 13: Body A (contains deployment & microservice; index 13 pre-fix -> shifts significantly post-fix!)
+      `<w:p><w:r><w:t>Pengembangan sistem monitoring backend mengadopsi pipeline deployment modern berbasis container dalam proyek kerja praktik ini.</w:t></w:r></w:p>`,
+      // 14: Body B (contains 'sistem', and post-fix shift places Body B at an index that held an earlier paragraph pre-fix!)
+      `<w:p><w:r><w:t>Implementasi arsitektur microservice dan testing otomatis memastikan modul API berjalan stabil bagi pengguna.</w:t></w:r></w:p>`,
+      // 15: Body C (has excludeTerms: ['framework'] on 'FrameworkNusa' Indonesian brand + typo patch)
+      `<w:p><w:r><w:t>Penerapan standar keamanan menggunakan FrameworkNusa untuk mengelola datbase internal perusahaan secara terpadu.</w:t></w:r></w:p>`,
+    ];
+
+    const z34 = new JSZip();
+    z34.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    z34.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    z34.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    z34.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>${origParasXml.join("")}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`
+    );
+
+    const file34 = new File([await z34.generateAsync({ type: "nodebuffer" })], "kp-test-34.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+
+    // Build mock aiAnalysis WITH sourceText (as produced by analyzeDocumentWithAi)
+    const aiWithSourceText = {
+      source: "ai",
+      modelUsed: "gemini-3.5-flash-lite",
+      documentLanguage: "id",
+      detectedProperNouns: ["FrameworkNusa"],
+      bab1StartIndex: 9,
+      paragraphDecisions: [
+        {
+          index: 13,
+          sourceText: "Pengembangan sistem monitoring backend mengadopsi pipeline deployment modern berbasis container dalam proyek kerja praktik ini.",
+          role: "body",
+          italicTerms: ["monitoring", "backend", "pipeline", "deployment", "container"],
+        },
+        {
+          index: 14,
+          sourceText: "Implementasi arsitektur microservice dan testing otomatis memastikan modul API berjalan stabil bagi pengguna.",
+          role: "body",
+          italicTerms: ["microservice", "testing"],
+          excludeTerms: ["API"],
+        },
+        {
+          index: 15,
+          sourceText: "Penerapan standar keamanan menggunakan FrameworkNusa untuk mengelola datbase internal perusahaan secara terpadu.",
+          role: "body",
+          italicTerms: [],
+          excludeTerms: ["FrameworkNusa"],
+          textPatches: [{ find: "datbase", replace: "database", reason: "Typo database" }],
+        },
+      ],
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+
+    const fixed34Blob = await autoFixDocx(file34, kpTemplateRule, {
+      mode: "ai",
+      autoCorrectStructure: true,
+      aiAnalysis: aiWithSourceText,
+    });
+    const fixed34File = new File([await fixed34Blob.arrayBuffer()], "kp-test-34_rapi.docx", {
+      type: fixed34Blob.type,
+    });
+
+    // Verify XML produced: excess empty lines removed, BAB 1 + PENDAHULUAN merged with <w:br/>, H2/H3 have hanging=851 left=851 without numPr
+    const fixed34Doc = parser.parseFromString(
+      await (await JSZip.loadAsync(await fixed34Blob.arrayBuffer())).file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixed34Paras = directChildren(fixed34Doc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+    assert.ok(
+      fixed34Paras.length < origParasXml.length,
+      `Expected post-fix paragraph count (${fixed34Paras.length}) < original (${origParasXml.length})`
+    );
+    const h2FixedEl = fixed34Paras.find((p) => getParaText(p).includes("Latar Belakang"));
+    assert.ok(h2FixedEl, "Expected 1.1 Latar Belakang paragraph");
+    const h2IndFixed = directChild(directChild(h2FixedEl, "pPr"), "ind");
+    assert.equal(attrW(h2IndFixed, "left"), "850", "H2 must apply left=850 (1.5cm)");
+    assert.equal(attrW(h2IndFixed, "hanging"), "850", "H2 must apply hanging=850 (1.5cm)");
+
+    // 34a & 34b (with sourceText + typo patch + shifted index): post-fix score MUST reach 100% (10/10)!
+    const audit34WithSource = await auditDocx(fixed34File, kpTemplateRule, {
+      mode: "ai",
+      aiAnalysis: aiWithSourceText,
+    });
+    assert.equal(
+      audit34WithSource.issues.some((i) => i.id === "headings"),
+      false,
+      `auditDocx must pass hanging-indent H2/H3 & merged BAB 1 case check; issues=${JSON.stringify(audit34WithSource.issues)}`
+    );
+    assert.equal(
+      audit34WithSource.issues.some((i) => i.id === "foreign-italic"),
+      false,
+      `auditDocx must pass foreign-italic when paragraph indices shifted & text patched; issues=${JSON.stringify(audit34WithSource.issues)}`
+    );
+    assert.equal(
+      audit34WithSource.score,
+      100,
+      `Post-fix score with sourceText AI decisions must be 100% (10/10), got ${audit34WithSource.score}% (${audit34WithSource.passedChecks}/${audit34WithSource.totalChecks}); issues=${JSON.stringify(audit34WithSource.issues)}`
+    );
+
+    // 34c (WITHOUT sourceText — shifted raw post-fix index collides with another paragraph's italicTerms!):
+    // Find post-fix index of Body A ('Pengembangan sistem monitoring...') and attach an UNRELATED decision (kubernetes/swagger) at THAT shifted index!
+    const shiftedIndexOfBodyA = fixed34Paras.findIndex((p) =>
+      getParaText(p).includes("Pengembangan sistem monitoring backend")
+    );
+    assert.ok(shiftedIndexOfBodyA >= 0 && shiftedIndexOfBodyA !== 13, "Body A index must have shifted post-fix");
+    const aiWithoutSourceTextShifted = {
+      source: "ai",
+      modelUsed: "gemini-3.5-flash-lite",
+      documentLanguage: "id",
+      detectedProperNouns: ["FrameworkNusa"],
+      bab1StartIndex: 9,
+      paragraphDecisions: [
+        // Deliberately placed at the shifted index where Body A now sits post-fix, belonging to another paragraph!
+        {
+          index: shiftedIndexOfBodyA,
+          role: "body",
+          italicTerms: ["sistem", "modul", "k8s-unrelated"],
+        },
+        // Unshifted pre-fix index (13) without sourceText
+        {
+          index: 13,
+          role: "body",
+          italicTerms: ["monitoring", "backend", "pipeline", "deployment", "container"],
+        },
+      ],
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+    const audit34ShiftedLegacy = await auditDocx(fixed34File, kpTemplateRule, {
+      mode: "ai",
+      aiAnalysis: aiWithoutSourceTextShifted,
+    });
+    assert.equal(
+      audit34ShiftedLegacy.issues.some((i) => i.id === "foreign-italic"),
+      false,
+      `auditDocx must reject mismatched shifted index decision & not inject 'sistem'/'modul' as false foreign-italic; issues=${JSON.stringify(audit34ShiftedLegacy.issues)}`
+    );
+    assert.equal(
+      audit34ShiftedLegacy.score,
+      100,
+      `Post-fix score with shifted index collision must still reach 100% (10/10), got ${audit34ShiftedLegacy.score}%; issues=${JSON.stringify(audit34ShiftedLegacy.issues)}`
+    );
+
+    // 34d. Verify AI status pill wrapping classes in page.tsx & AuditResultCard.tsx
+    const pageTsxSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/app/page.tsx"), "utf8");
+    const cardTsxSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/components/AuditResultCard.tsx"), "utf8");
+    assert.ok(
+      pageTsxSrc.includes("max-w-full flex-1 flex-wrap items-center break-words"),
+      "page.tsx AI status pill must include max-w-full flex-wrap break-words wrapping classes"
+    );
+    assert.ok(
+      cardTsxSrc.includes("min-w-0 max-w-full flex-wrap items-center break-words"),
+      "AuditResultCard.tsx AI status pill must include max-w-full flex-wrap break-words wrapping classes"
+    );
+  }
+
+  console.log("Test 35: KP table borders, LEMBAR PENGESAHAN Name+NIM signature protection & LAMPIRAN N spacing...");
+  {
+    const parser = new DOMParser();
+    const baseSkripsi = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
+    assert.ok(baseSkripsi, "skripsi-4433 preset must exist");
+    const kp35Rule = {
+      ...baseSkripsi,
+      id: "custom-template-test-35",
+      name: "Template KP Test 35",
+      badge: "Dari Template",
+      autoCorrectStructure: true,
+      marginsCm: { top: 3, left: 4, right: 3, bottom: 3 },
+      table: {
+        ...baseSkripsi.table,
+        fontSizePt: 11,
+        borderColor: "000000",
+      },
+      headings: {
+        ...baseSkripsi.headings,
+        h1Pt: 14,
+        h1AfterPt: 48,
+        frontMatterAfterPt: 24,
+        chapterNumbering: "arabic",
+      },
+    };
+
+    const makeTableXml = (rowsData) =>
+      `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>` +
+      rowsData
+        .map(
+          (row) =>
+            `<w:tr>${row
+              .map(
+                (cellTxt) =>
+                  `<w:tc><w:p><w:r><w:t>${cellTxt}</w:t></w:r></w:p></w:tc>`
+              )
+              .join("")}</w:tr>`
+        )
+        .join("") +
+      `</w:tbl>`;
+
+    // 1. 6x4 table containing 'diperiksa' (Tabel 4.2) and 7x4 table containing 'Paraf Penyelia' (Lampiran 4)
+    const tblParam6x4 = makeTableXml([
+      ["Parameter Operasional", "Standar", "Status", "Keterangan"],
+      ["Kecepatan Potong", "1200 mm/m", "Diperiksa", "Stabil"],
+      ["Daya Laser", "80%", "Sesuai", "Optimal"],
+      ["Tekanan Udara", "0.6 MPa", "Sesuai", "Normal"],
+      ["Suhu Chiller", "22 C", "Sesuai", "Baik"],
+      ["Ketebalan Plat", "3 mm", "Sesuai", "Lulus"],
+    ]);
+    const tblLogbook7x4 = makeTableXml([
+      ["Periode", "Kegiatan", "Catatan", "Paraf Penyelia"],
+      ["Minggu 1", "Observasi mesin", "Baik", "OK"],
+      ["Minggu 2", "Analisis alur kerja", "Lanjut", "OK"],
+      ["Minggu 3", "Desain basis data", "Disetujui", "OK"],
+      ["Minggu 4", "Implementasi API", "Bagus", "OK"],
+      ["Minggu 5", "Pengujian modul", "Selesai", "OK"],
+      ["Minggu 6", "Finalisasi laporan", "Siap", "OK"],
+    ]);
+    const tblSig1x2 = makeTableXml([
+      ["Menyetujui, Penyelia", "Mengetahui, Dosen Pembimbing"],
+    ]);
+
+    const doc35Xml = [
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>LAPORAN KERJA PRAKTIK</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>SKRIPSI</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:jc w:val="center"/></w:pPr><w:r><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>PENGEMBANGAN SISTEM INFORMASI MONITORING PRODUKSI</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8500"/></w:tabs><w:jc w:val="left"/></w:pPr><w:r><w:t>Oleh:</w:t><w:br/><w:t>M. Fadil Anhar</w:t><w:tab/><w:t>2428240158</w:t></w:r></w:p>`,
+      tblSig1x2,
+      `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>PROGRAM STUDI SISTEM INFORMASI</w:t><w:br/><w:t>FAKULTAS SAINS DAN TEKNOLOGI</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>Paragraf pembuka berisi ucapan terima kasih kepada seluruh pihak yang mendukung penyusunan laporan kerja praktik ini. NIM penulis pada arsip tercatat 2428240158&#x9;2428240158</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>Paragraf pendahuluan menguraikan latar belakang dan rumusan masalah operasional perusahaan.</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>Tabel 4.2 Parameter Operasional</w:t></w:r></w:p>`,
+      tblParam6x4,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN 3</w:t><w:br/><w:t>TRANSKRIP WAWANCARA DENGAN PENYELIA</w:t></w:r></w:p>`,
+      `<w:p><w:r><w:t>Berikut ringkasan transkrip wawancara bersama pihak penyelia di lokasi kerja praktik.</w:t></w:r></w:p>`,
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN 4</w:t><w:br/><w:t>CATATAN KEGIATAN LOGBOOK</w:t></w:r></w:p>`,
+      tblLogbook7x4,
+      `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`,
+      `</w:body></w:document>`,
+    ].join("");
+
+    const z35 = new JSZip();
+    z35.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    z35.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    z35.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    z35.file("word/document.xml", doc35Xml);
+
+    // Direct helper unit assertions
+    const parsed35In = parser.parseFromString(doc35Xml, "application/xml");
+    const body35In = parsed35In.getElementsByTagNameNS(W_NS, "body")[0];
+    const inTbls = directChildren(body35In, "tbl");
+    assert.equal(inTbls.length, 3, "Expected 3 tables in fixture");
+    assert.equal(isSignatureOrApprovalTable(inTbls[0], "LEMBAR PENGESAHAN"), true, "1x2 signature table must be true");
+    assert.equal(isSignatureOrApprovalTable(inTbls[1], "LEMBAR PENGESAHAN"), false, "6x4 data table with 'diperiksa' must NOT be misclassified even with LEMBAR PENGESAHAN context");
+    assert.equal(isSignatureOrApprovalTable(inTbls[2], "LAMPIRAN 4"), false, "7x4 table with 'Paraf Penyelia' must return false");
+
+    // Classifier assertion: Oleh:\nM. Fadil Anhar\t2428240158 inside LEMBAR PENGESAHAN stays 'signature', NEVER 'toc-entry'/'toc'
+    const styles35Doc = parser.parseFromString(await z35.file("word/styles.xml").async("text"), "application/xml");
+    const style35Ctx = parseStylesContext(styles35Doc, null);
+    const body35Elements = Array.from(body35In.childNodes).filter((n) => n.nodeType === 1);
+    const classified35 = classifyDocumentBlocks(body35Elements, kp35Rule, style35Ctx, new Set(), null);
+    const olehClassified = classified35.find((b) => b.text.includes("M. Fadil Anhar"));
+    assert.ok(olehClassified, "Oleh paragraph must be classified");
+    assert.equal(olehClassified.role, "signature", `Oleh + NIM paragraph inside LEMBAR PENGESAHAN must be 'signature', got '${olehClassified.role}'`);
+    assert.equal(
+      classified35.some((b) => b.role === "toc-entry" || b.role === "toc"),
+      false,
+      "NIM tab inside front matter must NOT be classified as toc/toc-entry"
+    );
+
+    // Run autoFixDocx and verify OOXML outputs
+    const file35 = new File([await z35.generateAsync({ type: "nodebuffer" })], "kp-test-35.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const fixed35Blob = await autoFixDocx(file35, kp35Rule, {
+      mode: "standard",
+      autoCorrectStructure: true,
+    });
+    const fixed35Zip = await JSZip.loadAsync(await fixed35Blob.arrayBuffer());
+    const fixed35Doc = parser.parseFromString(
+      await fixed35Zip.file("word/document.xml").async("text"),
+      "application/xml"
+    );
+    const fixed35Body = fixed35Doc.getElementsByTagNameNS(W_NS, "body")[0];
+    const outTbls35 = directChildren(fixed35Body, "tbl");
+    assert.equal(outTbls35.length, 3);
+
+    const readTblTopBorder = (tblEl) => {
+      const topEl = directChild(directChild(directChild(tblEl, "tblPr"), "tblBorders"), "top");
+      return { val: attrW(topEl, "val"), color: attrW(topEl, "color") };
+    };
+    assert.equal(readTblTopBorder(outTbls35[0]).val, "none", "1x2 approval signature table must remain borderless (val='none')");
+    assert.equal(readTblTopBorder(outTbls35[1]).val, "single", "6x4 data table with 'diperiksa' must retain single border");
+    assert.equal(readTblTopBorder(outTbls35[1]).color, "000000", "6x4 data table border must be #000000");
+    assert.equal(readTblTopBorder(outTbls35[2]).val, "single", "7x4 Lampiran 4 table with 'Paraf Penyelia' must retain single border");
+    assert.equal(readTblTopBorder(outTbls35[2]).color, "000000", "7x4 Lampiran 4 table border must be #000000");
+
+    const outParas35 = directChildren(fixed35Body, "p");
+    const outOlehP = outParas35.find((p) => getParaText(p).includes("M. Fadil Anhar"));
+    assert.ok(outOlehP, "Oleh paragraph must exist in output");
+    const outOlehPPr = directChild(outOlehP, "pPr");
+    assert.equal(attrW(directChild(outOlehPPr, "jc"), "val"), "center", "Oleh + NIM in LEMBAR PENGESAHAN must be centered");
+    const outOlehTabs = directChild(outOlehPPr, "tabs");
+    const hasDotTab = outOlehTabs
+      ? directChildren(outOlehTabs, "tab").some((t) => attrW(t, "leader") === "dot")
+      : false;
+    assert.equal(hasDotTab, false, "Oleh + NIM must NOT retain any leader='dot' tab stop");
+
+    const outTitleApproval = outParas35.find((p) => getParaText(p).includes("PENGEMBANGAN SISTEM INFORMASI"));
+    assert.ok(outTitleApproval, "Approval ALL-CAPS title must exist");
+    assert.equal(attrW(directChild(directChild(outTitleApproval, "pPr"), "jc"), "val"), "center", "Approval title must be centered");
+    const titleBold = directChildren(outTitleApproval, "r").some((r) => directChild(directChild(r, "rPr"), "b") !== null);
+    assert.equal(titleBold, true, "Approval ALL-CAPS title must receive bold: true");
+
+    const outLamp3 = outParas35.find((p) => getParaText(p).includes("LAMPIRAN 3"));
+    assert.ok(outLamp3, "LAMPIRAN 3 heading must exist");
+    const lamp3After = attrW(directChild(directChild(outLamp3, "pPr"), "spacing"), "after");
+    assert.equal(lamp3After, "480", `LAMPIRAN 3 heading after spacing must be 480 twips (24pt), got ${lamp3After}`);
   }
 }
 
