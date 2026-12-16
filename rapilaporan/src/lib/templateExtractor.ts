@@ -392,6 +392,100 @@ function detectChapterNumbering(
   return undefined;
 }
 
+function detectSubheadingHangingCm(
+  stylesDoc: Document | null,
+  numberingDoc: Document | null,
+  h2Blocks: Array<{ el: Element; pStyleVal: string; text: string }>,
+  h3Blocks: Array<{ el: Element; pStyleVal: string; text: string }>
+): { h2HangingCm?: number; h3HangingCm?: number } {
+
+  const extractStyleInd = (
+    doc: Document | null,
+    styleId: string
+  ): { numId?: string; ilvl?: string; hangingTwip?: number } => {
+    if (!doc) return {};
+    for (const st of Array.from(doc.getElementsByTagNameNS(W_NS, "style"))) {
+      if ((getWAttr(st, "styleId") ?? "").toLowerCase() === styleId.toLowerCase()) {
+        const pPr = findDirectChild(st, "pPr");
+        const numPr = pPr ? findDirectChild(pPr, "numPr") : null;
+        const ind = pPr ? findDirectChild(pPr, "ind") : null;
+        const hRaw = ind ? Number(getWAttr(ind, "hanging") ?? NaN) : NaN;
+        return {
+          numId: numPr ? getWAttr(findDirectChild(numPr, "numId"), "val") ?? undefined : undefined,
+          ilvl: numPr ? getWAttr(findDirectChild(numPr, "ilvl"), "val") ?? "0" : undefined,
+          hangingTwip: Number.isFinite(hRaw) && hRaw >= 120 ? hRaw : undefined,
+        };
+      }
+    }
+    return {};
+  };
+
+  const numHangingByStyle = new Map<string, number>();
+  const numHangingByKey = new Map<string, number>();
+  if (numberingDoc) {
+    const abstractByNumId = new Map<string, string>();
+    for (const numEl of Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "num"))) {
+      const nId = getWAttr(numEl, "numId");
+      const aId = getWAttr(findDirectChild(numEl, "abstractNumId"), "val");
+      if (nId && aId) abstractByNumId.set(nId, aId);
+    }
+    const lvlHangingByAbstract = new Map<string, Array<{ ilvl: string; pStyle: string; hangingTwip: number }>>();
+    for (const absEl of Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum"))) {
+      const aId = getWAttr(absEl, "abstractNumId");
+      if (!aId) continue;
+      const list: Array<{ ilvl: string; pStyle: string; hangingTwip: number }> = [];
+      for (const lvlEl of findDirectChildren(absEl, "lvl")) {
+        const ilvl = getWAttr(lvlEl, "ilvl") ?? "0";
+        const pStyle = (getWAttr(findDirectChild(lvlEl, "pStyle"), "val") ?? "").toLowerCase();
+        const pPr = findDirectChild(lvlEl, "pPr");
+        const ind = pPr ? findDirectChild(pPr, "ind") : null;
+        const hRaw = ind ? Number(getWAttr(ind, "hanging") ?? NaN) : NaN;
+        if (Number.isFinite(hRaw) && hRaw >= 120) {
+          list.push({ ilvl, pStyle, hangingTwip: hRaw });
+          if (pStyle) numHangingByStyle.set(pStyle, hRaw);
+        }
+      }
+      lvlHangingByAbstract.set(aId, list);
+    }
+    for (const [nId, aId] of abstractByNumId.entries()) {
+      for (const lvl of lvlHangingByAbstract.get(aId) ?? []) {
+        numHangingByKey.set(`${nId}:${lvl.ilvl}`, lvl.hangingTwip);
+      }
+    }
+  }
+
+  const resolveLevel = (
+    styleId: string,
+    hBlocks: Array<{ el: Element; pStyleVal: string; text: string }>
+  ): number | undefined => {
+    const styleKey = styleId.toLowerCase();
+    const stInfo = extractStyleInd(stylesDoc, styleId);
+    if (stInfo.numId && stInfo.numId !== "0") {
+      const linked = numHangingByKey.get(`${stInfo.numId}:${stInfo.ilvl ?? "0"}`);
+      if (linked) return twipToCm(linked);
+    }
+    const byLvlStyle = numHangingByStyle.get(styleKey);
+    if (byLvlStyle) return twipToCm(byLvlStyle);
+    if (stInfo.hangingTwip) return twipToCm(stInfo.hangingTwip);
+
+    const votes: Array<{ value: number; weight: number }> = [];
+    for (const blk of hBlocks) {
+      const pPr = findDirectChild(blk.el, "pPr");
+      const ind = pPr ? findDirectChild(pPr, "ind") : null;
+      const hRaw = ind ? Number(getWAttr(ind, "hanging") ?? NaN) : NaN;
+      if (Number.isFinite(hRaw) && hRaw >= 120) {
+        votes.push({ value: twipToCm(hRaw), weight: Math.max(1, blk.text.length) });
+      }
+    }
+    return weightedMode(votes).value;
+  };
+
+  return {
+    h2HangingCm: resolveLevel("Heading2", h2Blocks),
+    h3HangingCm: resolveLevel("Heading3", h3Blocks),
+  };
+}
+
 function measureParagraphTextMetrics(
   p: Element,
   pStyleVal: string,
@@ -1344,6 +1438,24 @@ export async function extractRuleFromTemplate(
   const h1StyleSp = getDirectStyleSpacingPt("Heading1");
   const h2StyleSp = getDirectStyleSpacingPt("Heading2");
   const h3StyleSp = getDirectStyleSpacingPt("Heading3");
+  const frontMatterAfterVotes: Array<{ value: number; weight: number }> = [];
+  for (const blk of blocks) {
+    if (blk.role !== "h1" && blk.role !== "toc-heading") continue;
+    const t = blk.text.trim();
+    if (
+      !FRONT_MATTER_BOILERPLATE_HEADING_RE.test(t) &&
+      !/^DAFTAR\s+(?:ISI|TABEL|GAMBAR|RUMUS|LAMPIRAN|PUSTAKA)\b/i.test(t) &&
+      !/^LAMPIRAN$/i.test(t)
+    ) {
+      continue;
+    }
+    const pProps = getEffectiveParagraphProps(blk.el, blk.pStyleVal, styleCtx);
+    frontMatterAfterVotes.push({
+      value: pProps.spaceAfterPt,
+      weight: Math.max(1, blk.text.length),
+    });
+  }
+  const frontMatterAfterPt = weightedMode(frontMatterAfterVotes).value;
   const h2SpVotes = collectSpacingVotes(h2Blocks);
   const h3SpVotes = collectSpacingVotes(h3Blocks);
   const h1BeforePt =
@@ -1371,6 +1483,12 @@ export async function extractRuleFromTemplate(
     h3StyleSp.after ??
     resolveStyleProp(styleCtx, "Heading3", "spaceAfterPt");
   const chapterNumbering = detectChapterNumbering(stylesDoc, numberingDoc, h1Blocks);
+  const { h2HangingCm, h3HangingCm } = detectSubheadingHangingCm(
+    stylesDoc,
+    numberingDoc,
+    h2Blocks,
+    h3Blocks
+  );
 
   // List spacing and spaceAfter (skipping meta instructions)
   const listBlocks = contentBlocks.filter((b) => b.role === "list");
@@ -1444,10 +1562,28 @@ export async function extractRuleFromTemplate(
   }
   const headerFillVotes: Array<{ value: string; weight: number }> = [];
   const tableSizeVotes: Array<{ value: number; weight: number }> = [];
+  const tableBorderColorVotes: Array<{ value: string; weight: number }> = [];
+  const normalizeBorderHex = (rawColor: string | null): string | null => {
+    const c = (rawColor ?? "").trim();
+    if (!c || c.toLowerCase() === "auto") return "000000";
+    return /^[0-9A-Fa-f]{6}$/.test(c) ? c.toUpperCase() : null;
+  };
   let apaHorizBorderTables = 0;
   for (const tblBlk of tableBlocks) {
     const rows = findDirectChildren(tblBlk.el, "tr");
     if (rows.length <= 1) continue;
+    const tblPrEl = findDirectChild(tblBlk.el, "tblPr");
+    const tblBordersEl = tblPrEl ? findDirectChild(tblPrEl, "tblBorders") : null;
+    if (tblBordersEl) {
+      for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
+        const bEl = findDirectChild(tblBordersEl, side);
+        const v = getWAttr(bEl, "val");
+        if (v && v !== "none" && v !== "nil") {
+          const normColor = normalizeBorderHex(getWAttr(bEl, "color"));
+          if (normColor) tableBorderColorVotes.push({ value: normColor, weight: 4 });
+        }
+      }
+    }
     const headerCells = findDirectChildren(rows[0], "tc");
     for (const tc of headerCells) {
       const tcPr = findDirectChild(tc, "tcPr");
@@ -1467,12 +1603,22 @@ export async function extractRuleFromTemplate(
         const tcb = tcPr ? findDirectChild(tcPr, "tcBorders") : null;
         if (!tcb) continue;
         for (const s of ["top", "bottom", "insideH"]) {
-          const v = getWAttr(findDirectChild(tcb, s), "val");
-          if (v && v !== "none" && v !== "nil") hasHoriz = true;
+          const bEl = findDirectChild(tcb, s);
+          const v = getWAttr(bEl, "val");
+          if (v && v !== "none" && v !== "nil") {
+            hasHoriz = true;
+            const normColor = normalizeBorderHex(getWAttr(bEl, "color"));
+            if (normColor) tableBorderColorVotes.push({ value: normColor, weight: 1 });
+          }
         }
         for (const s of ["left", "right", "insideV"]) {
-          const v = getWAttr(findDirectChild(tcb, s), "val");
-          if (v && v !== "none" && v !== "nil") hasVert = true;
+          const bEl = findDirectChild(tcb, s);
+          const v = getWAttr(bEl, "val");
+          if (v && v !== "none" && v !== "nil") {
+            hasVert = true;
+            const normColor = normalizeBorderHex(getWAttr(bEl, "color"));
+            if (normColor) tableBorderColorVotes.push({ value: normColor, weight: 1 });
+          }
         }
       }
     }
@@ -1489,6 +1635,7 @@ export async function extractRuleFromTemplate(
     }
   }
   const fillMode = weightedMode(headerFillVotes);
+  const tableBorderColor = weightedMode(tableBorderColorVotes).value;
   const tableBorderStyle: "grid" | "apa-horizontal" | undefined =
     tableBlocks.length > 0 && apaHorizBorderTables >= Math.ceil(tableBlocks.length / 2)
       ? "apa-horizontal"
@@ -1731,6 +1878,9 @@ export async function extractRuleFromTemplate(
       ...(h2AfterPt !== undefined ? { h2AfterPt } : {}),
       ...(h3BeforePt !== undefined ? { h3BeforePt } : {}),
       ...(h3AfterPt !== undefined ? { h3AfterPt } : {}),
+      ...(frontMatterAfterPt !== undefined ? { frontMatterAfterPt } : {}),
+      ...(h2HangingCm !== undefined ? { h2HangingCm } : {}),
+      ...(h3HangingCm !== undefined ? { h3HangingCm } : {}),
       ...(chapterNumbering ? { chapterNumbering } : {}),
       indentSubheadings,
       indentBodyUnderSubheadings,
@@ -1747,6 +1897,7 @@ export async function extractRuleFromTemplate(
       fontSizePt: tableFontSizePt,
       headerFill,
       ...(tableBorderStyle ? { borderStyle: tableBorderStyle } : {}),
+      ...(tableBorderColor ? { borderColor: tableBorderColor } : {}),
     },
     caption: {
       fontSizePt: captionFontSizePt,

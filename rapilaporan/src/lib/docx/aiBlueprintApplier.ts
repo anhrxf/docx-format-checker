@@ -14,6 +14,7 @@ import {
   isMandatoryChapterBreakHeading,
   isProtectedTopHeadingText,
   hasPrecedingManualOrSectionBreak,
+  isAllCapsInstitutionOrTitle,
   type ProcessingMode,
   COMPACT_SHEET_HEADING_RE,
 } from "./sharedHelpers";
@@ -880,6 +881,7 @@ export function applyAiBlueprintDirectives(
   let headingStructureCount = 0;
   let inBibliographyZone = false;
   let inDaftarLampiranZone = false;
+  let inCompactSheet = false;
   const docMap = aiAnalysis.documentMap;
   const chapterIndexSet = new Set(docMap?.chapterIndices ?? []);
   const inOrigRange = (range: [number, number] | null | undefined, indices: number[]) =>
@@ -1008,6 +1010,28 @@ export function applyAiBlueprintDirectives(
       !inBibliographyZone && !isBibHeadingParagraph
         ? getOriginalShortHeadingLevel(blk, trimmed)
         : 0;
+    const isTocOrCoverRole =
+      blk.role === "toc" ||
+      /^TOC\d*$/i.test(blk.pStyleVal) ||
+      blk.role === "hidden-anchor" ||
+      blk.role === "cover" ||
+      blk.role === "cover-table";
+    const isCompactStartApply =
+      !isTocOrCoverRole &&
+      COMPACT_SHEET_HEADING_RE.test(trimmed) &&
+      trimmed.length <= 80;
+    if (isCompactStartApply) {
+      inCompactSheet = true;
+    } else if (
+      (isProtectedTopHeadingText(trimmed) && trimmed.length <= 120) ||
+      origApplyHeadingLevel > 0 ||
+      FRONT_MATTER_HEADING_RE.test(trimmed) ||
+      isBibHeadingParagraph ||
+      /^BAB\s+[IVXLCDM0-9]+\b/i.test(trimmed) ||
+      /^LAMPIRAN\b/i.test(trimmed)
+    ) {
+      inCompactSheet = false;
+    }
 
     if (
       blk.role === "toc" ||
@@ -1141,6 +1165,29 @@ export function applyAiBlueprintDirectives(
         dec.role === "heading3" ||
         dec.role === "heading4" ||
         dec.role === "front_matter_title";
+      const isCaptionOrSourceTarget =
+        dec.role === "caption_table" ||
+        dec.role === "caption_figure" ||
+        dec.role === "table_source";
+      const isSignatureOrCompactProtected =
+        prevRole === "signature" || (inCompactSheet && !isCompactStartApply);
+
+      if (
+        isSignatureOrCompactProtected &&
+        (isHeadingTarget || isCaptionOrSourceTarget)
+      ) {
+        dec.pageBreakBefore = false;
+        dec.role = "front_matter_body";
+        continue;
+      }
+
+      if (
+        isCaptionOrSourceTarget &&
+        isAllCapsInstitutionOrTitle(trimmed, blk.hasSoftBreak)
+      ) {
+        dec.role = inCompactSheet ? "front_matter_body" : "body";
+        continue;
+      }
 
       const isBlockedHeadingPromotion =
         isHeadingTarget &&
@@ -1191,6 +1238,8 @@ export function applyAiBlueprintDirectives(
         AI_MUTABLE_SOURCE_ROLES.has(blk.role) &&
         !AI_ROLE_PROTECTED_TEXT_RE.test(trimmed) &&
         !isBabProse &&
+        !(inCompactSheet && !isCompactStartApply) &&
+        !(suggestion.suggestedRole === "caption" && isAllCapsInstitutionOrTitle(trimmed, blk.hasSoftBreak)) &&
         !(inDaftarLampiranZone && DAFTAR_LAMPIRAN_ITEM_RE.test(trimmed)) &&
         !((suggestion.suggestedRole === "h1" ||
           suggestion.suggestedRole === "h2" ||
@@ -1555,7 +1604,7 @@ export function verifyAndConstrainAiBlueprint(
 
     // 3. Pastikan heading utama, judul front-matter, maupun judul pendek ber-style Heading1-3 asli
     //    tetap terjaga dan mematuhi alignment serta aturan page-break dari preset / template aktif.
-    if (isProtectedHeading) {
+    if (isProtectedHeading && !(inCompactSheet && !isCompactStart)) {
       const targetRole: BlockRole =
         isProtectedTopHeadingText(trimmed) || origHeadingLevel === 1
           ? blk.role === "toc-heading"
@@ -1664,10 +1713,32 @@ export function verifyAndConstrainAiBlueprint(
       }
     }
 
-    // 4. Proteksi baris isi/tanda tangan LEMBAR PENGESAHAN / PERNYATAAN agar tidak dipaksa menjadi H1
-    if (inCompactSheet && !isCompactStart && blk.role === "h1") {
-      blk.role = "body";
+    // 4. Proteksi baris isi/tanda tangan LEMBAR PENGESAHAN / PERNYATAAN agar tidak dipaksa menjadi H1 atau Caption
+    if (
+      inCompactSheet &&
+      !isCompactStart &&
+      (blk.role === "h1" ||
+        blk.role === "h2" ||
+        blk.role === "h3" ||
+        blk.role === "h4" ||
+        blk.role === "caption" ||
+        blk.role === "caption-cont")
+    ) {
+      blk.role = "signature";
       aiSpecialRoleMap.delete(blk.el);
+      if (aiDec) {
+        aiDec.role = "front_matter_body";
+        aiDec.pageBreakBefore = false;
+      }
+    } else if (
+      (blk.role === "caption" || blk.role === "caption-cont") &&
+      isAllCapsInstitutionOrTitle(trimmed, blk.hasSoftBreak)
+    ) {
+      blk.role = inCompactSheet ? "signature" : "body";
+      aiSpecialRoleMap.delete(blk.el);
+      if (aiDec) {
+        aiDec.role = inCompactSheet ? "front_matter_body" : "body";
+      }
     }
   }
 }

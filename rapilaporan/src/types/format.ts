@@ -58,6 +58,9 @@ export interface FormatRule {
     h2AfterPt?: number;
     h3BeforePt?: number;
     h3AfterPt?: number;
+    frontMatterAfterPt?: number;
+    h2HangingCm?: number;
+    h3HangingCm?: number;
     chapterNumbering?: "arabic" | "roman";
     h1Center: boolean;
     h3Italic?: boolean;
@@ -82,6 +85,7 @@ export interface FormatRule {
     fontSizePt?: number;
     headerFill?: string;
     borderStyle?: "grid" | "apa-horizontal" | "horizontal-only";
+    borderColor?: string;
   };
   caption?: {
     fontSizePt?: number;

@@ -147,6 +147,18 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     raw.headings.h3AfterPt !== undefined
       ? readFiniteInRange(raw.headings.h3AfterPt, 0, 120, false) ?? undefined
       : undefined;
+  const frontMatterAfterPt =
+    raw.headings.frontMatterAfterPt !== undefined
+      ? readFiniteInRange(raw.headings.frontMatterAfterPt, 0, 120, false) ?? undefined
+      : undefined;
+  const h2HangingCm =
+    raw.headings.h2HangingCm !== undefined
+      ? readFiniteInRange(raw.headings.h2HangingCm, 0, 5, false) ?? undefined
+      : undefined;
+  const h3HangingCm =
+    raw.headings.h3HangingCm !== undefined
+      ? readFiniteInRange(raw.headings.h3HangingCm, 0, 5, false) ?? undefined
+      : undefined;
   const chapterNumbering =
     raw.headings.chapterNumbering === "arabic" ||
     raw.headings.chapterNumbering === "roman"
@@ -165,6 +177,9 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
     ...(h2AfterPt !== undefined ? { h2AfterPt } : {}),
     ...(h3BeforePt !== undefined ? { h3BeforePt } : {}),
     ...(h3AfterPt !== undefined ? { h3AfterPt } : {}),
+    ...(frontMatterAfterPt !== undefined ? { frontMatterAfterPt } : {}),
+    ...(h2HangingCm !== undefined ? { h2HangingCm } : {}),
+    ...(h3HangingCm !== undefined ? { h3HangingCm } : {}),
     ...(chapterNumbering ? { chapterNumbering } : {}),
     h1Center: raw.headings.h1Center,
     ...(typeof raw.headings.h3Italic === "boolean"
@@ -238,6 +253,7 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
         ? readFiniteInRange(raw.table.fontSizePt, 7, 16, false) ?? undefined
         : undefined;
     const fill = sanitizeHexColor(raw.table.headerFill);
+    const borderColor = sanitizeHexColor(raw.table.borderColor);
     const borderStyle =
       raw.table.borderStyle === "grid" ||
       raw.table.borderStyle === "apa-horizontal" ||
@@ -248,6 +264,7 @@ export function sanitizeImportedFormatRule(raw: unknown): FormatRule | null {
       ...(tblSize !== undefined ? { fontSizePt: tblSize } : {}),
       ...(fill ? { headerFill: fill } : {}),
       ...(borderStyle ? { borderStyle } : {}),
+      ...(borderColor && borderColor !== "none" ? { borderColor } : {}),
     };
   }
 

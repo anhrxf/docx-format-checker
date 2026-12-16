@@ -5,6 +5,7 @@ import { type AiBlueprintRole, type AiParagraphItalicDecision, type AiTextPatch 
 import {
   BAB_ONLY_RE,
   BIB_HEADING_RE,
+  DAFTAR_LAMPIRAN_ITEM_RE,
   FRONT_MATTER_HEADING_RE,
   isBibCategorySubLabel,
   isMandatoryChapterBreakHeading,
@@ -144,6 +145,7 @@ export function formatParagraphBlocksPass(
   const removedSet = new Set<Element>();
   let strictProtectedListZone = false;
   let inCompactFrontMatterSheet = false;
+  let inDaftarLampiranList = false;
   let manualOuterVisualLeft: number | null = null;
   let manualOuterKind: ManualListMarkerInfo["kind"] | null = null;
   const nativeListCounters = new Map<string, Map<number, number>>();
@@ -203,6 +205,30 @@ export function formatParagraphBlocksPass(
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const blk = blocks[bIdx];
     const el = blk.el;
+    if (removedSet.has(el)) continue;
+
+    if (blk.role === "h1" || blk.role === "toc-heading") {
+      inDaftarLampiranList = /^DAFTAR\s+LAMPIRAN\b/i.test(blk.text.trim());
+    } else if (
+      blk.el.localName === "tbl" ||
+      blk.role === "media" ||
+      blk.role === "h2" ||
+      blk.role === "h3" ||
+      blk.role === "h4" ||
+      blk.role === "h5" ||
+      blk.role === "bibliography" ||
+      blk.precededBySectionBreak ||
+      blk.hasPageBreak
+    ) {
+      inDaftarLampiranList = false;
+    } else if (
+      blk.role !== "empty" &&
+      blk.role !== "protected-empty" &&
+      blk.role !== "hidden-anchor" &&
+      !DAFTAR_LAMPIRAN_ITEM_RE.test(blk.text.trim())
+    ) {
+      inDaftarLampiranList = false;
+    }
 
     if (blk.role === "h1" || blk.role === "h2" || blk.role === "toc-heading") {
       activeHeadingContext = blk.text.trim();
@@ -738,7 +764,6 @@ export function formatParagraphBlocksPass(
       }
 
       const hasColon = txt.includes(":");
-      const isSubtitle = /^(disusun untuk|diajukan sebagai|diajukan untuk)/i.test(txt);
       const isCoverHeading =
         !hasColon && txt === txt.toUpperCase() && /[A-Z]{3,}/.test(txt);
       const isYearLine = /^(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/.test(txt);
@@ -757,7 +782,6 @@ export function formatParagraphBlocksPass(
         sizeHalfPt: targetCoverHalfPt,
         color: "000000",
         bold: preserveBoldVal,
-        italic: isSubtitle ? true : undefined,
         caps: false,
       });
       continue;
@@ -845,6 +869,17 @@ export function formatParagraphBlocksPass(
           left: tocLeftTwip,
           firstLine: 0,
         });
+        if (inDaftarLampiranList && DAFTAR_LAMPIRAN_ITEM_RE.test(txt.trim())) {
+          const lampLineTwip =
+            rule.list?.lineSpacing !== undefined
+              ? Math.round(rule.list.lineSpacing * 240)
+              : 360;
+          const lampAfterTwip =
+            rule.list?.spaceAfterPt !== undefined
+              ? Math.round(rule.list.spaceAfterPt * 20)
+              : 80;
+          setSpacing(doc, pPr, lampLineTwip, 0, lampAfterTwip);
+        }
       }
       const tocHasTabChar = hasParagraphTab(el) || /\t/.test(rawTxtBeforeTrim);
       syncTocRightTabStops(doc, pPr, tocRightTabTwip, tocHasTabChar);
@@ -991,32 +1026,79 @@ export function formatParagraphBlocksPass(
         !isFrontMatterTitle &&
         (getActiveNumPrInfo(pPr) !== null || h1StyleHasNumPr);
 
+      const isBibHeading = BIB_HEADING_RE.test(txt);
+      const isBackMatterTitle =
+        isBibHeading ||
+        /^DAFTAR\s+LAMPIRAN\b/i.test(txt.trim()) ||
+        /^LAMPIRAN$/i.test(txt.trim());
+      const isFrontOrBackMatterHeading = isFrontMatterTitle || isBackMatterTitle;
+      let prevNonEmptyBlk: ClassifiedBlock | null = null;
+      for (let k = bIdx - 1; k >= 0; k--) {
+        const cand = blocks[k];
+        if (removedSet.has(cand.el)) continue;
+        if (
+          cand.role === "empty" ||
+          cand.role === "protected-empty" ||
+          cand.role === "hidden-anchor"
+        ) {
+          continue;
+        }
+        prevNonEmptyBlk = cand;
+        break;
+      }
+      let nextNonEmptyBlk: ClassifiedBlock | null = null;
+      for (let k = bIdx + 1; k < blocks.length; k++) {
+        const cand = blocks[k];
+        if (removedSet.has(cand.el)) continue;
+        if (
+          cand.role === "empty" ||
+          cand.role === "protected-empty" ||
+          cand.role === "hidden-anchor"
+        ) {
+          continue;
+        }
+        nextNonEmptyBlk = cand;
+        break;
+      }
+      const isLampiranDividerBeforeDaftar =
+        /^LAMPIRAN$/i.test(txt.trim()) &&
+        Boolean(
+          nextNonEmptyBlk && /^DAFTAR\s+LAMPIRAN\b/i.test(nextNonEmptyBlk.text.trim())
+        );
+      const isDaftarAfterStandaloneLampiran =
+        /^DAFTAR\s+LAMPIRAN\b/i.test(txt.trim()) &&
+        Boolean(prevNonEmptyBlk && /^LAMPIRAN$/i.test(prevNonEmptyBlk.text.trim()));
+
       const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
       setWAttr(ps, "val", "Heading1");
-      if (!isStandardMode) {
+      if (isLampiranDividerBeforeDaftar) {
+        removeDirectChildren(pPr, "keepNext");
+      } else if (!isStandardMode) {
         getOrCreateOrderedChild(doc, pPr, "keepNext", PPR_SEQUENCE);
       }
       if (isAiMode) {
         getOrCreateOrderedChild(doc, pPr, "keepLines", PPR_SEQUENCE);
       }
 
-      const isBibHeading = BIB_HEADING_RE.test(txt);
       const isMandatoryChapterBreak =
         !isFrontMatterTitle && isMandatoryChapterBreakHeading(txt);
       const mandatoryPresetBreak =
         (isBibHeading && Boolean(rule.bibliography?.pageBreakBefore)) ||
         (isMandatoryChapterBreak && Boolean(rule.headings.h1PageBreak)) ||
         (isFrontMatterTitle &&
-          Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak));
+          Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)) ||
+        isDaftarAfterStandaloneLampiran;
       const wantsPageBreak = isStandardMode
         ? false
-        : isAiMode && aiDec?.pageBreakBefore !== undefined
-          ? aiDec.pageBreakBefore || mandatoryPresetBreak
-          : isFrontMatterTitle
-            ? Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)
-            : isBibHeading
-              ? Boolean(rule.bibliography?.pageBreakBefore)
-              : Boolean(rule.headings.h1PageBreak);
+        : isDaftarAfterStandaloneLampiran
+          ? true
+          : isAiMode && aiDec?.pageBreakBefore !== undefined
+            ? aiDec.pageBreakBefore || mandatoryPresetBreak
+            : isFrontMatterTitle
+              ? Boolean(rule.pageNumbering?.frontMatterRoman || rule.headings.h1PageBreak)
+              : isBibHeading
+                ? Boolean(rule.bibliography?.pageBreakBefore)
+                : Boolean(rule.headings.h1PageBreak);
 
       const usePageBreak =
         wantsPageBreak &&
@@ -1070,17 +1152,81 @@ export function formatParagraphBlocksPass(
         BAB_ONLY_RE.test(txt) &&
         bIdx + 1 < blocks.length &&
         blocks[bIdx + 1].role === "h1";
-      const afterTwip = isSplitBabMarker
-        ? 60
+      const nextBlkForBabMerge = isSplitBabMarker ? blocks[bIdx + 1] : null;
+      const nextPPrForBabMerge = nextBlkForBabMerge
+        ? findDirectChild(nextBlkForBabMerge.el, "pPr")
+        : null;
+      const canMergeSplitBab = Boolean(
+        nextBlkForBabMerge &&
+          !removedSet.has(nextBlkForBabMerge.el) &&
+          nextBlkForBabMerge.el.localName === "p" &&
+          nextBlkForBabMerge.role === "h1" &&
+          !(nextPPrForBabMerge && findDirectChild(nextPPrForBabMerge, "sectPr")) &&
+          !hasParagraphDrawing(nextBlkForBabMerge.el) &&
+          !hasParagraphMath(nextBlkForBabMerge.el) &&
+          !nextBlkForBabMerge.hasPageBreak &&
+          !BAB_ONLY_RE.test(nextBlkForBabMerge.text.trim()) &&
+          !FRONT_MATTER_HEADING_RE.test(nextBlkForBabMerge.text.trim()) &&
+          !BIB_HEADING_RE.test(nextBlkForBabMerge.text.trim()) &&
+          !/^LAMPIRAN\b/i.test(nextBlkForBabMerge.text.trim()) &&
+          !isAllCapsInstitutionOrTitle(
+            nextBlkForBabMerge.text.trim(),
+            nextBlkForBabMerge.hasSoftBreak
+          )
+      );
+      if (canMergeSplitBab && nextBlkForBabMerge) {
+        const nextEl = nextBlkForBabMerge.el;
+        applyParagraphAiTypoPatches(
+          nextEl,
+          nextBlkForBabMerge,
+          aiDecisionByEl.get(nextEl)
+        );
+        cleanSpacesInParagraph(nextEl);
+        if (!isStandardMode && rule.headings.h1Uppercase) {
+          uppercaseParagraphText(nextEl);
+        }
+        const brRun = doc.createElementNS(W_NS, "w:r");
+        brRun.appendChild(doc.createElementNS(W_NS, "w:br"));
+        el.appendChild(brRun);
+        for (const ch of Array.from(nextEl.childNodes)) {
+          if (ch.nodeType === 1 && (ch as Element).localName === "pPr") continue;
+          el.appendChild(ch);
+        }
+        emptyToRemove.push(nextEl);
+        removedSet.add(nextEl);
+      }
+
+      const baseAfterTwip = isFrontOrBackMatterHeading
+        ? rule.headings.frontMatterAfterPt !== undefined
+          ? Math.round(rule.headings.frontMatterAfterPt * 20)
+          : rule.headings.h1AfterPt !== undefined
+          ? Math.round(Math.min(rule.headings.h1AfterPt, 24) * 20)
+          : rule.id.startsWith("custom-template-") && rule.spaceAfterPt !== 0
+          ? 480
+          : rule.spaceAfterPt === 0
+          ? 0
+          : rule.columns === 2
+          ? 60
+          : 160
         : rule.headings.h1AfterPt !== undefined
         ? Math.round(rule.headings.h1AfterPt * 20)
-        : BAB_ONLY_RE.test(txt)
+        : BAB_ONLY_RE.test(txt) && !canMergeSplitBab
         ? 60
         : rule.spaceAfterPt === 0
         ? 0
         : rule.columns === 2
         ? 60
         : 160;
+      const h2BeforeTwip =
+        rule.headings.h2BeforePt !== undefined
+          ? Math.round(rule.headings.h2BeforePt * 20)
+          : Math.round(Number(resolveStyleProp(styleCtx, "Heading2", "spaceBeforePt") ?? 0) * 20);
+      const afterTwip =
+        canMergeSplitBab && h2BeforeTwip >= 240
+          ? Math.min(baseAfterTwip, 480)
+          : isSplitBabMarker && !canMergeSplitBab
+          ? 60
+          : baseAfterTwip;
 
       const hasExplicitH1Spacing =
         rule.headings.h1BeforePt !== undefined || rule.headings.h1AfterPt !== undefined;
@@ -1137,7 +1283,7 @@ export function formatParagraphBlocksPass(
         });
       }
 
-      prevWasBabOnly = BAB_ONLY_RE.test(txt);
+      prevWasBabOnly = canMergeSplitBab ? false : BAB_ONLY_RE.test(txt);
       fixPrevWasHeading = true;
       continue;
     }
@@ -1254,8 +1400,30 @@ export function formatParagraphBlocksPass(
       );
       const hasOutlineNumPr = getActiveNumPrInfo(pPr) !== null || styleHasNumPr;
       const headingFirstLineTwip = isApaHierarchy && hNum >= 4 ? firstLineTwip : 0;
+      const headingHangingCm =
+        hNum === 2
+          ? rule.headings.h2HangingCm
+          : hNum === 3
+          ? rule.headings.h3HangingCm
+          : undefined;
+      const manualHeadingSectionMatch = /^\s*(\d+\.\d+(?:\.\d+)?)(?:[ \t]+)\S/.exec(
+        rawTxtBeforeTrim
+      );
+      const applyManualHeadingHangingTab =
+        !hasOutlineNumPr &&
+        !isApaHierarchy &&
+        headingHangingCm !== undefined &&
+        headingHangingCm > 0 &&
+        manualHeadingSectionMatch !== null;
 
-      if (!hasOutlineNumPr) {
+      if (applyManualHeadingHangingTab && manualHeadingSectionMatch) {
+        const hangTwip = cmToTwip(headingHangingCm);
+        const targetLeftTwip = leftIndent + hangTwip;
+        splitNumberedHeadingToTab(doc, el, manualHeadingSectionMatch[1]);
+        setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
+        setIndent(doc, pPr, { left: targetLeftTwip, hanging: hangTwip });
+        setSingleLeftTabStop(doc, pPr, targetLeftTwip);
+      } else if (!hasOutlineNumPr) {
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
         setIndent(doc, pPr, { left: leftIndent, firstLine: headingFirstLineTwip });
       } else if (
@@ -1269,7 +1437,9 @@ export function formatParagraphBlocksPass(
         setSpacing(doc, pPr, lineTwip, beforeTwip, afterTwip);
       }
       setAlignment(doc, pPr, aiRequestedAlign ?? "left");
-      const headingIndent = getHeadingIndentTwips(blk, styleCtx, numberingMap);
+      const headingIndent = applyManualHeadingHangingTab
+        ? { leftTwip: leftIndent, visualLeftTwip: leftIndent }
+        : getHeadingIndentTwips(blk, styleCtx, numberingMap);
       currentSectionLeftIndent =
         hNum === 2
           ? headingIndent.visualLeftTwip
@@ -1473,6 +1643,9 @@ export function formatParagraphBlocksPass(
     // J. Blok Tanda Tangan & Halaman Pengesahan
     if (blk.role === "signature") {
       fixPrevWasHeading = false;
+      if (blk.precededBySectionBreak) {
+        inCompactFrontMatterSheet = false;
+      }
       if (!autoCorrect) continue;
       const existingJc =
         getWAttr(findDirectChild(pPr, "jc"), "val") ??
@@ -1481,12 +1654,25 @@ export function formatParagraphBlocksPass(
       const looksLikeRealSig =
         (STRICT_SIGNATURE_DATE_RE.test(txt) || STRICT_SIGNATURE_LABEL_RE.test(txt)) &&
         !isAllCapsInstitutionOrTitle(txt, blk.hasSoftBreak);
-      const targetSigJc =
-        existingJc === "center"
+      const isOlehLine = /^oleh\s*:?$/i.test(txt.trim());
+      const isSigBoldTitleOrInst =
+        isAllCapsInstitutionOrTitle(txt, blk.hasSoftBreak) ||
+        /^(?:TAHUN\s+)?(?:19|20)\d{2}(?:\s*\/\s*(?:19|20)\d{2})?$/i.test(txt.trim()) ||
+        /^LAPORAN\s+(?:PROYEK|TUGAS\s+AKHIR|MAGANG|KERJA\s+PRAKTIK|SKRIPSI)\b/i.test(
+          txt.trim()
+        );
+      const targetSigJc = inCompactFrontMatterSheet
+        ? existingJc === "right" &&
+          looksLikeRealSig &&
+          !isOlehLine &&
+          !isSigBoldTitleOrInst
+          ? "right"
+          : "center"
+        : existingJc === "center"
           ? "center"
           : existingJc === "right" || looksLikeRealSig
-          ? "right"
-          : existingJc;
+            ? "right"
+            : existingJc;
       const sigLineTwip =
         origCoverLine > 0 ? Math.min(origCoverLine, lineTwip) : Math.min(276, lineTwip);
       const sigBef = origCoverBeforeAttr !== null ? Number(origCoverBeforeAttr) : 20;
@@ -1500,6 +1686,9 @@ export function formatParagraphBlocksPass(
         font,
         sizeHalfPt: sigHalfPt,
         color: "000000",
+        ...(origParaBold || (inCompactFrontMatterSheet && isSigBoldTitleOrInst)
+          ? { bold: true }
+          : {}),
         caps: false,
       });
       continue;
@@ -1615,18 +1804,28 @@ export function formatParagraphBlocksPass(
         resetManualListContext();
       }
 
+      const isDaftarLampiranEntry =
+        inDaftarLampiranList && DAFTAR_LAMPIRAN_ITEM_RE.test(txt.trim());
       const isLastInList = isLastItemInListBlock(blocks, bIdx);
-      const listLineTwip =
-        rule.list?.lineSpacing !== undefined
+      const listLineTwip = isDaftarLampiranEntry
+        ? rule.list?.lineSpacing !== undefined
           ? Math.round(rule.list.lineSpacing * 240)
-          : lineTwip;
-      const consecutiveAfterTwip =
-        rule.list?.spaceAfterPt !== undefined
+          : 360
+        : rule.list?.lineSpacing !== undefined
+        ? Math.round(rule.list.lineSpacing * 240)
+        : lineTwip;
+      const consecutiveAfterTwip = isDaftarLampiranEntry
+        ? rule.list?.spaceAfterPt !== undefined
           ? Math.round(rule.list.spaceAfterPt * 20)
-          : rule.spaceAfterPt === 0
-          ? 0
-          : Math.min(60, spaceAfterTwip);
-      const listAfterTwip = isLastInList
+          : 80
+        : rule.list?.spaceAfterPt !== undefined
+        ? Math.round(rule.list.spaceAfterPt * 20)
+        : rule.spaceAfterPt === 0
+        ? 0
+        : Math.min(60, spaceAfterTwip);
+      const listAfterTwip = isDaftarLampiranEntry
+        ? consecutiveAfterTwip
+        : isLastInList
         ? Math.max(spaceAfterTwip, consecutiveAfterTwip)
         : consecutiveAfterTwip;
       setSpacing(doc, pPr, listLineTwip, 0, listAfterTwip);
@@ -1760,6 +1959,7 @@ export function formatParagraphBlocksPass(
 
 const SPLIT_LIST_PREFIX_RE =
   /^\s*([•●○▪▫]|\d{1,2}[.)]|(?:i{1,3}|iv|vi{0,3}|ix|x|xi{0,2})[.)]|[a-zA-Z][.)]|[-–—*])([ \t]*)/;
+const SPLIT_SECTION_NUM_PREFIX_RE = /^\s*(\d+\.\d+(?:\.\d+)?)([ \t]+)/;
 const XML_NS = "http://www.w3.org/XML/1998/namespace";
 
 function setTextWithXmlSpacePreserve(tNode: Element, text: string): void {
@@ -1791,17 +1991,15 @@ function isLastItemInListBlock(blocks: ClassifiedBlock[], currentIdx: number): b
 }
 
 /**
- * Memisahkan marker list manual ("1. ", "a) ", "- ", "• ") dari teks isi menjadi
- * <w:r><w:t>1.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>teks</w:t></w:r> secara idempoten.
+ * Memisahkan awalan marker (list atau nomor subbab) dari teks isi menjadi
+ * `<w:r><w:t>marker</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>teks</w:t></w:r>` secara idempoten.
  */
-export function splitManualListMarkerToTab(
+function splitPrefixMarkerToTab(
   doc: Document,
-  el: Element
-): ManualListMarkerInfo | null {
-  const fullTxt = getParagraphText(el).trim();
-  const markerInfo = extractManualListMarker(fullTxt);
-  if (!markerInfo) return null;
-
+  el: Element,
+  expectedMarker: string,
+  splitRegex: RegExp
+): boolean {
   interface RunTextSlice {
     run: Element;
     tNode: Element;
@@ -1869,12 +2067,12 @@ export function splitManualListMarkerToTab(
     }
   }
 
-  if (slices.length === 0) return null;
+  if (slices.length === 0) return false;
 
   // Jika <w:tab/> sudah ada tepat setelah marker (idempoten pada pass ke-2), rapikan spasi tepi saja
   if (hitTabAfterText && existingTabRun) {
     const cleanBefore = preTabText.trim();
-    if (cleanBefore !== markerInfo.marker) return null;
+    if (cleanBefore !== expectedMarker) return false;
     for (const s of slices) {
       const orig = s.tNode.textContent ?? "";
       const next = orig.trim();
@@ -1890,11 +2088,11 @@ export function splitManualListMarkerToTab(
         }
       }
     }
-    return markerInfo;
+    return true;
   }
 
-  const m = SPLIT_LIST_PREFIX_RE.exec(preTabText);
-  if (!m || m[1] !== markerInfo.marker) return null;
+  const m = splitRegex.exec(preTabText);
+  if (!m || m[1] !== expectedMarker) return false;
 
   const markerStart = preTabText.indexOf(m[1]);
   const markerEnd = markerStart + m[1].length;
@@ -1909,7 +2107,7 @@ export function splitManualListMarkerToTab(
       break;
     }
   }
-  if (lastMarkerSliceIdx < 0) return null;
+  if (lastMarkerSliceIdx < 0) return false;
 
   const anchorSlice = slices[lastMarkerSliceIdx];
   const anchorRaw = anchorSlice.tNode.textContent ?? "";
@@ -1966,5 +2164,40 @@ export function splitManualListMarkerToTab(
     }
   }
 
-  return markerInfo;
+  return true;
+}
+
+/** Memisahkan nomor subbab manual ("1.1 Latar", "1.1.1 Tujuan") menjadi <w:tab/> idempoten. */
+export function splitNumberedHeadingToTab(
+  doc: Document,
+  el: Element,
+  sectionNum: string
+): boolean {
+  return splitPrefixMarkerToTab(
+    doc,
+    el,
+    sectionNum,
+    SPLIT_SECTION_NUM_PREFIX_RE
+  );
+}
+
+/**
+ * Memisahkan marker list manual ("1. ", "a) ", "- ", "• ") dari teks isi menjadi
+ * <w:r><w:t>1.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>teks</w:t></w:r> secara idempoten.
+ */
+export function splitManualListMarkerToTab(
+  doc: Document,
+  el: Element
+): ManualListMarkerInfo | null {
+  const fullTxt = getParagraphText(el).trim();
+  const markerInfo = extractManualListMarker(fullTxt);
+  if (!markerInfo) return null;
+  return splitPrefixMarkerToTab(
+    doc,
+    el,
+    markerInfo.marker,
+    SPLIT_LIST_PREFIX_RE
+  )
+    ? markerInfo
+    : null;
 }

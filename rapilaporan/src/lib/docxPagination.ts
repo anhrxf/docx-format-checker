@@ -656,8 +656,7 @@ export async function extractDocxPaginationPlan(
             BODY_CHAPTER_ONE_HEADING_RE.test(textNorm);
           const keepNext = pPr !== null && findDirectChild(pPr, "keepNext") !== null;
           const pageBreakBefore =
-            !inTocZone &&
-            !hasTocFormatting &&
+            (isTocHeading || (!inTocZone && !hasTocFormatting)) &&
             pPr !== null &&
             findDirectChild(pPr, "pageBreakBefore") !== null;
 
@@ -1040,6 +1039,8 @@ function collectContentBlocks(root: Element): Element[] {
 
 export function isDomElementTocLike(blk: Element, textNorm: string): boolean {
   if (
+    blk.getAttribute("data-docx-toc-line") === "true" ||
+    blk.getAttribute("data-docx-toc-entry") === "true" ||
     hasAncestorTag(blk, null, new Set(["A"])) ||
     hasDescendantLinkOrLeader(blk)
   ) {
@@ -1408,7 +1409,8 @@ export function shouldForcePageBreakBeforeHeading(options: {
     explicitBreakBefore,
   } = options;
 
-  if (isCodeBlock || isTocOrLink || inTocZone) return false;
+  const isTocSectionHead = TOC_SECTION_HEADING_RE.test(normalizeTextForMatch(textNorm));
+  if (isCodeBlock || isTocOrLink || (inTocZone && !isTocSectionHead)) return false;
 
   const clean = normalizeTextForMatch(textNorm);
   if (clean && TRAILING_PAGE_TOKEN_RE.test(clean) && !/^(?:BAB|LAMPIRAN)\s+(?:\d+|[IVX]+)$/i.test(clean)) {

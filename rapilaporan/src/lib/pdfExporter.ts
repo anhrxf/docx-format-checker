@@ -726,7 +726,118 @@ function getDirectTabSpanContainer(tabSpan: HTMLElement, stopAtParagraph: Elemen
   return curr;
 }
 
-function applyResolvedTocTabStops(wrapper: HTMLElement, plan: DocxPaginationPlan): void {
+function hasBrDescendant(node: Node): boolean {
+  for (let i = 0; i < node.childNodes.length; i++) {
+    const ch = node.childNodes[i];
+    if (ch.nodeType === 1) {
+      const el = ch as Element;
+      if ((el.tagName ?? el.localName ?? "").toUpperCase() === "BR" || hasBrDescendant(el)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function splitInlineNodesByBr(container: Node): Node[][] {
+  const lines: Node[][] = [[]];
+  for (const child of Array.from(container.childNodes)) {
+    if (
+      child.nodeType === 1 &&
+      ((child as Element).tagName ?? (child as Element).localName ?? "").toUpperCase() === "BR"
+    ) {
+      lines.push([]);
+    } else if (child.nodeType === 1 && hasBrDescendant(child)) {
+      const elChild = child as Element;
+      const subLines = splitInlineNodesByBr(elChild);
+      for (let i = 0; i < subLines.length; i++) {
+        if (subLines[i].length > 0) {
+          const cloneWrap = elChild.cloneNode(false) as Element;
+          for (const n of subLines[i]) cloneWrap.appendChild(n);
+          lines[lines.length - 1].push(cloneWrap);
+        }
+        if (i < subLines.length - 1) {
+          lines.push([]);
+        }
+      }
+    } else {
+      lines[lines.length - 1].push(child);
+    }
+  }
+  return lines.filter((seg) =>
+    seg.some((n) => (n.textContent ?? "").trim().length > 0)
+  );
+}
+
+function applyFlexTabLeaderToContainer(
+  hostContainer: HTMLElement,
+  leader: DocxTocTabSpec["leader"],
+  doc: Document
+): boolean {
+  const tabSpans = Array.from(hostContainer.querySelectorAll<HTMLElement>("span")).filter(
+    (s) =>
+      s.childElementCount === 0 &&
+      (s.textContent === "\u2003" || s.textContent === "\t")
+  );
+  if (tabSpans.length === 0) return false;
+
+  const lastTab = tabSpans[tabSpans.length - 1];
+  const lineContainer = getDirectTabSpanContainer(lastTab, hostContainer);
+  if (!lineContainer) return false;
+
+  // Jika tab dibungkus <span> pembantu lain, tetap hanya konversi bila lastTab adalah anak langsung lineContainer
+  if (lastTab.parentElement !== lineContainer) return false;
+
+  const children = Array.from(lineContainer.childNodes);
+  const tabIdx = children.indexOf(lastTab);
+  if (tabIdx <= 0 || tabIdx >= children.length - 1) return false;
+
+  const beforeNodes = children.slice(0, tabIdx);
+  const afterNodes = children.slice(tabIdx + 1);
+  const afterText = normalizeTocMatchText(
+    afterNodes.map((n) => n.textContent ?? "").join("")
+  );
+  if (!afterText || afterText.length > 24) return false;
+
+  const leftWrap = doc.createElement("span");
+  leftWrap.style.minWidth = "0";
+  leftWrap.style.flexShrink = "1";
+  for (const node of beforeNodes) leftWrap.appendChild(node);
+
+  const rightWrap = doc.createElement("span");
+  rightWrap.style.flexShrink = "0";
+  rightWrap.style.whiteSpace = "nowrap";
+  for (const node of afterNodes) rightWrap.appendChild(node);
+
+  lastTab.setAttribute("data-docx-tab-leader", leader);
+  lastTab.textContent = "\t";
+  lastTab.style.flex = "1 1 12px";
+  lastTab.style.minWidth = "12px";
+  lastTab.style.margin = "0 4px 3px 4px";
+  lastTab.style.fontSize = "0";
+  lastTab.style.lineHeight = "0";
+  if (leader === "dot") {
+    lastTab.style.borderBottom = "1.5px dotted currentColor";
+  } else if (leader === "hyphen") {
+    lastTab.style.borderBottom = "1.5px dashed currentColor";
+  } else if (leader === "underscore") {
+    lastTab.style.borderBottom = "1px solid currentColor";
+  }
+
+  lineContainer.textContent = "";
+  lineContainer.append(leftWrap, lastTab, rightWrap);
+  lineContainer.style.display = "flex";
+  lineContainer.style.alignItems = "baseline";
+  lineContainer.style.width =
+    lineContainer.tagName === "A" ||
+    lineContainer.getAttribute("data-docx-toc-line") === "true"
+      ? "100%"
+      : "auto";
+  lineContainer.style.textIndent = "0";
+  return true;
+}
+
+export function applyResolvedTocTabStops(wrapper: HTMLElement, plan: DocxPaginationPlan): void {
   if (plan.tocTabs.length === 0) return;
 
   const doc = wrapper.ownerDocument;
@@ -757,60 +868,28 @@ function applyResolvedTocTabStops(wrapper: HTMLElement, plan: DocxPaginationPlan
     }
     if (!matchedSpec) continue;
 
-    const tabSpans = Array.from(p.querySelectorAll<HTMLElement>("span")).filter(
-      (s) => s.childElementCount === 0 && s.textContent === "\u2003"
-    );
-    if (tabSpans.length === 0) continue;
-
-    const lastTab = tabSpans[tabSpans.length - 1];
-    const lineContainer = getDirectTabSpanContainer(lastTab, p);
-    if (!lineContainer) continue;
-
-    // Jika tab dibungkus <span> pembantu lain, tetap hanya konversi bila lastTab adalah anak langsung lineContainer
-    if (lastTab.parentElement !== lineContainer) continue;
-
-    const children = Array.from(lineContainer.childNodes);
-    const tabIdx = children.indexOf(lastTab);
-    if (tabIdx <= 0 || tabIdx >= children.length - 1) continue;
-
-    const beforeNodes = children.slice(0, tabIdx);
-    const afterNodes = children.slice(tabIdx + 1);
-    const afterText = normalizeTocMatchText(
-      afterNodes.map((n) => n.textContent ?? "").join("")
-    );
-    if (!afterText || afterText.length > 24) continue;
-
-    const leftWrap = doc.createElement("span");
-    leftWrap.style.minWidth = "0";
-    leftWrap.style.flexShrink = "1";
-    for (const node of beforeNodes) leftWrap.appendChild(node);
-
-    const rightWrap = doc.createElement("span");
-    rightWrap.style.flexShrink = "0";
-    rightWrap.style.whiteSpace = "nowrap";
-    for (const node of afterNodes) rightWrap.appendChild(node);
-
-    lastTab.setAttribute("data-docx-tab-leader", matchedSpec.leader);
-    lastTab.textContent = "\t";
-    lastTab.style.flex = "1 1 12px";
-    lastTab.style.minWidth = "12px";
-    lastTab.style.margin = "0 4px 3px 4px";
-    lastTab.style.fontSize = "0";
-    lastTab.style.lineHeight = "0";
-    if (matchedSpec.leader === "dot") {
-      lastTab.style.borderBottom = "1.5px dotted currentColor";
-    } else if (matchedSpec.leader === "hyphen") {
-      lastTab.style.borderBottom = "1.5px dashed currentColor";
-    } else if (matchedSpec.leader === "underscore") {
-      lastTab.style.borderBottom = "1px solid currentColor";
+    if (hasBrDescendant(p)) {
+      const splitLines = splitInlineNodesByBr(p);
+      if (splitLines.length >= 2) {
+        const frag = doc.createDocumentFragment();
+        for (const segNodes of splitLines) {
+          const lineDiv = doc.createElement("div");
+          lineDiv.setAttribute("data-docx-toc-line", "true");
+          lineDiv.setAttribute("data-docx-toc-entry", "true");
+          lineDiv.style.width = "100%";
+          lineDiv.style.boxSizing = "border-box";
+          for (const n of segNodes) lineDiv.appendChild(n);
+          applyFlexTabLeaderToContainer(lineDiv, matchedSpec.leader, doc);
+          frag.appendChild(lineDiv);
+        }
+        p.textContent = "";
+        p.appendChild(frag);
+        p.style.textIndent = "0";
+        continue;
+      }
     }
 
-    lineContainer.textContent = "";
-    lineContainer.append(leftWrap, lastTab, rightWrap);
-    lineContainer.style.display = "flex";
-    lineContainer.style.alignItems = "baseline";
-    lineContainer.style.width = lineContainer.tagName === "A" ? "100%" : "auto";
-    lineContainer.style.textIndent = "0";
+    applyFlexTabLeaderToContainer(p, matchedSpec.leader, doc);
   }
 }
 
@@ -961,6 +1040,13 @@ export async function fixDocxPreviewCounters(
   await applyResolvedNumbering(container, wrapper, docxBlob);
   const plan = await extractDocxPaginationPlan(docxBlob);
   applyResolvedTocTabStops(wrapper, plan);
+  await waitForImages(wrapper);
+  if (typeof document !== "undefined" && document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  }
   paginateWrapperIntoFixedPages(wrapper, plan, fallbackRule);
   const placements = applyResolvedPageNumbersToDom(wrapper, plan, fallbackRule);
   return { plan, placements };
@@ -1264,29 +1350,70 @@ function extractLeadingBreakFlagAndNormalize(el: HTMLElement): {
   return { isPureBreak: false, hadLeadingBreak };
 }
 
-function extractFlattenedArticleBlocks(article: HTMLElement): HTMLElement[] {
+export function extractFlattenedArticleBlocks(article: HTMLElement): HTMLElement[] {
   const out: HTMLElement[] = [];
   const walk = (container: Element) => {
     for (const child of Array.from(container.children)) {
-      if (!(child instanceof HTMLElement)) continue;
-      if (child.tagName === "HEADER" || child.tagName === "FOOTER") continue;
-      if (child.tagName === "DIV") {
-        const cs = getComputedStyle(child);
-        const hasVisibleBox =
-          parseFloat(cs.borderTopWidth) > 0 ||
-          parseFloat(cs.borderBottomWidth) > 0 ||
-          parseFloat(cs.borderLeftWidth) > 0 ||
-          parseFloat(cs.borderRightWidth) > 0 ||
-          (cs.backgroundColor !== "rgba(0, 0, 0, 0)" && cs.backgroundColor !== "transparent");
-        const hasBlockChildren = Array.from(child.children).some((c) =>
-          /^(P|DIV|TABLE|H[1-6]|PRE|UL|OL|BLOCKQUOTE|FIGURE)$/.test(c.tagName)
+      if (
+        typeof HTMLElement !== "undefined"
+          ? !(child instanceof HTMLElement)
+          : child.nodeType !== 1
+      ) {
+        continue;
+      }
+      const elChild = child as HTMLElement;
+      const tag = elChild.tagName.toUpperCase();
+      if (tag === "HEADER" || tag === "FOOTER") continue;
+      if (tag === "P") {
+        const tocLines = Array.from(elChild.children).filter(
+          (c): c is HTMLElement =>
+            c.nodeType === 1 &&
+            typeof (c as Element).getAttribute === "function" &&
+            (c as Element).getAttribute("data-docx-toc-line") === "true"
         );
-        if (!hasVisibleBox && hasBlockChildren) {
-          walk(child);
+        if (tocLines.length > 0) {
+          const pCs =
+            typeof getComputedStyle === "function" ? getComputedStyle(elChild) : null;
+          const pMt = elChild.style?.marginTop || pCs?.marginTop || "0px";
+          const pMb = elChild.style?.marginBottom || pCs?.marginBottom || "0px";
+          tocLines.forEach((lineEl, lIdx) => {
+            if (pCs) {
+              if (!lineEl.style.fontFamily) lineEl.style.fontFamily = pCs.fontFamily;
+              if (!lineEl.style.fontSize) lineEl.style.fontSize = pCs.fontSize;
+              if (!lineEl.style.lineHeight) lineEl.style.lineHeight = pCs.lineHeight;
+              if (!lineEl.style.color) lineEl.style.color = pCs.color;
+              if (!lineEl.style.marginLeft && pCs.marginLeft !== "0px") {
+                lineEl.style.marginLeft = pCs.marginLeft;
+              }
+              if (!lineEl.style.paddingLeft && pCs.paddingLeft !== "0px") {
+                lineEl.style.paddingLeft = pCs.paddingLeft;
+              }
+            }
+            lineEl.style.marginTop = lIdx === 0 ? pMt : "0px";
+            lineEl.style.marginBottom = lIdx === tocLines.length - 1 ? pMb : "0px";
+            out.push(lineEl);
+          });
           continue;
         }
       }
-      out.push(child);
+      if (tag === "DIV") {
+        const cs = typeof getComputedStyle === "function" ? getComputedStyle(elChild) : null;
+        const hasVisibleBox = cs
+          ? parseFloat(cs.borderTopWidth) > 0 ||
+            parseFloat(cs.borderBottomWidth) > 0 ||
+            parseFloat(cs.borderLeftWidth) > 0 ||
+            parseFloat(cs.borderRightWidth) > 0 ||
+            (cs.backgroundColor !== "rgba(0, 0, 0, 0)" && cs.backgroundColor !== "transparent")
+          : false;
+        const hasBlockChildren = Array.from(elChild.children).some((c) =>
+          /^(P|DIV|TABLE|H[1-6]|PRE|UL|OL|BLOCKQUOTE|FIGURE)$/i.test(c.tagName)
+        );
+        if (!hasVisibleBox && hasBlockChildren) {
+          walk(elChild);
+          continue;
+        }
+      }
+      out.push(elChild);
     }
   };
   walk(article);
@@ -1753,11 +1880,36 @@ export function paginateWrapperIntoFixedPages(
     }
 
     protectCodeAndMediaInSection(sourceArticle);
+    for (const p of Array.from(sourceArticle.querySelectorAll<HTMLElement>("p"))) {
+      if (p.closest("header, footer, table")) continue;
+      if (p.getAttribute("data-docx-code-block") === "true") continue;
+      if (p.getAttribute("data-docx-lh-calibrated") === "true") continue;
+      const rawLh = (p.style.lineHeight || "").trim();
+      if (rawLh && /^[0-9]+(?:\.[0-9]+)?$/.test(rawLh)) {
+        const numLh = Number.parseFloat(rawLh);
+        if (Number.isFinite(numLh) && numLh >= 1.4) {
+          p.style.lineHeight = (numLh * 1.12).toFixed(3);
+          p.setAttribute("data-docx-lh-calibrated", "true");
+        }
+      } else {
+        const cs = getComputedStyle(p);
+        const fontPx = Number.parseFloat(cs.fontSize) || 0;
+        const lhPx = Number.parseFloat(cs.lineHeight) || 0;
+        if (fontPx > 0 && lhPx > 0) {
+          const ratio = lhPx / fontPx;
+          if (ratio >= 1.4 && ratio <= 3.5) {
+            p.style.lineHeight = (ratio * 1.12).toFixed(3);
+            p.setAttribute("data-docx-lh-calibrated", "true");
+          }
+        }
+      }
+    }
 
-    const { heightPx: maxContentHeightPx } = measureCssMmToPx(
+    const { heightPx: rawMaxContentHeightPx } = measureCssMmToPx(
       wrapper,
       pageContentHeightMm
     );
+    const maxContentHeightPx = Math.max(80, rawMaxContentHeightPx - 8);
 
     const inFrontMatterSection = isFrontMatterSectionIndex(plan, secIdx);
     const initialBlocks = extractFlattenedArticleBlocks(sourceArticle);

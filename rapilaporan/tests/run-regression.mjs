@@ -93,6 +93,7 @@ const {
   extractDocxPaginationPlan,
   computePageNumberPlacements,
   formatDocxPageNumber,
+  isDomElementTocLike,
   isFrontMatterSectionIndex,
   isMonospaceFontFamily,
   mapDocxFontToJsPdf,
@@ -102,7 +103,7 @@ const {
   resolveSectionPageGeometry,
   shouldForcePageBreakBeforeHeading,
 } = require(path.join(PROJECT_ROOT, "src/lib/docxPagination.ts"));
-const { applyResolvedPageNumbersToDom, extractPreviewListFormattingData } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
+const { applyResolvedPageNumbersToDom, applyResolvedTocTabStops, extractFlattenedArticleBlocks, extractPreviewListFormattingData } = require(path.join(PROJECT_ROOT, "src/lib/pdfExporter.ts"));
 const { PPR_SEQUENCE } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 const { parseBulletNumKeys, parseStylesContext } = require(path.join(PROJECT_ROOT, "src/lib/ooxml.ts"));
 
@@ -273,39 +274,48 @@ async function verifyReportAssertions(buf, label) {
         getParaText(el).trim().toUpperCase().startsWith(needle)
     );
 
-  // 1. All Chapters & Top-level sections must be Heading1, center, firstLine=0
+  // 1. All Chapters & Top-level sections must be Heading1, center, firstLine=0 (split BAB X + title merged cleanly with <w:br/>)
   const expectedH1 = [
     "LEMBAR PENGESAHAN",
     "KATA PENGANTAR",
     "DAFTAR ISI",
-    "BAB I",
-    "PENDAHULUAN",
-    "BAB II",
-    "PROFIL PERUSAHAAN",
-    "BAB III",
-    "AKTIVITAS MAGANG",
-    "BAB IV",
-    "PERMASALAHAN DAN PEMBAHASAN SOLUSI",
-    "BAB V",
-    "KESIMPULAN DAN REKOMENDASI",
-    "BAB VI",
-    "REFLEKSI DIRI",
+    ["BAB I", "PENDAHULUAN"],
+    ["BAB II", "PROFIL PERUSAHAAN"],
+    ["BAB III", "AKTIVITAS MAGANG"],
+    ["BAB IV", "PERMASALAHAN DAN PEMBAHASAN SOLUSI"],
+    ["BAB V", "KESIMPULAN DAN REKOMENDASI"],
+    ["BAB VI", "REFLEKSI DIRI"],
     "DOKUMENTASI",
     "LAMPIRAN",
     "DAFTAR PUSTAKA",
   ];
 
   for (const h of expectedH1) {
-    const p = byText(h);
-    assert.ok(p, `[${label}] Missing H1: ${h}`);
+    let p;
+    let hLabel;
+    if (Array.isArray(h)) {
+      const [babPart, titlePart] = h;
+      hLabel = `${babPart} ${titlePart}`;
+      p = children.find((el) => {
+        if (el.localName !== "p") return false;
+        const up = getParaText(el).trim().toUpperCase();
+        return up.startsWith(babPart) && up.includes(titlePart);
+      });
+      assert.ok(p, `[${label}] Missing merged H1: ${hLabel}`);
+      assert.ok(p.getElementsByTagNameNS(W_NS, "br").length >= 1, `[${label}] Merged H1 '${hLabel}' must separate lines via <w:br/>`);
+    } else {
+      hLabel = h;
+      p = byText(h);
+      assert.ok(p, `[${label}] Missing H1: ${hLabel}`);
+    }
     const pPr = directChild(p, "pPr");
     const pStyle = attrW(directChild(pPr, "pStyle"), "val");
     const jc = attrW(directChild(pPr, "jc"), "val");
     const ind = directChild(pPr, "ind");
     const fl = Number(attrW(ind, "firstLine") ?? 0);
-    assert.equal(pStyle, "Heading1", `[${label}] ${h} pStyle should be Heading1, got ${pStyle}`);
-    assert.equal(jc, "center", `[${label}] ${h} jc should be center, got ${jc}`);
-    assert.equal(fl, 0, `[${label}] ${h} firstLine must be 0, got ${fl}`);
+    assert.equal(pStyle, "Heading1", `[${label}] ${hLabel} pStyle should be Heading1, got ${pStyle}`);
+    assert.equal(jc, "center", `[${label}] ${hLabel} jc should be center, got ${jc}`);
+    assert.equal(fl, 0, `[${label}] ${hLabel} firstLine must be 0, got ${fl}`);
   }
 
   // No stray blank pageBreak paragraphs before BAB II..VI / DOKUMENTASI / LAMPIRAN
@@ -459,7 +469,7 @@ async function verifyReportAssertions(buf, label) {
   assert.equal(auditAfter.stats.hasCoverPage, true, `[${label}] audit stats hasCoverPage should be true`);
   assert.equal(auditAfter.stats.hasTableOfContents, true, `[${label}] audit stats hasTableOfContents should be true`);
   assert.equal(auditAfter.stats.hasPageNumbers, true, `[${label}] audit stats hasPageNumbers should be true`);
-  assert.ok(auditAfter.stats.headingCounts.h1 >= 15, `[${label}] Expected H1 >= 15, got ${auditAfter.stats.headingCounts.h1}`);
+  assert.ok(auditAfter.stats.headingCounts.h1 >= 12, `[${label}] Expected H1 >= 12 (with merged BAB+Title), got ${auditAfter.stats.headingCounts.h1}`);
   assert.ok(auditAfter.stats.headingCounts.h2 >= 8, `[${label}] Expected H2 >= 8, got ${auditAfter.stats.headingCounts.h2}`);
   assert.ok(auditAfter.stats.headingCounts.h3 >= 4, `[${label}] Expected H3 >= 4, got ${auditAfter.stats.headingCounts.h3}`);
 
@@ -1960,7 +1970,9 @@ async function verifyForeignTermDetectorAndItalicizer(synthPaperBuf) {
     return v !== "0" && v !== "false";
   };
 
-  const runsP1 = directChildren(fixedPs[2], "r");
+  const p1Para = fixedPs.find((p) => getParaText(p).includes("machine learning"));
+  assert.ok(p1Para, "Missing first body paragraph");
+  const runsP1 = directChildren(p1Para, "r");
   const findChunks = (runs, needle) =>
     runs.filter((r) => getParaText(r).includes(needle));
 
@@ -1979,13 +1991,17 @@ async function verifyForeignTermDetectorAndItalicizer(synthPaperBuf) {
   const authorItalKeep = findChunks(runsP1, "perhatikan")[0];
   assert.ok(authorItalKeep && isRunItalic(authorItalKeep), "Author-italicized Indonesian emphasis must remain italic");
 
-  const runsP2 = directChildren(fixedPs[3], "r");
+  const p2Para = fixedPs.find((p) => getParaText(p).includes("Menurut pakar"));
+  assert.ok(p2Para, "Missing quoted English sentence paragraph");
+  const runsP2 = directChildren(p2Para, "r");
   const sentChunk = runsP2.find((r) => getParaText(r).includes("Software engineering improves"));
   assert.ok(sentChunk && isRunItalic(sentChunk), "Quoted full English sentence must be italic");
   const prefixId = runsP2.find((r) => getParaText(r).includes("Menurut pakar"));
   assert.ok(prefixId && !isRunItalic(prefixId), "Indonesian lead-in 'Menurut pakar' must remain non-italic");
 
-  const runsP3 = directChildren(fixedPs[4], "r");
+  const p3Para = fixedPs.find((p) => getParaText(p).includes("https://example.com/cloud"));
+  assert.ok(p3Para, "Missing URL paragraph");
+  const runsP3 = directChildren(p3Para, "r");
   for (const protectedToken of ["HTML", "JavaScript", "https://example.com/cloud"]) {
     const m = runsP3.find((r) => getParaText(r).includes(protectedToken));
     assert.ok(m && !isRunItalic(m), `Protected token '${protectedToken}' must remain non-italic`);
@@ -3795,7 +3811,7 @@ async function verifyHybridAiMode() {
 
     const daftarIsiP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR ISI");
     const bab1P = fixedLayoutPs.find((p) => getParaText(p) === "BAB I PENDAHULUAN");
-    const bab2P = fixedLayoutPs.find((p) => getParaText(p) === "BAB II");
+    const bab2P = fixedLayoutPs.find((p) => getParaText(p).includes("BAB II") && getParaText(p).includes("TINJAUAN PUSTAKA"));
     const tocBab1P = fixedLayoutPs.find((p) => getParaText(p).includes("BAB I PENDAHULUAN") && p !== bab1P);
     const daftarPustakaP = fixedLayoutPs.find((p) => getParaText(p) === "DAFTAR PUSTAKA");
     const refItemP = fixedLayoutPs.find((p) => getParaText(p).includes("Pressman"));
@@ -3824,7 +3840,7 @@ async function verifyHybridAiMode() {
     for (const [label, pEl] of [
       ["DAFTAR ISI", daftarIsiP],
       ["BAB I PENDAHULUAN", bab1P],
-      ["BAB II", bab2P],
+      ["BAB II TINJAUAN PUSTAKA", bab2P],
       ["DAFTAR PUSTAKA", daftarPustakaP],
       ["LAMPIRAN", lampiranP],
     ]) {
@@ -11219,6 +11235,435 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       if (prevTier31 === undefined) delete process.env.GEMINI_API_TIER;
       else process.env.GEMINI_API_TIER = prevTier31;
     }
+  }
+
+  // Test 32: Template OOXML fidelity (borderless signature tbl, black data borderColor, LEMBAR PENGESAHAN AI & center/bold guard,
+  // cover no-forced-italic, frontMatterAfterPt, split BAB+<br/> merge, H2/H3 hanging tabs, LAMPIRAN->DAFTAR LAMPIRAN)
+  // AND Preview fidelity (Preflight isolation CSS, visible-box loading, waitForImages+fonts+1.12x metric calibration, multi-line <br> TOC, DAFTAR TABEL/GAMBAR break)
+  console.log("32. Testing template OOXML & preview fidelity guarantees (Part A & Part B)...");
+  {
+    const DOCX_MIME32 =
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    // 32a. Template extractor: borderColor, frontMatterAfterPt, h2HangingCm/h3HangingCm from numbering.xml
+    const tpl32Zip = new JSZip();
+    tpl32Zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.numbering+xml"/></Types>`
+    );
+    tpl32Zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    tpl32Zip.file(
+      "word/_rels/document.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>`
+    );
+    tpl32Zip.file(
+      "word/numbering.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="${W_NS}"><w:abstractNum w:abstractNumId="20"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="BAB %1"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading2"/><w:lvlText w:val="%1.%2"/><w:pPr><w:ind w:left="851" w:hanging="851"/></w:pPr></w:lvl><w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading3"/><w:lvlText w:val="%1.%2.%3"/><w:pPr><w:ind w:left="851" w:hanging="851"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="20"><w:abstractNumId w:val="20"/></w:num></w:numbering>`
+    );
+    tpl32Zip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:line="480" w:lineRule="auto" w:after="0"/><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="0" w:after="960"/><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="120"/></w:pPr><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="80"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>`
+    );
+    tpl32Zip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:spacing w:after="480"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>KATA PENGANTAR</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Kata pengantar template referensi ini menguraikan tujuan penyusunan dokumen ilmiah bagi mahasiswa tingkat akhir.</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:spacing w:after="960"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Paragraf isi template ini memastikan konsistensi spasi ganda dan ukuran huruf Times New Roman dua belas pt.</w:t></w:r></w:p>`,
+        `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:left w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:right w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>No</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Deskripsi Data</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Pengujian Sistem Modul Utama</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="2268"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const tpl32File = new File([await tpl32Zip.generateAsync({ type: "nodebuffer" })], "Template_32.docx", {
+      type: DOCX_MIME32,
+    });
+    const ex32 = await extractRuleFromTemplate(tpl32File);
+    assert.equal(ex32.rule.table?.borderColor, "000000", "Template table borderColor must extract '000000'");
+    assert.equal(ex32.rule.headings.frontMatterAfterPt, 24, "Template frontMatterAfterPt must extract 24pt (480 twips)");
+    assert.equal(ex32.rule.headings.h2HangingCm, 1.5, "Template h2HangingCm must extract 1.5cm from numbering.xml");
+    assert.equal(ex32.rule.headings.h3HangingCm, 1.5, "Template h3HangingCm must extract 1.5cm from numbering.xml");
+
+    // 32b. Build dirty report & run autoFixDocx (Auto-Correct + malicious AI trying to corrupt LEMBAR PENGESAHAN)
+    const dirty32Zip = new JSZip();
+    dirty32Zip.file("[Content_Types].xml", await tpl32Zip.file("[Content_Types].xml").async("text"));
+    dirty32Zip.file("_rels/.rels", await tpl32Zip.file("_rels/.rels").async("text"));
+    dirty32Zip.file("word/_rels/document.xml.rels", await tpl32Zip.file("word/_rels/document.xml.rels").async("text"));
+    dirty32Zip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    dirty32Zip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+        // Cover (indices 0..2)
+        `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>LAPORAN PROYEK AKHIR</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Diajukan sebagai syarat kelulusan Program Sarjana.</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>2026</w:t></w:r></w:p>`,
+        // LEMBAR PENGESAHAN sheet (indices 3..8 + tbl 0)
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LEMBAR PENGESAHAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>RANCANG BANGUN SISTEM INFORMASI</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>Oleh:</w:t></w:r></w:p>`,
+        `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="999999"/><w:left w:val="single" w:sz="4" w:color="999999"/><w:bottom w:val="single" w:sz="4" w:color="999999"/><w:right w:val="single" w:sz="4" w:color="999999"/><w:insideH w:val="single" w:sz="4" w:color="999999"/><w:insideV w:val="single" w:sz="4" w:color="999999"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Penyelia</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Dosen Pembimbing</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Budi Santoso</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Dr. Ahmad</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+        `<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>PROGRAM STUDI TEKNIK INFORMATIKA</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:jc w:val="left"/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>2026</w:t></w:r></w:p>`,
+        // Split BAB 1 + PENDAHULUAN + H2/H3 + Data Table + Placeholder Box + LAMPIRAN divider + DAFTAR LAMPIRAN + items
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>BAB I</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>PENDAHULUAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Latar Belakang Masalah Sistem Informasi</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Penelitian ini menganalisis alur operasional secara terperinci untuk merancang solusi perangkat lunak yang andal.</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t>1.1.1 Tujuan Khusus Penelitian</w:t></w:r></w:p>`,
+        `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Komponen</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Keterangan</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Basis Data</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>PostgreSQL 16</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+        `<w:tbl><w:tblGrid><w:gridCol w:w="8000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>[Sisipkan tangkapan layar arsitektur aplikasi di sini]</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>LAMPIRAN</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR LAMPIRAN</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Lampiran 1: Surat Tugas Lapangan</w:t></w:r></w:p>`,
+        `<w:p><w:r><w:t>Lampiran 2: Logbook Mingguan Proyek</w:t></w:r></w:p>`,
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const dirty32File = new File([await dirty32Zip.generateAsync({ type: "nodebuffer" })], "dirty-32.docx", {
+      type: DOCX_MIME32,
+    });
+    const dirtyBlocks32 = classifyDocumentBlocks(
+      parser.parseFromString(await dirty32Zip.file("word/document.xml").async("text"), "application/xml"),
+      new Map(),
+      ex32.rule,
+      undefined
+    );
+    const prodiBlockIdx = dirtyBlocks32.findIndex((b) => b.text.includes("PROGRAM STUDI TEKNIK INFORMATIKA"));
+    const yearFooterBlockIdx = dirtyBlocks32.findIndex(
+      (b, idx) => idx > prodiBlockIdx && b.text.trim() === "2026"
+    );
+    const maliciousAi32 = {
+      source: "ai",
+      documentLanguage: "id",
+      modelUsed: "gemini-3.7-flash",
+      batchesCompleted: 1,
+      batchesTotal: 1,
+      detectedProperNouns: [],
+      documentMap: {
+        coverRange: [0, 2],
+        frontMatterRange: [3, yearFooterBlockIdx],
+        chapterIndices: [],
+      },
+      paragraphDecisions: [
+        {
+          index: prodiBlockIdx,
+          role: "caption_table",
+          alignment: "left",
+          italicTerms: [],
+          excludeTerms: [],
+          textPatches: [],
+        },
+        {
+          index: yearFooterBlockIdx,
+          role: "heading1",
+          pageBreakBefore: true,
+          alignment: "left",
+          italicTerms: [],
+          excludeTerms: [],
+          textPatches: [],
+        },
+      ],
+      roleSuggestions: [],
+      editorialWarnings: [],
+    };
+    const autoRule32 = { ...ex32.rule, autoCorrectStructure: true };
+    const fixed32Blob = await autoFixDocx(dirty32File, autoRule32, {
+      mode: "ai",
+      autoCorrectStructure: true,
+      aiAnalysis: maliciousAi32,
+    });
+    const out32Zip = await JSZip.loadAsync(await fixed32Blob.arrayBuffer());
+    const out32Doc = parser.parseFromString(await out32Zip.file("word/document.xml").async("text"), "application/xml");
+    const out32Body = out32Doc.getElementsByTagNameNS(W_NS, "body")[0];
+    const out32Ps = directChildren(out32Body, "p");
+    const out32Tbls = directChildren(out32Body, "tbl");
+
+    // Verify cover Diajukan is NOT forced italic
+    const diajukanP = out32Ps.find((p) => getParaText(p).includes("Diajukan sebagai syarat"));
+    assert.ok(diajukanP, "Missing cover subtitle");
+    for (const r of directChildren(diajukanP, "r")) {
+      const it = directChild(directChild(r, "rPr"), "i");
+      assert.ok(!it || attrW(it, "val") === "0", "Cover 'Diajukan sebagai syarat...' must NOT force italic when originally non-italic");
+    }
+
+    // Verify LEMBAR PENGESAHAN front-matter after spacing = 480 (24pt), NOT 960
+    const lembarPengP = out32Ps.find((p) => getParaText(p).trim() === "LEMBAR PENGESAHAN");
+    assert.equal(attrW(directChild(directChild(lembarPengP, "pPr"), "spacing"), "after"), "480", "LEMBAR PENGESAHAN must use frontMatterAfterPt=24pt (480 twips), not 960");
+
+    // Verify Oleh: & PROGRAM STUDI ... & 2026 inside LEMBAR PENGESAHAN: centered, bold preserved on PROGRAM STUDI, NEVER Caption or Heading1
+    const olehP = out32Ps.find((p) => getParaText(p).trim() === "Oleh:");
+    assert.equal(attrW(directChild(directChild(olehP, "pPr"), "jc"), "val"), "center", "'Oleh:' in LEMBAR PENGESAHAN must center");
+    const prodi32P = out32Ps.find((p) => getParaText(p).includes("PROGRAM STUDI TEKNIK INFORMATIKA"));
+    const prodi32PPr = directChild(prodi32P, "pPr");
+    assert.notEqual(attrW(directChild(prodi32PPr, "pStyle"), "val"), "Caption", "PROGRAM STUDI in LEMBAR PENGESAHAN must NEVER become Caption");
+    assert.equal(attrW(directChild(prodi32PPr, "jc"), "val"), "center", "PROGRAM STUDI in LEMBAR PENGESAHAN must center");
+    assert.ok(directChild(directChild(directChildren(prodi32P, "r")[0], "rPr"), "b"), "PROGRAM STUDI must stay bold");
+    const tahun2026Sig = out32Ps.find((p, idx) => idx > 3 && getParaText(p).trim() === "2026");
+    assert.notEqual(attrW(directChild(directChild(tahun2026Sig, "pPr"), "pStyle"), "val"), "Heading1", "Trailing 2026 in LEMBAR PENGESAHAN must NEVER become Heading1");
+    assert.equal(directChild(directChild(tahun2026Sig, "pPr"), "pageBreakBefore"), null, "Trailing 2026 must NEVER get pageBreakBefore");
+
+    // Verify signature table (Penyelia/Dosen Pembimbing) is completely borderless (val="none" on all 6 sides)
+    const sig32Borders = directChild(directChild(out32Tbls[0], "tblPr"), "tblBorders");
+    for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
+      assert.equal(attrW(directChild(sig32Borders, side), "val"), "none", `Signature table border ${side} must be val="none"`);
+    }
+
+    // Verify data table uses template borderColor="000000" (not 999999) and placeholder box has auto fill + unbolded
+    const data32Borders = directChild(directChild(out32Tbls[1], "tblPr"), "tblBorders");
+    assert.equal(attrW(directChild(data32Borders, "top"), "color"), "000000", "Data table border color must use extracted '000000'");
+    const phCell = directChild(directChild(out32Tbls[2], "tr"), "tc");
+    const phShd = directChild(directChild(phCell, "tcPr"), "shd");
+    assert.equal(attrW(phShd, "fill"), "auto", "Single-cell placeholder box must keep fill='auto' (no header shading)");
+    const phR0 = directChild(directChild(phCell, "p"), "r");
+    const phBold = directChild(directChild(phR0, "rPr"), "b");
+    assert.ok(!phBold || attrW(phBold, "val") === "0", "Single-cell placeholder box must NOT be forced bold");
+
+    // Verify merged BAB 1 + <w:br/> + PENDAHULUAN and capped after <= 480 when H2 before >= 240
+    const mergedBabP = out32Ps.find((p) => {
+      const t = getParaText(p);
+      return t.includes("BAB 1") && t.includes("PENDAHULUAN");
+    });
+    assert.ok(mergedBabP, "Split BAB 1 + PENDAHULUAN must merge into one Heading1 paragraph");
+    assert.equal(out32Ps.filter((p) => getParaText(p).trim() === "PENDAHULUAN").length, 0, "Separate PENDAHULUAN paragraph must be removed after merge");
+    assert.ok(mergedBabP.getElementsByTagNameNS(W_NS, "br").length >= 1, "Merged Heading1 must contain <w:br/>");
+    const mergedSpAfter = Number(attrW(directChild(directChild(mergedBabP, "pPr"), "spacing"), "after") ?? 0);
+    assert.ok(mergedSpAfter <= 480, `Merged split BAB after spacing must cap at <= 480 when H2 before >= 240, got ${mergedSpAfter}`);
+
+    // Verify Heading2/Heading3 manual numbered tabs & hanging indent (1.5cm -> ~850/851 twips)
+    for (const [subNeedle, expectedSecNum] of [
+      ["Latar Belakang", "1.1"],
+      ["Tujuan Khusus", "1.1.1"],
+    ]) {
+      const subP = out32Ps.find((p) => getParaText(p).includes(subNeedle));
+      assert.ok(subP, `Missing ${expectedSecNum}`);
+      const subPPr = directChild(subP, "pPr");
+      const subInd = directChild(subPPr, "ind");
+      const hangTw = Number(attrW(subInd, "hanging") ?? 0);
+      assert.ok(Math.abs(hangTw - 851) <= 2, `${expectedSecNum} hanging indent must be ~851 (1.5cm), got ${hangTw}`);
+      assert.equal(attrW(subInd, "left"), String(hangTw), `${expectedSecNum} left indent must equal hanging`);
+      const tabPos = Number(attrW(directChild(directChild(subPPr, "tabs"), "tab"), "pos") ?? 0);
+      assert.equal(tabPos, hangTw, `${expectedSecNum} tab stop must match hanging indent`);
+      assert.ok(subP.getElementsByTagNameNS(W_NS, "tab").length >= 1, `${expectedSecNum} must separate number via real <w:tab/>`);
+    }
+
+    // Verify standalone LAMPIRAN divider + DAFTAR LAMPIRAN pageBreakBefore + Lampiran entries 1.5x/after=80
+    const lampDivP = out32Ps.find((p) => getParaText(p).trim() === "LAMPIRAN");
+    const daftarLampP = out32Ps.find((p) => getParaText(p).trim() === "DAFTAR LAMPIRAN");
+    const lampItem1P = out32Ps.find((p) => getParaText(p).includes("Lampiran 1:"));
+    assert.equal(directChild(directChild(lampDivP, "pPr"), "keepNext"), null, "Standalone LAMPIRAN divider before DAFTAR LAMPIRAN must omit keepNext");
+    assert.ok(directChild(directChild(daftarLampP, "pPr"), "pageBreakBefore"), "DAFTAR LAMPIRAN after standalone LAMPIRAN must receive pageBreakBefore");
+    const lamp1Sp = directChild(directChild(lampItem1P, "pPr"), "spacing");
+    assert.equal(attrW(lamp1Sp, "line"), "360", "DAFTAR LAMPIRAN items must receive 1.5x (360) line spacing");
+    assert.equal(attrW(lamp1Sp, "after"), "80", "DAFTAR LAMPIRAN items must receive 4pt (80) after spacing");
+
+    // 32c. Part B checks: globals.css, DocxPreview.tsx, docxPagination.ts, and multi-line <br> TOC splitting
+    const globalsCss = fs.readFileSync(path.join(PROJECT_ROOT, "src/app/globals.css"), "utf8");
+    assert.ok(globalsCss.includes(".docx-preview-canvas .docx-wrapper img"), "globals.css must scope img rules under .docx-preview-canvas .docx-wrapper");
+    assert.ok(globalsCss.includes("display: inline-block !important"), "globals.css must restore display: inline-block on preview images");
+    assert.ok(globalsCss.includes("border-collapse: collapse"), "globals.css must preserve border-collapse on tables");
+
+    const previewTsx = fs.readFileSync(path.join(PROJECT_ROOT, "src/components/DocxPreview.tsx"), "utf8");
+    assert.equal(previewTsx.includes("h-0 overflow-hidden"), false, "DocxPreview must NOT hide loading wrapper inside h-0 overflow-hidden");
+
+    assert.equal(
+      shouldForcePageBreakBeforeHeading({
+        textNorm: "DAFTAR TABEL",
+        isTocOrLink: false,
+        inFrontMatterSection: true,
+        inTocZone: true,
+        isHeadingOrBold: true,
+        explicitBreakBefore: true,
+      }),
+      true,
+      "DAFTAR TABEL after DAFTAR ISI must preserve pageBreakBefore even when inTocZone is true"
+    );
+
+    // Check extractDocxPaginationPlan preserves pageBreakBefore on DAFTAR TABEL / DAFTAR GAMBAR in Section 1
+    const tocBreakZip = new JSZip();
+    tocBreakZip.file("[Content_Types].xml", await tpl32Zip.file("[Content_Types].xml").async("text"));
+    tocBreakZip.file("_rels/.rels", await tpl32Zip.file("_rels/.rels").async("text"));
+    tocBreakZip.file("word/_rels/document.xml.rels", await tpl32Zip.file("word/_rels/document.xml.rels").async("text"));
+    tocBreakZip.file(
+      "word/document.xml",
+      [
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>DAFTAR ISI</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:t xml:space="preserve">BAB 1 PENDAHULUAN\t1</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pageBreakBefore/></w:pPr><w:r><w:t>DAFTAR TABEL</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pageBreakBefore/></w:pPr><w:r><w:t>DAFTAR GAMBAR</w:t></w:r></w:p>`,
+        `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>`,
+        `</w:body></w:document>`,
+      ].join("")
+    );
+    const tocPlan = await extractDocxPaginationPlan(
+      new Blob([await tocBreakZip.generateAsync({ type: "nodebuffer" })], { type: DOCX_MIME32 })
+    );
+    const dtAnchor = tocPlan.paragraphAnchors.find((a) => a.textNorm === "DAFTAR TABEL");
+    const dgAnchor = tocPlan.paragraphAnchors.find((a) => a.textNorm === "DAFTAR GAMBAR");
+    assert.equal(dtAnchor?.pageBreakBefore, true, "extractDocxPaginationPlan must keep pageBreakBefore on DAFTAR TABEL");
+    assert.equal(dgAnchor?.pageBreakBefore, true, "extractDocxPaginationPlan must keep pageBreakBefore on DAFTAR GAMBAR");
+
+    // Multi-line <br> TOC splitting & flattening test using lightweight HTML-compatible mock DOM
+    const makeMockHtmlDoc = () => {
+      const makeNode = (tag) => {
+        const attrs = new Map();
+        const styleObj = {};
+        const node = {
+          nodeType: 1,
+          tagName: tag.toUpperCase(),
+          localName: tag.toLowerCase(),
+          childNodes: [],
+          parentElement: null,
+          parentNode: null,
+          style: styleObj,
+          get children() {
+            return node.childNodes.filter((c) => c.nodeType === 1);
+          },
+          get childElementCount() {
+            return node.children.length;
+          },
+          get textContent() {
+            return node.childNodes.map((c) => c.textContent ?? "").join("");
+          },
+          set textContent(v) {
+            node.childNodes = [];
+            if (v) node.appendChild(makeText(v));
+          },
+          getAttribute(k) {
+            return attrs.has(k) ? attrs.get(k) : null;
+          },
+          setAttribute(k, v) {
+            attrs.set(k, String(v));
+          },
+          appendChild(ch) {
+            if (ch.nodeType === 11) {
+              for (const fc of [...ch.childNodes]) node.appendChild(fc);
+              return ch;
+            }
+            if (ch.parentNode && ch.parentNode.childNodes) {
+              const idx = ch.parentNode.childNodes.indexOf(ch);
+              if (idx !== -1) ch.parentNode.childNodes.splice(idx, 1);
+            }
+            ch.parentNode = node;
+            ch.parentElement = node.tagName ? node : null;
+            node.childNodes.push(ch);
+            return ch;
+          },
+          append(...items) {
+            for (const it of items) node.appendChild(it);
+          },
+          cloneNode(deep = false) {
+            const c = makeNode(node.tagName);
+            for (const [k, v] of attrs) c.setAttribute(k, v);
+            Object.assign(c.style, node.style);
+            if (deep) {
+              for (const ch of node.childNodes) c.appendChild(ch.cloneNode(true));
+            }
+            return c;
+          },
+          closest(sel) {
+            const tags = new Set(sel.split(",").map((s) => s.trim().toUpperCase()));
+            let cur = node;
+            while (cur) {
+              if (tags.has(cur.tagName)) return cur;
+              cur = cur.parentElement;
+            }
+            return null;
+          },
+          querySelector(sel) {
+            return node.querySelectorAll(sel)[0] ?? null;
+          },
+          querySelectorAll(sel) {
+            const res = [];
+            const walk = (root) => {
+              for (const ch of root.children) {
+                const matchSpan = sel === "span" && ch.tagName === "SPAN";
+                const matchBr = sel === "br" && ch.tagName === "BR";
+                const matchLeader = sel === "[data-docx-tab-leader]" && ch.getAttribute("data-docx-tab-leader") !== null;
+                const matchArtP = sel === "article p" && ch.tagName === "P" && ch.closest("article") !== null;
+                if (matchSpan || matchBr || matchLeader || matchArtP) res.push(ch);
+                walk(ch);
+              }
+            };
+            walk(node);
+            return res;
+          },
+        };
+        return node;
+      };
+      const makeText = (txt) => ({
+        nodeType: 3,
+        textContent: txt,
+        parentNode: null,
+        parentElement: null,
+        cloneNode: () => makeText(txt),
+      });
+      const mockDoc = {
+        createElement: (t) => makeNode(t),
+        createDocumentFragment: () => ({
+          nodeType: 11,
+          childNodes: [],
+          appendChild(ch) {
+            this.childNodes.push(ch);
+            return ch;
+          },
+        }),
+        createTextNode: makeText,
+      };
+      const wrapper = makeNode("div");
+      const article = makeNode("article");
+      const tocP = makeNode("p");
+      for (const [label, pg, isLast] of [
+        ["Tabel 1.1 Data Pertama", "1", false],
+        ["Tabel 1.2 Data Kedua", "2", false],
+        ["Tabel 1.3 Data Ketiga", "3", true],
+      ]) {
+        const sTxt = makeNode("span");
+        sTxt.appendChild(makeText(label));
+        const sTab = makeNode("span");
+        sTab.appendChild(makeText("\u2003"));
+        const sPg = makeNode("span");
+        sPg.appendChild(makeText(pg));
+        tocP.append(sTxt, sTab, sPg);
+        if (!isLast) tocP.appendChild(makeNode("br"));
+      }
+      article.appendChild(tocP);
+      wrapper.appendChild(article);
+      wrapper.ownerDocument = mockDoc;
+      return { wrapper, article, tocP };
+    };
+    const { wrapper: mWrap, article: mArt, tocP: mTocP } = makeMockHtmlDoc();
+    applyResolvedTocTabStops(mWrap, {
+      sections: [],
+      paragraphAnchors: [],
+      tocTabs: [
+        {
+          textNorm: "Tabel 1.1 Data Pertama 1Tabel 1.2 Data Kedua 2Tabel 1.3 Data Ketiga 3",
+          posPt: 400,
+          align: "right",
+          leader: "dot",
+        },
+      ],
+    });
+    const tocLineDivs = mTocP.children.filter((c) => c.getAttribute("data-docx-toc-line") === "true");
+    assert.equal(tocLineDivs.length, 3, "Multi-line <br> TOC paragraph must split into 3 data-docx-toc-line divs");
+    for (const d of tocLineDivs) {
+      assert.ok(d.querySelector("[data-docx-tab-leader]") !== null, "Each split TOC line must receive its own dot leader");
+      assert.equal(isDomElementTocLike(d, d.textContent), true, "Each split TOC line must classify as TOC element");
+    }
+    const flatBlocks = extractFlattenedArticleBlocks(mArt);
+    assert.equal(flatBlocks.length, 3, "extractFlattenedArticleBlocks must flatten 3 data-docx-toc-line rows for pagination");
   }
 }
 

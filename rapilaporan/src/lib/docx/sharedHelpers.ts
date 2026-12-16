@@ -191,6 +191,31 @@ export function stripLeadingPageBreakRuns(p: Element): void {
   }
 }
 
+function hasTrailingManualPageBreakRun(p: Element): boolean {
+  let sawTrailingBreak = false;
+  for (let i = 0; i < p.childNodes.length; i++) {
+    const ch = p.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    const el = ch as Element;
+    if (el.localName !== "r") continue;
+    for (let j = 0; j < el.childNodes.length; j++) {
+      const rc = el.childNodes[j];
+      if (rc.nodeType !== 1) continue;
+      const rcEl = rc as Element;
+      if (rcEl.localName === "br" && getWAttr(rcEl, "type") === "page") {
+        sawTrailingBreak = true;
+      } else if (
+        (rcEl.localName === "t" && (rcEl.textContent ?? "").trim().length > 0) ||
+        rcEl.localName === "drawing" ||
+        rcEl.localName === "pict"
+      ) {
+        sawTrailingBreak = false;
+      }
+    }
+  }
+  return sawTrailingBreak;
+}
+
 export function hasPrecedingManualOrSectionBreak(
   blocks: ClassifiedBlock[],
   bIdx: number,
@@ -216,11 +241,16 @@ export function hasPrecedingManualOrSectionBreak(
       (prev.role === "protected-empty" &&
         !hasParagraphMath(prev.el) &&
         !hasParagraphDrawing(prev.el));
-    if (prev.el.localName === "p" && hasExplicitPageBreak(prev.el)) {
-      if (!isEmptyLike || includeEmptyManualBreakSpacer) {
+    if (prev.el.localName === "p") {
+      if (isEmptyLike && hasExplicitPageBreak(prev.el)) {
+        if (includeEmptyManualBreakSpacer) {
+          return true;
+        }
+        continue;
+      }
+      if (!isEmptyLike && hasTrailingManualPageBreakRun(prev.el)) {
         return true;
       }
-      continue;
     }
     if (isEmptyLike) {
       continue;

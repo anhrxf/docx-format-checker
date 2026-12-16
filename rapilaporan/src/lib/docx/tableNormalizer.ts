@@ -588,11 +588,16 @@ export function normalizeTable(
   let rows = findDirectChildren(tbl, "tr");
   if (rows.length === 0) return;
 
+  const isSingleCellPlaceholder =
+    !isTocTable &&
+    rows.length === 1 &&
+    findDirectChildren(rows[0], "tc").length === 1 &&
+    /^\s*\[[\s\S]+\]\s*$/.test(getRowCellTexts(rows[0]).join("").trim());
   const isSignatureTbl =
-    !isTocTable && isSignatureOrApprovalTable(tbl, contextHeadingText);
-  const isKeyValue = !isSignatureTbl && isKeyValueFormTable(rows);
-  const hasHeader = !isSignatureTbl && !isKeyValue && isTableHeaderRow(rows);
-  const isApaTable = hasApaTableBorders(rule);
+    !isTocTable && !isSingleCellPlaceholder && isSignatureOrApprovalTable(tbl, contextHeadingText);
+  const isKeyValue = !isSignatureTbl && !isSingleCellPlaceholder && isKeyValueFormTable(rows);
+  const hasHeader = !isSignatureTbl && !isKeyValue && !isSingleCellPlaceholder && isTableHeaderRow(rows);
+  const isApaTable = !isSingleCellPlaceholder && hasApaTableBorders(rule);
 
   let headerRowCount = hasHeader ? 1 : 0;
   if (hasHeader && rows.length >= 3) {
@@ -739,11 +744,12 @@ export function normalizeTable(
   const jcTbl = getOrCreateOrderedChild(doc, tblPr, "jc", TBLPR_SEQUENCE);
   setWAttr(jcTbl, "val", "center");
 
+  const tableBorderColor = rule.table?.borderColor ?? "000000";
   removeDirectChildren(tblPr, "tblBorders");
   const borders = getOrCreateOrderedChild(doc, tblPr, "tblBorders", TBLPR_SEQUENCE);
   for (const side of ["top", "left", "bottom", "right", "insideH", "insideV"]) {
     const b = doc.createElementNS(W_NS, `w:${side}`);
-    if (isApaTable) {
+    if (isApaTable || isSignatureTbl) {
       setWAttr(b, "val", "none");
       setWAttr(b, "sz", "0");
       setWAttr(b, "space", "0");
@@ -752,7 +758,7 @@ export function normalizeTable(
       setWAttr(b, "val", "single");
       setWAttr(b, "sz", "4");
       setWAttr(b, "space", "0");
-      setWAttr(b, "color", "999999");
+      setWAttr(b, "color", tableBorderColor);
     }
     borders.appendChild(b);
   }
@@ -784,7 +790,7 @@ export function normalizeTable(
     : Math.round(tableFontPt * 2);
   const rawHeaderFill = rule.table?.headerFill ?? "EAEAEA";
   const headerFill =
-    isSignatureTbl || isApaTable || rawHeaderFill.toLowerCase() === "none"
+    isSignatureTbl || isSingleCellPlaceholder || isApaTable || rawHeaderFill.toLowerCase() === "none"
       ? "auto"
       : rawHeaderFill;
 
@@ -848,7 +854,7 @@ export function normalizeTable(
       const isKeyLabelCell = isKeyValue && cIdx === 0;
       if (!preserveExistingApaTcBorders) {
         removeDirectChildren(tcPr, "tcBorders");
-        if (isApaTable) {
+        if (isApaTable && !isSignatureTbl) {
           const needTop = rIdx === 0;
           const needBottom =
             rIdx === rows.length - 1 ||
@@ -958,13 +964,15 @@ export function normalizeTable(
               : "000000",
           bold: isSignatureTbl
             ? undefined
-            : isHeader && !isApaTable
-              ? true
-              : isKeyLabelCell
+            : isSingleCellPlaceholder
+              ? false
+              : isHeader && !isApaTable
                 ? true
-                : isKeyValue && rIdx === 0 && cIdx === 1
-                  ? false
-                  : undefined,
+                : isKeyLabelCell
+                  ? true
+                  : isKeyValue && rIdx === 0 && cIdx === 1
+                    ? false
+                    : undefined,
           italic: isSignatureTbl ? undefined : isHeader && !isApaTable ? false : undefined,
           caps: false,
         });

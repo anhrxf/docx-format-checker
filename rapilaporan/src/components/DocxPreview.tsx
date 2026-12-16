@@ -898,7 +898,7 @@ export function DocxPreview({
 
       <div
         ref={viewportRef}
-        className={`docx-preview-canvas min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 ${
+        className={`docx-preview-canvas relative min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 ${
           isFullscreen ? "h-full" : "max-h-[75vh]"
         }`}
       >
@@ -927,13 +927,13 @@ export function DocxPreview({
         )}
         <div
           ref={sizerRef}
-          style={{ margin: "0 auto", position: "relative" }}
+          style={{ margin: "0 auto" }}
           className={
             error || !activeBlob
               ? "hidden"
               : isLoading
-                ? "pointer-events-none h-0 overflow-hidden opacity-0"
-                : ""
+                ? "pointer-events-none invisible fixed -left-[99999px] top-0 opacity-0"
+                : "relative"
           }
         >
           <div

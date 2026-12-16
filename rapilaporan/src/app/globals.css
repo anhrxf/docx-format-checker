@@ -56,3 +56,30 @@ body {
   margin: 0 !important;
   background: #ffffff !important;
 }
+
+/* Isolasi rendering docx-preview & capture PDF dari Tailwind CSS Preflight */
+.docx-preview-canvas .docx-wrapper img,
+.docx-preview-canvas .docx-wrapper svg,
+.docx-pdf-capture .docx-wrapper img,
+.docx-pdf-capture .docx-wrapper svg {
+  display: inline-block !important;
+  vertical-align: baseline;
+  max-width: 100%;
+  height: auto;
+}
+
+.docx-preview-canvas .docx-wrapper table,
+.docx-pdf-capture .docx-wrapper table {
+  border-collapse: collapse;
+}
+
+.docx-preview-canvas .docx-wrapper table[style*="border-style: none"],
+.docx-pdf-capture .docx-wrapper table[style*="border-style: none"],
+.docx-preview-canvas .docx-wrapper td[style*="border: none"],
+.docx-pdf-capture .docx-wrapper td[style*="border: none"],
+.docx-preview-canvas .docx-wrapper td[style*="border-style: none"],
+.docx-pdf-capture .docx-wrapper td[style*="border-style: none"],
+.docx-preview-canvas .docx-wrapper td[style*="border-top-style: none"][style*="border-bottom-style: none"][style*="border-left-style: none"][style*="border-right-style: none"],
+.docx-pdf-capture .docx-wrapper td[style*="border-top-style: none"][style*="border-bottom-style: none"][style*="border-left-style: none"][style*="border-right-style: none"] {
+  border-width: 0 !important;
+}
