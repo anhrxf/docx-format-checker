@@ -50,6 +50,25 @@ require.extensions[".ts"] = function loadTs(mod, filename) {
   tsCache.set(filename, mod.exports);
 };
 
+require.extensions[".tsx"] = function loadTsx(mod, filename) {
+  if (tsCache.has(filename)) {
+    mod.exports = tsCache.get(filename);
+    return;
+  }
+  const source = fs.readFileSync(filename, "utf8");
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+    fileName: filename,
+  });
+  mod._compile(transpiled.outputText, filename);
+  tsCache.set(filename, mod.exports);
+};
+
 const { FORMAT_PRESETS } = require(path.join(PROJECT_ROOT, "src/lib/presets.ts"));
 const { auditDocx, autoFixDocx, classifyDocxBlocksForAnalysis, cleanCopyPasteArtifacts, verifyAndConstrainAiBlueprint, verifyAndHealDocxXml } = require(path.join(PROJECT_ROOT, "src/lib/docxEngine.ts"));
 const { extractRuleFromTemplate } = require(path.join(PROJECT_ROOT, "src/lib/templateExtractor.ts"));
@@ -87,6 +106,7 @@ const {
   selectRelevantDocumentContext,
   selectRepresentativeParagraphBatch,
 } = require(path.join(PROJECT_ROOT, "src/lib/writingAnalysis.ts"));
+const { stripMarkdownForPlainCopy } = require(path.join(PROJECT_ROOT, "src/components/ChatMarkdown.tsx"));
 const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const {
   buildPresetShareUrl,
@@ -12648,6 +12668,31 @@ async function verifyUniversalArchetypesAndSelfHealing() {
       })
     );
     assert.equal(tplColorRes.rule.headings.h1Color, undefined, "1 stray blue H1 out of 3 must keep h1Color black/undefined");
+  }
+
+  // Test 38: ChatMarkdown plain-copy sanitizer
+  {
+    console.log("Test 38: ChatMarkdown stripMarkdownForPlainCopy preserves citations & numbers...");
+    const sampleMd = [
+      "## Rekomendasi Perbaikan (Murod et al., 2024)",
+      "",
+      "1. **Penelitian Kuantitatif**",
+      "  * Menggunakan uji statistik `p < 0.05` dengan rasio 5 * 3 = 15 sampel.",
+      "  * Memperbaiki istilah *framework* di **Bab 2**.",
+      "2. **Konsistensi Abstrak**",
+      "> Pastikan jumlah kata antara 150–200 kata sesuai pedoman 2026.",
+      "* Gunakan spasi 1.5 pada tabel ringkasan.",
+    ].join("\n");
+
+    const plain = stripMarkdownForPlainCopy(sampleMd);
+    assert.ok(!plain.includes("**"), `Plain copy must strip '**' markers, got:\n${plain}`);
+    assert.ok(!plain.includes("`"), `Plain copy must strip inline code backticks, got:\n${plain}`);
+    assert.ok(!plain.startsWith("##"), `Plain copy must strip leading heading '#', got:\n${plain}`);
+    assert.ok(plain.includes("(Murod et al., 2024)"), "Plain copy must preserve citations intact");
+    assert.ok(plain.includes("5 * 3 = 15"), "Plain copy must not break math expressions");
+    assert.ok(plain.includes("  - Menggunakan uji statistik p < 0.05"), "Plain copy must normalize indented '* ' bullet to '  - '");
+    assert.ok(plain.includes("- Gunakan spasi 1.5 pada tabel ringkasan."), "Plain copy must normalize top-level '* ' bullet to '- '");
+    assert.ok(plain.includes("1. Penelitian Kuantitatif"), "Plain copy must preserve ordered numbers");
   }
 }
 

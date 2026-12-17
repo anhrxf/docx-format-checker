@@ -18,6 +18,10 @@ import {
 import type { EditableParagraphMeta } from "@/lib/docxSurgicalEditor";
 import { selectRelevantDocumentContext } from "@/lib/writingAnalysis";
 import { TypingDots } from "@/components/LoadingIndicators";
+import {
+  ChatMarkdown,
+  stripMarkdownForPlainCopy,
+} from "@/components/ChatMarkdown";
 
 export interface ChatMessage {
   id: string;
@@ -96,7 +100,7 @@ function ChatbotDialog({
 
   const handleCopyReply = async (id: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(stripMarkdownForPlainCopy(text));
       setCopiedId(id);
       window.setTimeout(() => {
         setCopiedId((prev) => (prev === id ? null : prev));
@@ -195,7 +199,7 @@ function ChatbotDialog({
         </div>
 
         {/* Message List */}
-        <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
+        <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50/50 px-4 py-4">
           {messages.length === 0 ? (
             <div className="space-y-4">
               <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 text-xs leading-relaxed text-slate-700">
@@ -246,13 +250,13 @@ function ChatbotDialog({
                     }`}
                   >
                     <div
-                      className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                      className={`rounded-2xl px-3.5 py-2.5 leading-relaxed ${
                         isUser
-                          ? "rounded-br-sm bg-indigo-700 text-white"
-                          : "rounded-bl-sm border border-slate-200 bg-slate-50 text-slate-800"
+                          ? "max-w-[90%] rounded-br-sm bg-indigo-700 text-xs whitespace-pre-wrap text-white"
+                          : "max-w-[92%] rounded-bl-sm border border-slate-200/90 bg-white text-[13px] text-slate-800 shadow-2xs"
                       }`}
                     >
-                      {msg.content}
+                      {isUser ? msg.content : <ChatMarkdown content={msg.content} />}
                     </div>
 
                     {!isUser && (
