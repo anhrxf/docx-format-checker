@@ -31,6 +31,7 @@ import {
   upsertSavedCustomPresets,
   writeSavedCustomPresets,
 } from "@/lib/presetSharing";
+import { IndeterminateBar, TextShimmer } from "@/components/LoadingIndicators";
 
 interface RuleSelectorProps {
   rule: FormatRule;
@@ -534,17 +535,21 @@ export function RuleSelector({
               }`}
             >
               {templateLoading ? (
-                <>
-                  <Loader2 className="h-7 w-7 animate-spin text-indigo-600" aria-hidden="true" />
-                  <p className="mt-2.5 text-xs font-semibold text-slate-800">
-                    Menganalisis struktur & format template...
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex w-full max-w-xs flex-col items-center gap-2 py-1"
+                >
+                  <IndeterminateBar label="Menganalisis struktur & format template..." />
+                  <p className="mt-1 text-xs">
+                    <TextShimmer>Menganalisis struktur &amp; format template...</TextShimmer>
                   </p>
-                  <p className="mt-0.5 text-pretty text-[11px] text-slate-500">
+                  <p className="text-pretty text-[11px] text-slate-500">
                     {autoCorrectStructure
                       ? "Mendeteksi margin, font, hierarki bab, tabel, sekaligus auto-correct kekeliruan."
                       : "Mendeteksi margin, font, hierarki bab, tabel, dan spasi sesuai template asli."}
                   </p>
-                </>
+                </div>
               ) : (
                 <>
                   <FileUp className="h-7 w-7 text-indigo-600" aria-hidden="true" />
@@ -574,6 +579,11 @@ export function RuleSelector({
             </div>
           ) : (
             <div className="space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5">
+              {templateLoading && (
+                <div role="status" aria-live="polite" className="space-y-1">
+                  <IndeterminateBar label="Memperbarui analisis template..." />
+                </div>
+              )}
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">

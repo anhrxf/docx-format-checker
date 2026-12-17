@@ -56,6 +56,11 @@ import {
 import { QualityDiagnosticsCard } from "@/components/QualityDiagnosticsCard";
 import { DocxPreview } from "@/components/DocxPreview";
 import {
+  DocSkeletonShimmer,
+  IndeterminateBar,
+  PercentBar,
+} from "@/components/LoadingIndicators";
+import {
   getCleanDocxBaseName,
   triggerDocxDownload,
   useWorkspace,
@@ -130,6 +135,7 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [fixingLabel, setFixingLabel] = useState<string | null>(null);
+  const [fixProgress, setFixProgress] = useState<number | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
   const [sortingBibliography, setSortingBibliography] = useState(false);
@@ -162,6 +168,7 @@ export default function HomePage() {
     templateRunIdRef.current += 1;
     setFixing(false);
     setFixingLabel(null);
+    setFixProgress(null);
     setLoading(false);
     setQualityLoading(false);
     setTemplateLoading(false);
@@ -611,6 +618,7 @@ export default function HomePage() {
 
     clearFixedPreview();
     setFixing(true);
+    setFixProgress(10);
     setFixingLabel(null);
     setError(null);
     try {
@@ -623,11 +631,13 @@ export default function HomePage() {
       let capturedStats: AutoFixStats | null = null;
       let resolvedAiAnalysis: AiDocumentAnalysis | undefined = undefined;
       if (processingMode === "ai") {
+        setFixProgress(15);
         setFixingLabel("Menyiapkan teks untuk analisis AI...");
         const blocks = await classifyDocxBlocksForAnalysis(file, rule);
         if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
           return;
         }
+        setFixProgress(22);
         const aiAnalysis = await analyzeDocumentWithAi(
           file,
           blocks,
@@ -639,6 +649,13 @@ export default function HomePage() {
           }) => {
             if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
               return;
+            }
+            if (phase === "mapping" || currentBatch === 0) {
+              setFixProgress(28);
+            } else {
+              const safeTotal = Math.max(1, totalBatches);
+              const pct = 32 + Math.round((currentBatch / safeTotal) * 42);
+              setFixProgress(Math.min(76, pct));
             }
             if (message) {
               setFixingLabel(message);
@@ -660,6 +677,7 @@ export default function HomePage() {
         if (aiAnalysis.source === "ai") {
           resolvedAiAnalysis = aiAnalysis;
           lastAiAnalysisRef.current = aiAnalysis;
+          setFixProgress(80);
           setFixingLabel("Menerapkan blueprint AI ke OOXML...");
           let measuredStats: AutoFixStats = {
             mode: "ai",
@@ -701,6 +719,7 @@ export default function HomePage() {
             stats: measuredStats,
           });
         } else {
+          setFixProgress(45);
           setFixingLabel("Memproses dengan Mode Standar...");
           let standardStats: AutoFixStats | null = null;
           resultBlob = await autoFixDocx(file, rule, {
@@ -763,6 +782,7 @@ export default function HomePage() {
         if (fixRunIdRef.current !== runId || abortController.signal.aborted) {
           return;
         }
+        setFixProgress(88);
         nextAfterReport = audited;
 
         if (
@@ -772,6 +792,7 @@ export default function HomePage() {
             (iss) => iss.id === "foreign-italic" || iss.id === "headings"
           )
         ) {
+          setFixProgress(92);
           setFixingLabel("Memverifikasi konsistensi temuan AI tersisa...");
           const verifyOutcome = await runVerifyFixMicroPass(
             file,
@@ -837,6 +858,7 @@ export default function HomePage() {
         nextAfterReport = null;
       }
 
+      setFixProgress(100);
       setAfterReport(nextAfterReport);
       setLastAutoFixStats(capturedStats);
       setFixedBlob(resultBlob);
@@ -855,6 +877,7 @@ export default function HomePage() {
       if (fixRunIdRef.current === runId) {
         setFixing(false);
         setFixingLabel(null);
+        setFixProgress(null);
       }
     }
   };
@@ -991,15 +1014,15 @@ export default function HomePage() {
       tabIndex={-1}
       className="min-h-screen px-4 pt-5 pb-24 focus:outline-none sm:px-6 md:pt-8 md:pb-10 lg:px-8"
     >
-      <div className="mx-auto max-w-5xl">
+      <div className="mx-auto max-w-6xl">
         {/* Header */}
         <header className="mb-8 flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
           <div className="min-w-0 flex-1">
-            <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
+            <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 md:hidden">
               <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
               RapiLaporan
             </div>
-            <h1 className="mt-2 text-balance text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
+            <h1 className="mt-2 text-balance text-2xl font-extrabold tracking-tight text-slate-900 md:mt-0 sm:text-3xl">
               Cek & Rapikan Format Dokumen Akademik
             </h1>
             <p className="mt-1 text-pretty text-sm text-slate-600">
@@ -1009,7 +1032,7 @@ export default function HomePage() {
           <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
             <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:whitespace-nowrap">
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-              <span className="text-pretty">100% diproses di browser · Privasi aman</span>
+              <span className="text-pretty">Format .docx lokal di browser · AI opsional</span>
             </div>
           </div>
         </header>
@@ -1191,6 +1214,15 @@ export default function HomePage() {
                 />
               </div>
 
+              {loading && (
+                <div role="status" aria-live="polite" className="mt-3 space-y-1.5">
+                  <IndeterminateBar label="Mengaudit struktur dokumen..." />
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Mengaudit format dan struktur dokumen...
+                  </p>
+                </div>
+              )}
+
               {error && (
                 <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-pretty text-xs font-medium text-rose-700">
                   {error}
@@ -1232,11 +1264,11 @@ export default function HomePage() {
           {/* Kolom Kanan: Hasil Audit */}
           <div className="min-w-0 lg:col-span-7">
             {loading ? (
-              <div className="flex h-64 flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-8 text-slate-500 shadow-sm">
-                <Loader2 className="h-8 w-8 animate-spin text-indigo-600" aria-hidden="true" />
-                <p className="mt-3 text-pretty text-sm font-medium">
-                  Menganalisis struktur dokumen...
-                </p>
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <DocSkeletonShimmer
+                  label="Menganalisis struktur & format dokumen..."
+                  compact
+                />
               </div>
             ) : report ? (
               <div className="space-y-4">
@@ -1323,6 +1355,7 @@ export default function HomePage() {
                       autoFixStats={lastAutoFixStats}
                       fixing={fixing}
                       fixingLabel={fixingLabel}
+                      fixProgress={fixProgress}
                       fixedDone={fixedDone}
                       onAutoFix={handleAutoFix}
                       aiStatusPill={aiStatusPill}
@@ -1402,6 +1435,35 @@ export default function HomePage() {
                           PDF vektor disarankan untuk skripsi atau dokumen 50+ halaman yang
                           membutuhkan teks tetap dapat dipilih.
                         </p>
+                        {pdfProgress !== null && (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            className="mt-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5"
+                          >
+                            <PercentBar
+                              percent={
+                                pdfProgress.total > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round(
+                                        (pdfProgress.current / pdfProgress.total) * 100
+                                      )
+                                    )
+                                  : 12
+                              }
+                              label={
+                                pdfProgress.total > 0
+                                  ? `Merender halaman PDF (${pdfProgress.current}/${pdfProgress.total})...`
+                                  : "Menyiapkan ekspor PDF..."
+                              }
+                              shimmer={
+                                pdfProgress.total === 0 ||
+                                pdfProgress.current < pdfProgress.total
+                              }
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
 

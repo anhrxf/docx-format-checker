@@ -9,7 +9,7 @@ body {
   background-color: #f8fafc;
   color: #0f172a;
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-text-size-adjust: 100%;
   touch-action: manipulation;
 }
@@ -84,6 +84,83 @@ body {
   border-width: 0 !important;
 }
 
+@keyframes rl-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+@keyframes rl-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes rl-text-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -200% 50%;
+  }
+}
+
+@keyframes rl-typing-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2.5px);
+  }
+}
+
+.rl-indeterminate-bar {
+  animation: rl-indeterminate 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.rl-skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgb(226 232 240 / 0.65) 0%,
+    rgb(241 245 249 / 0.95) 50%,
+    rgb(226 232 240 / 0.65) 100%
+  );
+  background-size: 200% 100%;
+  animation: rl-shimmer 1.6s ease-in-out infinite;
+}
+
+.rl-text-shimmer {
+  background: linear-gradient(
+    90deg,
+    #334155 0%,
+    #334155 36%,
+    #4338ca 50%,
+    #334155 64%,
+    #334155 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: rl-text-shimmer 2s linear infinite;
+}
+
+.rl-typing-dot {
+  animation: rl-typing-dot 1.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   ::before,
@@ -92,6 +169,30 @@ body {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .rl-indeterminate-bar {
+    animation: none;
+    transform: translateX(0);
+    width: 100%;
+    opacity: 0.65;
+  }
+
+  .rl-skeleton-shimmer {
+    animation: none;
+    background: rgb(226 232 240 / 0.75);
+  }
+
+  .rl-text-shimmer {
+    animation: none;
+    background: none;
+    color: #334155;
+  }
+
+  .rl-typing-dot {
+    animation: none;
+    transform: none;
+    opacity: 0.65;
   }
 }
 

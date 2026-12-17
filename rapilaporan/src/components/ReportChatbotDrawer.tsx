@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { EditableParagraphMeta } from "@/lib/docxSurgicalEditor";
 import { selectRelevantDocumentContext } from "@/lib/writingAnalysis";
+import { TypingDots } from "@/components/LoadingIndicators";
 
 export interface ChatMessage {
   id: string;
@@ -301,11 +302,8 @@ function ChatbotDialog({
               })}
 
               {loading && (
-                <div className="flex items-start">
-                  <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-sm border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
-                    <span>Menyusun jawaban dari dokumen...</span>
-                  </div>
+                <div role="status" aria-live="polite" className="flex items-start">
+                  <TypingDots label="Menyusun jawaban dari dokumen..." />
                 </div>
               )}
             </>

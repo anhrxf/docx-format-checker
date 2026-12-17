@@ -3,7 +3,6 @@
 import { useState } from "react";
 import Link from "next/link";
 import {
-  ArrowLeft,
   FileText,
   Info,
   Loader2,
@@ -12,6 +11,7 @@ import {
   Upload,
 } from "lucide-react";
 import { AuditScoreRadial } from "@/components/AuditScoreRadial";
+import { IndeterminateBar, TextShimmer } from "@/components/LoadingIndicators";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import {
   runLocalAiStylometry,
@@ -184,29 +184,25 @@ export default function DetektorAiPage() {
       <div className="mx-auto max-w-5xl">
         {/* Header */}
         <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-          <div className="flex items-start gap-3">
-            <Link
-              href="/"
-              aria-label="Kembali ke halaman Format"
-              className="mt-0.5 inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 md:hidden"
-            >
-              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            </Link>
-            <div>
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
-                <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
-                AI Detektor & Stilometri
-              </div>
-              <h1 className="mt-1.5 text-balance text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
-                Deteksi Pola Kalimat AI & Humanisasi
-              </h1>
-              <p className="mt-1 text-pretty text-sm text-slate-600">
-                Analisis burstiness panjang kalimat, keragaman kosakata, serta frasa klise yang sering ditandai detektor AI.
-              </p>
+          <div className="min-w-0">
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
+              <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
+              AI Detektor & Stilometri
             </div>
+            <h1 className="mt-1.5 text-balance text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
+              Deteksi Pola Kalimat AI & Humanisasi
+            </h1>
+            <p className="mt-1 text-pretty text-sm text-slate-600">
+              Analisis burstiness panjang kalimat, keragaman kosakata, serta frasa klise yang sering ditandai detektor AI.
+            </p>
           </div>
 
-          {!file && (
+          {file ? (
+            <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 self-start rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-800 md:hidden">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+              <span className="min-w-0 truncate">{file.name}</span>
+            </div>
+          ) : (
             <Link
               href="/"
               className="inline-flex min-h-11 shrink-0 items-center gap-2 self-start rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:self-auto"
@@ -355,6 +351,19 @@ export default function DetektorAiPage() {
             </div>
           )}
         </section>
+
+        {loading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-5 space-y-2 rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-xs"
+          >
+            <TextShimmer className="text-xs">
+              Menganalisis stilometri &amp; pola AI...
+            </TextShimmer>
+            <IndeterminateBar label="Menganalisis stilometri & pola AI..." />
+          </div>
+        )}
 
         {/* Results */}
         {localAiReport && finalScore !== null && (

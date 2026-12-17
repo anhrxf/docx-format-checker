@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { AuditReport } from "@/types/format";
 import { AuditScoreRadial } from "@/components/AuditScoreRadial";
+import { PercentBar } from "@/components/LoadingIndicators";
 import type { AutoFixStats } from "@/lib/docxEngine";
 import type {
   AiEditorialCategory,
@@ -50,6 +51,7 @@ interface AuditResultCardProps {
   autoFixStats?: AutoFixStats | null;
   fixing: boolean;
   fixingLabel?: string | null;
+  fixProgress?: number | null;
   fixedDone: boolean;
   onAutoFix: () => void;
   modeLabel?: string;
@@ -259,6 +261,7 @@ export function AuditResultCard({
   autoFixStats = null,
   fixing,
   fixingLabel,
+  fixProgress = null,
   fixedDone,
   onAutoFix,
   modeLabel,
@@ -311,7 +314,9 @@ export function AuditResultCard({
                       : "bg-amber-50 text-amber-900 ring-amber-300"
                   }`}
                 >
-                  {aiStatusPill.label}
+                  {aiStatusPill.tone === "fallback"
+                    ? "Mode Fallback"
+                    : aiStatusPill.label}
                 </span>
               )}
             </div>
@@ -343,37 +348,39 @@ export function AuditResultCard({
           <div>
             <span className="text-slate-500">Kertas &amp; Kolom</span>
             <p className="mt-0.5 font-semibold tabular-nums text-slate-900">
-              {report.stats.detectedPaper} · {report.stats.detectedColumns} Kolom
-              {report.stats.sectionCount > 1 ? ` (${report.stats.sectionCount} section)` : ""}
+              {headlineReport.stats.detectedPaper} · {headlineReport.stats.detectedColumns} Kolom
+              {headlineReport.stats.sectionCount > 1
+                ? ` (${headlineReport.stats.sectionCount} section)`
+                : ""}
             </p>
           </div>
           <div>
             <span className="text-slate-500">Margin (A-Ki-Ka-B)</span>
             <p className="mt-0.5 font-semibold tabular-nums text-slate-900">
-              {report.stats.detectedMarginsCm
-                ? `${report.stats.detectedMarginsCm.top}-${report.stats.detectedMarginsCm.left}-${report.stats.detectedMarginsCm.right}-${report.stats.detectedMarginsCm.bottom} cm`
+              {headlineReport.stats.detectedMarginsCm
+                ? `${headlineReport.stats.detectedMarginsCm.top}-${headlineReport.stats.detectedMarginsCm.left}-${headlineReport.stats.detectedMarginsCm.right}-${headlineReport.stats.detectedMarginsCm.bottom} cm`
                 : "Tidak terdeteksi"}
             </p>
           </div>
           <div>
             <span className="text-slate-500">Font Terdeteksi</span>
             <p className="mt-0.5 truncate font-semibold text-slate-900">
-              {report.stats.detectedFonts.join(", ") || "-"}
+              {headlineReport.stats.detectedFonts.join(", ") || "-"}
             </p>
           </div>
           <div>
             <span className="text-slate-500">Heading (H1–H4)</span>
             <p className="mt-0.5 font-semibold tabular-nums text-slate-900">
-              H1: {report.stats.headingCounts.h1} · H2: {report.stats.headingCounts.h2} · H3:{" "}
-              {report.stats.headingCounts.h3} · H4: {report.stats.headingCounts.h4}
+              H1: {headlineReport.stats.headingCounts.h1} · H2: {headlineReport.stats.headingCounts.h2} · H3:{" "}
+              {headlineReport.stats.headingCounts.h3} · H4: {headlineReport.stats.headingCounts.h4}
             </p>
           </div>
           <div>
             <span className="text-slate-500">Proteksi Cover &amp; Daftar Isi</span>
             <p className="mt-0.5 font-semibold tabular-nums text-slate-900">
-              {report.stats.hasCoverPage ? "Cover Terlindungi" : "Tanpa Cover"} ·{" "}
-              {report.stats.hasTableOfContents
-                ? `Daftar Isi (${report.stats.tocCount ?? 0} entri)`
+              {headlineReport.stats.hasCoverPage ? "Cover Terlindungi" : "Tanpa Cover"} ·{" "}
+              {headlineReport.stats.hasTableOfContents
+                ? `Daftar Isi (${headlineReport.stats.tocCount ?? 0} entri)`
                 : "Tanpa Daftar Isi"}
             </p>
           </div>
@@ -381,11 +388,11 @@ export function AuditResultCard({
             <span className="text-slate-500">Penomoran Halaman</span>
             <p
               className={`mt-0.5 text-pretty font-semibold tabular-nums ${
-                report.stats.hasPageNumbers ? "text-emerald-700" : "text-slate-700"
+                headlineReport.stats.hasPageNumbers ? "text-emerald-700" : "text-slate-700"
               }`}
             >
-              {report.stats.pageNumberSummary ??
-                (report.stats.hasPageNumbers
+              {headlineReport.stats.pageNumberSummary ??
+                (headlineReport.stats.hasPageNumbers
                   ? "Nomor halaman otomatis aktif"
                   : "Belum ada nomor halaman otomatis")}
             </p>
@@ -410,7 +417,7 @@ export function AuditResultCard({
               {fixing ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  {fixingLabel || "Merapikan..."}
+                  Merapikan...
                 </>
               ) : (
                 <>
@@ -419,6 +426,20 @@ export function AuditResultCard({
                 </>
               )}
             </button>
+          </div>
+        )}
+
+        {fixing && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/40 px-4 py-3"
+          >
+            <PercentBar
+              percent={fixProgress ?? 15}
+              label={fixingLabel || "Merapikan dokumen..."}
+              shimmer
+            />
           </div>
         )}
 

@@ -28,6 +28,7 @@ import {
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import { fixDocxPreviewCounters } from "@/lib/pdfExporter";
+import { DocSkeletonShimmer } from "@/components/LoadingIndicators";
 import type { FormatRule } from "@/types/format";
 
 interface DocxPreviewProps {
@@ -732,7 +733,7 @@ export function DocxPreview({
   ];
 
   const buttonClass =
-    "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-lg border px-3 text-base font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1";
+    "inline-flex min-h-11 sm:min-h-9 cursor-pointer items-center justify-center rounded-lg border px-2.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1";
 
   return (
     <section
@@ -895,10 +896,7 @@ export function DocxPreview({
           }`}
         >
           {isLoading && (
-            <div className="flex min-h-48 items-center justify-center gap-3 text-base font-medium text-slate-700">
-              <Loader2 className="h-5 w-5 animate-spin text-indigo-700" aria-hidden="true" />
-              Memuat preview dokumen...
-            </div>
+            <DocSkeletonShimmer label="Memuat preview dokumen..." />
           )}
           {error && (
             <div
