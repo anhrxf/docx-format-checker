@@ -442,9 +442,13 @@ export function ReportChatbotDrawer({
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error || `Chatbot gagal merespons (${res.status}).`);
+        throw new Error(
+          (typeof data?.reason === "string" && data.reason.trim()) ||
+            (typeof data?.error === "string" && data.error.trim()) ||
+            `Chatbot gagal merespons (${res.status}).`
+        );
       }
 
       const assistantMsg: ChatMessage = {
@@ -472,7 +476,7 @@ export function ReportChatbotDrawer({
           type="button"
           onClick={() => onOpenChange(true)}
           aria-label="Buka Chatbot Asisten Laporan AI"
-          className="fixed right-4 bottom-20 z-40 inline-flex min-h-12 cursor-pointer items-center gap-2 rounded-full bg-indigo-700 px-4 text-sm font-semibold text-white shadow-lg transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2 md:bottom-5"
+          className="fixed right-4 bottom-5 z-40 hidden min-h-12 cursor-pointer items-center gap-2 rounded-full bg-indigo-700 px-4 text-sm font-semibold text-white shadow-lg transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2 md:inline-flex"
         >
           <MessageSquare className="h-4 w-4" aria-hidden="true" />
           <span>Tanya AI</span>

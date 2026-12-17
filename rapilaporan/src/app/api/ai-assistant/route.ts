@@ -536,6 +536,9 @@ PETUNJUK ANALISIS:
         sanitizedContents.push({ role, parts: [{ text: content }] });
       }
     }
+    while (sanitizedContents.length > 0 && sanitizedContents[0]?.role === "model") {
+      sanitizedContents.shift();
+    }
     if (
       sanitizedContents.length === 0 ||
       sanitizedContents[sanitizedContents.length - 1]?.role !== "user"

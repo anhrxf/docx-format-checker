@@ -532,3 +532,67 @@ export function selectRelevantDocumentContext(
   picked.sort((a, b) => a.index - b.index);
   return { headings, relevantParagraphs: picked };
 }
+
+/**
+ * Memilih batch paragraf representatif lintas bab untuk analisis AI (maks. `maxCount` paragraf):
+ * 1) Memprioritaskan indeks paragraf yang terindikasi oleh heuristik lokal (`priorityIndexes`).
+ * 2) Mengisi sisa slot dengan penyebaran merata dari awal (Bab 1) hingga akhir dokumen (Bab 5/Penutup).
+ * 3) Mengembalikan urutan menaik sesuai posisi asli dokumen.
+ */
+export function selectRepresentativeParagraphBatch(
+  paragraphs: AnalysisParagraphInput[],
+  priorityIndexes: number[] = [],
+  maxCount = 25
+): AnalysisParagraphInput[] {
+  if (maxCount <= 0 || paragraphs.length === 0) return [];
+  if (paragraphs.length <= maxCount) return paragraphs.slice();
+
+  const total = paragraphs.length;
+  const ordByIndex = new Map<number, number>();
+  for (let i = 0; i < total; i++) {
+    ordByIndex.set(paragraphs[i].index, i);
+  }
+
+  const chosenOrds = new Set<number>();
+
+  for (const idx of priorityIndexes) {
+    if (chosenOrds.size >= maxCount) break;
+    const ord = ordByIndex.get(idx);
+    if (ord !== undefined) {
+      chosenOrds.add(ord);
+    }
+  }
+
+  const remaining = maxCount - chosenOrds.size;
+  if (remaining > 0) {
+    for (let slot = 0; slot < remaining; slot++) {
+      const targetPos =
+        remaining === 1
+          ? Math.floor((total - 1) / 2)
+          : Math.round((slot * (total - 1)) / (remaining - 1));
+
+      if (!chosenOrds.has(targetPos)) {
+        chosenOrds.add(targetPos);
+        continue;
+      }
+
+      // Cari tetangga terdekat yang belum terpilih agar kuota sampel tetap penuh
+      for (let offset = 1; offset < total; offset++) {
+        const right = targetPos + offset;
+        if (right < total && !chosenOrds.has(right)) {
+          chosenOrds.add(right);
+          break;
+        }
+        const left = targetPos - offset;
+        if (left >= 0 && !chosenOrds.has(left)) {
+          chosenOrds.add(left);
+          break;
+        }
+      }
+    }
+  }
+
+  return Array.from(chosenOrds)
+    .sort((a, b) => a - b)
+    .map((ord) => paragraphs[ord]);
+}

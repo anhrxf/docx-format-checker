@@ -18,6 +18,7 @@ import { AuditScoreRadial } from "@/components/AuditScoreRadial";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import {
   runLocalSimilarityCheck,
+  selectRepresentativeParagraphBatch,
   type AnalysisParagraphInput,
 } from "@/lib/writingAnalysis";
 
@@ -101,7 +102,22 @@ export default function PlagiarismePage() {
       activeParagraphs,
       referenceText.trim() || undefined
     );
-    const sampled = activeParagraphs.slice(0, 25);
+    const priorityIndexes: number[] = [];
+    for (const m of [...localRes.referenceMatches].sort(
+      (a, b) => b.overlapPercent - a.overlapPercent
+    )) {
+      priorityIndexes.push(m.paragraphIndex);
+    }
+    for (const d of [...localRes.internalDuplicates].sort(
+      (a, b) => b.similarity - a.similarity
+    )) {
+      priorityIndexes.push(d.indexB, d.indexA);
+    }
+    const sampled = selectRepresentativeParagraphBatch(
+      activeParagraphs,
+      priorityIndexes,
+      25
+    );
 
     setPlagiarismState((prev) => ({
       ...prev,
@@ -125,9 +141,13 @@ export default function PlagiarismePage() {
             : {}),
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Audit AI sitasi sedang tidak tersedia.");
+        throw new Error(
+          (typeof data?.reason === "string" && data.reason.trim()) ||
+            (typeof data?.error === "string" && data.error.trim()) ||
+            `Audit AI sitasi sedang tidak tersedia (HTTP ${res.status}).`
+        );
       }
 
       setPlagiarismState((prev) => ({
@@ -263,8 +283,14 @@ export default function PlagiarismePage() {
           {effectiveMode === "doc" ? (
             <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-xs text-slate-700">
               Siap memeriksa <strong className="tabular-nums">{bodyParagraphs.length}</strong>{" "}
-              paragraf isi secara lokal (duplikasi internal + pembanding) dan hingga{" "}
-              <strong className="tabular-nums">25</strong> paragraf pertama melalui audit sitasi AI.
+              paragraf isi secara lokal (duplikasi internal + pembanding){" "}
+              {bodyParagraphs.length > 25 ? (
+                <>
+                  dan <strong className="tabular-nums">25</strong> paragraf representatif lintas bab melalui audit sitasi AI.
+                </>
+              ) : (
+                "dan audit sitasi AI pada seluruh paragraf tersebut."
+              )}
             </div>
           ) : (
             <div className="mt-4">
@@ -415,7 +441,9 @@ export default function PlagiarismePage() {
                   </span>
                   {sampleMeta && (
                     <span className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-500">
-                      Sampel AI: {sampleMeta.checked}/{sampleMeta.total} paragraf
+                      {sampleMeta.total > sampleMeta.checked
+                        ? `Sampel AI: ${sampleMeta.checked} paragraf representatif lintas bab dari ${sampleMeta.total} paragraf`
+                        : `Sampel AI: ${sampleMeta.checked}/${sampleMeta.total} paragraf`}
                     </span>
                   )}
                 </div>

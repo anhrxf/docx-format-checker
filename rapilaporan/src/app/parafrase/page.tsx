@@ -62,6 +62,7 @@ export default function ParafrasePage() {
   const {
     file,
     activeDocBlob,
+    editableParagraphs,
     bodyParagraphs,
     paraphraseDraft,
     applySurgicalEditToWorkspace,
@@ -77,7 +78,9 @@ export default function ParafrasePage() {
         ? "doc"
         : "manual";
     }
-    return bodyParagraphs.length > 0 ? "doc" : "manual";
+    return bodyParagraphs.length > 0 || editableParagraphs.some((m) => m.editable && m.text.trim().length > 0)
+      ? "doc"
+      : "manual";
   });
   const [selectedParagraphIndex, setSelectedParagraphIndex] = useState<
     number | null
@@ -88,7 +91,7 @@ export default function ParafrasePage() {
     ) {
       return paraphraseDraft.paragraphIndex;
     }
-    return bodyParagraphs[0]?.index ?? null;
+    return bodyParagraphs[0]?.index ?? editableParagraphs.find((m) => m.editable && m.text.trim().length > 0)?.paragraphIndex ?? null;
   });
   const [sourceText, setSourceText] = useState<string>(
     () => paraphraseDraft?.text ?? ""
@@ -136,21 +139,56 @@ export default function ParafrasePage() {
     }
   }
 
-  const hasDocParagraphs = bodyParagraphs.length > 0;
+  const baseDocParagraphs =
+    bodyParagraphs.length > 0
+      ? bodyParagraphs
+      : editableParagraphs
+          .filter((m) => m.editable && m.text.trim().length > 0)
+          .map((m) => ({ index: m.paragraphIndex, text: m.text.trim() }));
+
+  const matchedSelectedEditable =
+    selectedParagraphIndex !== null
+      ? editableParagraphs.find(
+          (m) => m.paragraphIndex === selectedParagraphIndex && m.editable
+        )
+      : undefined;
+
+  const selectableParagraphs = (() => {
+    if (
+      selectedParagraphIndex !== null &&
+      matchedSelectedEditable &&
+      !baseDocParagraphs.some((p) => p.index === selectedParagraphIndex)
+    ) {
+      return [
+        ...baseDocParagraphs,
+        {
+          index: matchedSelectedEditable.paragraphIndex,
+          text:
+            matchedSelectedEditable.text.trim() ||
+            sourceText.trim() ||
+            "(Paragraf terpilih)",
+        },
+      ].sort((a, b) => a.index - b.index);
+    }
+    return baseDocParagraphs;
+  })();
+
+  const hasDocParagraphs = selectableParagraphs.length > 0;
   const effectiveParagraphIndex =
     inputMode === "doc" && hasDocParagraphs
       ? selectedParagraphIndex !== null &&
-        bodyParagraphs.some((p) => p.index === selectedParagraphIndex)
+        (selectableParagraphs.some((p) => p.index === selectedParagraphIndex) ||
+          Boolean(matchedSelectedEditable))
         ? selectedParagraphIndex
-        : bodyParagraphs[0].index
+        : selectableParagraphs[0].index
       : null;
 
   const currentDocPosition =
     effectiveParagraphIndex !== null
-      ? bodyParagraphs.findIndex((p) => p.index === effectiveParagraphIndex)
+      ? selectableParagraphs.findIndex((p) => p.index === effectiveParagraphIndex)
       : -1;
   const currentDocPara =
-    currentDocPosition >= 0 ? bodyParagraphs[currentDocPosition] : null;
+    currentDocPosition >= 0 ? selectableParagraphs[currentDocPosition] : null;
 
   const effectiveSourceText =
     inputMode === "doc" && !customDocEdited && currentDocPara
@@ -168,7 +206,7 @@ export default function ParafrasePage() {
 
   const handleSelectParagraph = (idx: number) => {
     setSelectedParagraphIndex(idx);
-    const found = bodyParagraphs.find((p) => p.index === idx);
+    const found = selectableParagraphs.find((p) => p.index === idx);
     setSourceText(found?.text ?? "");
     setCustomDocEdited(false);
     setResultText("");
@@ -182,9 +220,9 @@ export default function ParafrasePage() {
     setInputMode(nextMode);
     setError(null);
     setAppliedNotice(null);
-    if (nextMode === "doc" && bodyParagraphs.length > 0) {
-      const targetIdx = effectiveParagraphIndex ?? bodyParagraphs[0].index;
-      const found = bodyParagraphs.find((p) => p.index === targetIdx);
+    if (nextMode === "doc" && selectableParagraphs.length > 0) {
+      const targetIdx = effectiveParagraphIndex ?? selectableParagraphs[0].index;
+      const found = selectableParagraphs.find((p) => p.index === targetIdx);
       setSelectedParagraphIndex(targetIdx);
       setSourceText(found?.text ?? "");
       setCustomDocEdited(false);
@@ -220,9 +258,13 @@ export default function ParafrasePage() {
           preserveCitations,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Gagal memparafrasekan teks.");
+        throw new Error(
+          (typeof data?.reason === "string" && data.reason.trim()) ||
+            (typeof data?.error === "string" && data.error.trim()) ||
+            `Gagal memparafrasekan teks (HTTP ${res.status}).`
+        );
       }
       setResultText(typeof data.rewrittenText === "string" ? data.rewrittenText : "");
       setChangesSummary(Array.isArray(data.changesSummary) ? data.changesSummary : []);
@@ -261,7 +303,7 @@ export default function ParafrasePage() {
       setSourceText(rewritten);
       setCustomDocEdited(false);
       setAppliedNotice(
-        `Paragraf #${effectiveParagraphIndex} berhasil diperbarui di dokumen aktif (${file?.name ?? "dokumen.docx"}).`
+        `Paragraf #${effectiveParagraphIndex + 1} berhasil diperbarui di dokumen aktif (${file?.name ?? "dokumen.docx"}).`
       );
     } catch (err) {
       setError(
@@ -304,7 +346,7 @@ export default function ParafrasePage() {
                   <span>
                     Terhubung ke{" "}
                     <strong className="font-semibold text-slate-800">{file.name}</strong> ·{" "}
-                    <span className="tabular-nums">Paragraf #{effectiveParagraphIndex}</span>
+                    <span className="tabular-nums">Paragraf #{effectiveParagraphIndex + 1}</span>
                   </span>
                 ) : (
                   "Tulis ulang paragraf agar formal, bebas duplikasi, dan menjaga sitasi serta istilah teknis."
@@ -366,7 +408,7 @@ export default function ParafrasePage() {
                 <FileText className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
                 <span className="max-w-52 truncate font-medium text-slate-800">{file.name}</span>
                 <span className="tabular-nums text-slate-500">
-                  ({bodyParagraphs.length} paragraf isi)
+                  ({selectableParagraphs.length} paragraf dapat diedit)
                 </span>
               </div>
             )}
@@ -388,9 +430,9 @@ export default function ParafrasePage() {
                   onChange={(e) => handleSelectParagraph(Number(e.target.value))}
                   className="min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
                 >
-                  {bodyParagraphs.map((p) => (
+                  {selectableParagraphs.map((p) => (
                     <option key={p.index} value={p.index}>
-                      Paragraf #{p.index} — {p.text.slice(0, 90)}
+                      Paragraf #{p.index + 1} — {p.text.slice(0, 90)}
                       {p.text.length > 90 ? "..." : ""}
                     </option>
                   ))}
@@ -402,7 +444,7 @@ export default function ParafrasePage() {
                   disabled={currentDocPosition <= 0}
                   onClick={() => {
                     if (currentDocPosition > 0) {
-                      handleSelectParagraph(bodyParagraphs[currentDocPosition - 1].index);
+                      handleSelectParagraph(selectableParagraphs[currentDocPosition - 1].index);
                     }
                   }}
                   aria-label="Paragraf sebelumnya"
@@ -411,20 +453,20 @@ export default function ParafrasePage() {
                   <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <span className="min-w-16 text-center text-xs font-medium tabular-nums text-slate-600">
-                  {currentDocPosition + 1} / {bodyParagraphs.length}
+                  {currentDocPosition + 1} / {selectableParagraphs.length}
                 </span>
                 <button
                   type="button"
                   disabled={
                     currentDocPosition < 0 ||
-                    currentDocPosition >= bodyParagraphs.length - 1
+                    currentDocPosition >= selectableParagraphs.length - 1
                   }
                   onClick={() => {
                     if (
                       currentDocPosition >= 0 &&
-                      currentDocPosition < bodyParagraphs.length - 1
+                      currentDocPosition < selectableParagraphs.length - 1
                     ) {
-                      handleSelectParagraph(bodyParagraphs[currentDocPosition + 1].index);
+                      handleSelectParagraph(selectableParagraphs[currentDocPosition + 1].index);
                     }
                   }}
                   aria-label="Paragraf berikutnya"

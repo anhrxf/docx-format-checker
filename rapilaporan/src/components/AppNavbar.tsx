@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import {
   FileCheck2,
+  MessageSquare,
   ScanSearch,
   ShieldCheck,
   Sparkles,
@@ -347,7 +348,7 @@ export function AppNavbar() {
           aria-label="Navigasi cepat mobile"
           className="fixed inset-x-3 bottom-3 z-40 pb-[env(safe-area-inset-bottom)] md:hidden"
         >
-          <div className="grid grid-cols-4 gap-0.5 rounded-2xl border border-slate-200/90 bg-white/95 p-1 shadow-lg backdrop-blur-md">
+          <div className="grid grid-cols-5 gap-0.5 rounded-2xl border border-slate-200/90 bg-white/95 p-1 shadow-lg backdrop-blur-md">
             {NAV_ROUTES.map(({ href, mobileLabel, Icon }) => {
               const active = isRouteActive(pathname, href);
               return (
@@ -381,6 +382,23 @@ export function AppNavbar() {
                 </Link>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setChatbotOpen((prev) => !prev)}
+              aria-pressed={chatbotOpen}
+              aria-label="Buka Chatbot Asisten Laporan AI"
+              className={`relative flex min-h-11 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[11px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 ${
+                chatbotOpen
+                  ? "bg-indigo-50 text-indigo-700"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <MessageSquare
+                className="relative z-10 h-4 w-4"
+                aria-hidden="true"
+              />
+              <span className="relative z-10 leading-none">Chat</span>
+            </button>
           </div>
         </nav>
       )}

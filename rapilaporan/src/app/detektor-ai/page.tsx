@@ -15,6 +15,7 @@ import { AuditScoreRadial } from "@/components/AuditScoreRadial";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import {
   runLocalAiStylometry,
+  selectRepresentativeParagraphBatch,
   type AnalysisParagraphInput,
 } from "@/lib/writingAnalysis";
 
@@ -94,7 +95,14 @@ export default function DetektorAiPage() {
     setError(null);
 
     const localRes = runLocalAiStylometry(activeParagraphs);
-    const sampled = activeParagraphs.slice(0, 25);
+    const priorityIndexes = localRes.flaggedParagraphs.map(
+      (f) => f.paragraphIndex
+    );
+    const sampled = selectRepresentativeParagraphBatch(
+      activeParagraphs,
+      priorityIndexes,
+      25
+    );
 
     setAiDetectState((prev) => ({
       ...prev,
@@ -121,9 +129,13 @@ export default function DetektorAiPage() {
           },
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Analisis AI linguistik sedang tidak tersedia.");
+        throw new Error(
+          (typeof data?.reason === "string" && data.reason.trim()) ||
+            (typeof data?.error === "string" && data.error.trim()) ||
+            `Analisis AI linguistik sedang tidak tersedia (HTTP ${res.status}).`
+        );
       }
 
       setAiDetectState((prev) => ({
@@ -266,8 +278,15 @@ export default function DetektorAiPage() {
           {effectiveMode === "doc" ? (
             <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-xs text-slate-700">
               Siap menganalisis stilometri lokal pada{" "}
-              <strong className="tabular-nums">{bodyParagraphs.length}</strong> paragraf isi dan evaluasi linguistik AI pada hingga{" "}
-              <strong className="tabular-nums">25</strong> paragraf pertama.
+              <strong className="tabular-nums">{bodyParagraphs.length}</strong> paragraf isi{" "}
+              {bodyParagraphs.length > 25 ? (
+                <>
+                  dan evaluasi linguistik AI pada{" "}
+                  <strong className="tabular-nums">25</strong> paragraf representatif lintas bab.
+                </>
+              ) : (
+                "dan evaluasi linguistik AI pada seluruh paragraf."
+              )}
             </div>
           ) : (
             <div className="mt-4">
@@ -372,7 +391,9 @@ export default function DetektorAiPage() {
                 </p>
                 {sampleMeta && (
                   <p className="mt-2 text-xs tabular-nums text-slate-400">
-                    Sampel dianalisis: {sampleMeta.checked}/{sampleMeta.total} paragraf
+                    {sampleMeta.total > sampleMeta.checked
+                      ? `Sampel dianalisis: ${sampleMeta.checked} paragraf representatif lintas bab dari ${sampleMeta.total} paragraf`
+                      : `Sampel dianalisis: ${sampleMeta.checked}/${sampleMeta.total} paragraf`}
                     {aiDetectResult?.modelUsed ? ` · Model ${aiDetectResult.modelUsed}` : ""}
                   </p>
                 )}

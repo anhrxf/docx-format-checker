@@ -78,12 +78,14 @@ const {
   sanitizeRawAiResponse,
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost, maxDuration } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
+const { POST: aiAssistantPost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-assistant/route.ts"));
 const { convertStaticListsToWordFields, detectStaticWordLists, inspectEditableParagraphs, applySurgicalEdit, renumberCaptions, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const {
   extractBodyParagraphsForAnalysis,
   runLocalAiStylometry,
   runLocalSimilarityCheck,
   selectRelevantDocumentContext,
+  selectRepresentativeParagraphBatch,
 } = require(path.join(PROJECT_ROOT, "src/lib/writingAnalysis.ts"));
 const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const {
@@ -12424,6 +12426,84 @@ async function verifyUniversalArchetypesAndSelfHealing() {
         chatCtx.relevantParagraphs.some((p) => p.index === 6),
       "Query asking Bab 1 vs Kesimpulan should balance intro (#1) and conclusion (#6)"
     );
+
+    // Stratified + priority batch sampling across 60 paragraphs
+    const longDocParas = Array.from({ length: 60 }, (_, idx) => ({
+      index: idx * 2,
+      text: `Paragraf uji lintas bab ke-${idx + 1} tentang sistem informasi gudang dan evaluasi.`,
+    }));
+    const repBatch = selectRepresentativeParagraphBatch(longDocParas, [90, 116], 25);
+    assert.equal(repBatch.length, 25, "Representative batch must return exactly 25 items");
+    assert.ok(
+      repBatch.some((p) => p.index === 90) && repBatch.some((p) => p.index === 116),
+      "Representative batch must prioritize flagged priorityIndexes (90, 116)"
+    );
+    assert.ok(
+      repBatch[0].index <= 10 && repBatch[repBatch.length - 1].index >= 110,
+      "Representative batch must span early chapters through final chapter"
+    );
+    for (let i = 1; i < repBatch.length; i++) {
+      assert.ok(
+        repBatch[i - 1].index < repBatch[i].index,
+        "Representative batch must be sorted in ascending document order"
+      );
+    }
+
+    // Chat endpoint must strip leading assistant (model) entries so Gemini contents starts with role: "user"
+    const prevFetch36 = globalThis.fetch;
+    const prevKeys36 = process.env.GEMINI_API_KEYS;
+    let capturedChatPayload36 = null;
+    try {
+      process.env.GEMINI_API_KEYS = "test-chat-leading-model-key";
+      globalThis.fetch = async (_url, init) => {
+        capturedChatPayload36 = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        reply: "Jawaban pengujian berhasil.",
+                        suggestedFollowUps: ["Tindak lanjut 1"],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+      const chatRes36 = await aiAssistantPost(
+        new Request("http://localhost/api/ai-assistant", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-forwarded-for": "10.0.0.99",
+          },
+          body: JSON.stringify({
+            action: "chat",
+            messages: [
+              { role: "assistant", content: "Halo awal dari model" },
+              { role: "user", content: "Bagaimana struktur Bab 1 laporan ini?" },
+            ],
+          }),
+        })
+      );
+      assert.equal(chatRes36.status, 200, "Chat request after stripping leading assistant turn must succeed");
+      assert.equal(
+        capturedChatPayload36?.contents?.[0]?.role,
+        "user",
+        "First entry in sanitized Gemini chat contents must ALWAYS have role='user'"
+      );
+    } finally {
+      globalThis.fetch = prevFetch36;
+      if (prevKeys36 === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevKeys36;
+    }
   }
 
   // Test 37: Heading font (Times New Roman) & color (000000) across runs, linked Heading*Char, TOCHeading, numbering & theme1.xml
