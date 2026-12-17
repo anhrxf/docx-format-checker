@@ -318,11 +318,18 @@ export interface GeminiContentMessage {
   parts: Array<{ text: string }>;
 }
 
+export interface GroundingSourceRef {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 export interface CallGeminiOptions {
   systemPrompt: string;
   contents: GeminiContentMessage[];
   responseJson?: boolean;
   responseSchema?: Record<string, unknown>;
+  enableGoogleSearch?: boolean;
   mode?: string;
   maxOutputTokens?: number;
   temperature?: number;
@@ -334,6 +341,7 @@ export type CallGeminiResult =
       ok: true;
       text: string;
       json?: unknown;
+      groundingSources?: GroundingSourceRef[];
       modelUsed: string;
       tier: GeminiApiTier;
       fallbackOccurred: boolean;
@@ -397,15 +405,18 @@ export async function callGeminiJsonOrText(
   let lastRetryAfterMs: number | undefined;
   let liteSaw503 = false;
 
+  const useGoogleSearch = Boolean(opts.enableGoogleSearch);
+
   const requestPayloadObj = {
     systemInstruction: {
       parts: [{ text: opts.systemPrompt }],
     },
     contents: opts.contents,
+    ...(useGoogleSearch ? { tools: [{ google_search: {} }] } : {}),
     generationConfig: {
       temperature: opts.temperature ?? 0.35,
       maxOutputTokens: opts.maxOutputTokens ?? 2048,
-      ...(opts.responseJson !== false
+      ...(!useGoogleSearch && opts.responseJson !== false
         ? {
             responseMimeType: "application/json",
             ...(opts.responseSchema
@@ -424,9 +435,19 @@ export async function callGeminiJsonOrText(
     const parsed = (await res.json()) as {
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        groundingMetadata?: {
+          groundingChunks?: Array<{
+            web?: { uri?: string; title?: string };
+          }>;
+          groundingSupports?: Array<{
+            segment?: { text?: string };
+            groundingChunkIndices?: number[];
+          }>;
+        };
       }>;
     };
-    const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+    const candidate = parsed.candidates?.[0];
+    const parts = candidate?.content?.parts ?? [];
     const textPart = parts.find(
       (part) => !part.thought && typeof part.text === "string"
     );
@@ -435,12 +456,54 @@ export async function callGeminiJsonOrText(
 
     let parsedJson: unknown = undefined;
     if (opts.responseJson !== false) {
-      const stripped = rawText
+      let stripped = rawText
         .replace(/^```(?:json)?\s*/i, "")
         .replace(/```$/i, "")
         .trim();
+      if (useGoogleSearch) {
+        const firstBrace = stripped.indexOf("{");
+        const lastBrace = stripped.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          stripped = stripped.slice(firstBrace, lastBrace + 1);
+        }
+      }
       parsedJson = JSON.parse(stripped);
     }
+
+    const rawChunks = candidate?.groundingMetadata?.groundingChunks ?? [];
+    const rawSupports = candidate?.groundingMetadata?.groundingSupports ?? [];
+    const snippetsByChunkIdx = new Map<number, string[]>();
+    for (const sup of rawSupports) {
+      const segText = sup.segment?.text?.trim();
+      if (!segText || !Array.isArray(sup.groundingChunkIndices)) continue;
+      for (const cIdx of sup.groundingChunkIndices) {
+        const list = snippetsByChunkIdx.get(cIdx) ?? [];
+        if (list.length < 4) list.push(segText);
+        snippetsByChunkIdx.set(cIdx, list);
+      }
+    }
+
+    const groundingMap = new Map<string, GroundingSourceRef>();
+    rawChunks.forEach((chunk, chunkIdx) => {
+      const uri = chunk.web?.uri?.trim();
+      if (!uri || !/^https?:\/\//i.test(uri)) return;
+      const title = chunk.web?.title?.trim() || uri;
+      const chunkSnippet = (snippetsByChunkIdx.get(chunkIdx) ?? []).join(" ").trim();
+      const existing = groundingMap.get(uri);
+      if (!existing) {
+        groundingMap.set(uri, {
+          title,
+          url: uri,
+          ...(chunkSnippet ? { snippet: chunkSnippet } : {}),
+        });
+      } else if (chunkSnippet && !existing.snippet?.includes(chunkSnippet)) {
+        existing.snippet = [existing.snippet, chunkSnippet]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+      }
+    });
+    const groundingSources = Array.from(groundingMap.values());
 
     const fallbackOccurred =
       attemptErrors.length > 0 || modelName !== activeModels[0];
@@ -448,6 +511,7 @@ export async function callGeminiJsonOrText(
       ok: true,
       text: rawText,
       ...(parsedJson !== undefined ? { json: parsedJson } : {}),
+      ...(groundingSources.length > 0 ? { groundingSources } : {}),
       modelUsed: modelName,
       tier,
       fallbackOccurred,

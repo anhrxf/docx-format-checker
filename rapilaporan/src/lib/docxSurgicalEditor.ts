@@ -1983,3 +1983,91 @@ export async function convertStaticListsToWordFields(
 
   return { blob: outBlob, convertedSections };
 }
+
+export interface ScannableDocxBlock {
+  index: number;
+  surgicalParagraphIndex: number | null;
+  text: string;
+  align: ParagraphAlign;
+  currentRole?: ParagraphRole;
+  isTableCell: boolean;
+  editable: boolean;
+}
+
+/**
+ * Menginspeksi seluruh paragraf utama (<w:body>/<w:p>) DAN sel tabel naratif
+ * secara berurutan untuk pemindaian kemiripan & deteksi AI (tanpa mengubah
+ * indeks surgical editing paragraf utama).
+ */
+export async function inspectScannableDocxBlocks(
+  docxBlob: Blob
+): Promise<ScannableDocxBlock[]> {
+  const { body, styleCtx } = await loadDocumentPackage(docxBlob);
+  const blocks: ScannableDocxBlock[] = [];
+  let scanIdx = 0;
+  let directPIdx = 0;
+
+  const collectTableCellParagraphs = (tblEl: Element) => {
+    const walkTbl = (node: Node) => {
+      if (node.nodeType !== 1) return;
+      const el = node as Element;
+      if (el.namespaceURI === W_NS && el.localName === "tc") {
+        for (let i = 0; i < el.childNodes.length; i++) {
+          const ch = el.childNodes[i];
+          if (ch.nodeType !== 1) continue;
+          const cel = ch as Element;
+          if (cel.namespaceURI === W_NS && cel.localName === "p") {
+            const text = extractVisibleEditableText(cel);
+            const align = resolveParagraphAlign(cel, styleCtx);
+            const currentRole = resolveCurrentRole(cel, text, align);
+            blocks.push({
+              index: scanIdx++,
+              surgicalParagraphIndex: null,
+              text,
+              align,
+              ...(currentRole ? { currentRole } : {}),
+              isTableCell: true,
+              editable: false,
+            });
+          } else if (cel.namespaceURI === W_NS && cel.localName === "tbl") {
+            collectTableCellParagraphs(cel);
+          }
+        }
+        return;
+      }
+      for (let i = 0; i < el.childNodes.length; i++) {
+        walkTbl(el.childNodes[i]);
+      }
+    };
+    for (let i = 0; i < tblEl.childNodes.length; i++) {
+      walkTbl(tblEl.childNodes[i]);
+    }
+  };
+
+  for (let i = 0; i < body.childNodes.length; i++) {
+    const ch = body.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    const el = ch as Element;
+    if (el.namespaceURI !== W_NS) continue;
+    if (el.localName === "p") {
+      const idx = directPIdx++;
+      const editable = getParagraphLockReason(el) === undefined;
+      const text = extractVisibleEditableText(el);
+      const align = resolveParagraphAlign(el, styleCtx);
+      const currentRole = resolveCurrentRole(el, text, align);
+      blocks.push({
+        index: scanIdx++,
+        surgicalParagraphIndex: idx,
+        text,
+        align,
+        ...(currentRole ? { currentRole } : {}),
+        isTableCell: false,
+        editable,
+      });
+    } else if (el.localName === "tbl") {
+      collectTableCellParagraphs(el);
+    }
+  }
+
+  return blocks;
+}

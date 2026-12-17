@@ -26,7 +26,9 @@ import {
   applySurgicalEdit,
   detectStaticWordLists,
   inspectEditableParagraphs,
+  inspectScannableDocxBlocks,
   type EditableParagraphMeta,
+  type ScannableDocxBlock,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import {
@@ -38,10 +40,15 @@ import {
   type PlaceholderFinding,
 } from "@/lib/docxQualityChecks";
 import {
+  extractAllScannableParagraphs,
   extractBodyParagraphsForAnalysis,
   type AnalysisParagraphInput,
   type LocalAiStylometryReport,
   type LocalSimilarityReport,
+  type ScannableParagraphInput,
+  type TurnitinCandidateSource,
+  type TurnitinSimilarityFilters,
+  type TurnitinStylometryReport,
 } from "@/lib/writingAnalysis";
 import type {
   AuditReport,
@@ -52,6 +59,7 @@ import type {
 export type ResultTab = "audit" | "preview";
 
 export type ParaphraseStyle =
+  | "turnitin-safe"
   | "academic"
   | "anti-plagiarism"
   | "concise"
@@ -61,6 +69,7 @@ export type ParaphraseStyle =
 export interface ParaphraseDraftRequest {
   text: string;
   paragraphIndex?: number | null;
+  matchedSourceText?: string | null;
   style?: ParaphraseStyle;
   nonce: number;
 }
@@ -100,13 +109,35 @@ export interface PlagiarismApiResult {
   modelUsed?: string;
 }
 
+export interface LocalReferenceDocument {
+  id: string;
+  name: string;
+  text: string;
+  wordCount: number;
+}
+
 export interface PlagiarismWorkspaceState {
   localSimilarity: LocalSimilarityReport | null;
   aiSimilarity: PlagiarismApiResult | null;
+  discoveredSources: TurnitinCandidateSource[];
+  localReferenceDocs: LocalReferenceDocument[];
+  filters: TurnitinSimilarityFilters;
+  webSearchActive?: boolean;
+  academicSearchCount?: number;
   referenceText: string;
   manualText: string;
   sampleMeta: { checked: number; total: number } | null;
   notice: string | null;
+}
+
+export interface AiDetectWindowClassification {
+  windowId: number;
+  paragraphIndexes: number[];
+  category: "human" | "ai_generated" | "ai_paraphrased";
+  confidence: number;
+  keySignals: string[];
+  excerpt: string;
+  humanizeTip: string;
 }
 
 export interface AiFlaggedParagraph {
@@ -115,22 +146,31 @@ export interface AiFlaggedParagraph {
   signals: string[];
   highlightedPhrase: string;
   humanizeTip: string;
+  category?: "ai_generated" | "ai_paraphrased";
 }
 
 export interface AiDetectApiResult {
   aiLikelihoodScore: number;
+  aiGeneratedPercent?: number;
+  aiParaphrasedPercent?: number;
+  combinedAiPercent?: number;
+  lowConfidenceAsterisk?: boolean;
   verdict:
     | "Kemungkinan Besar Manusia"
     | "Campuran / Diedit AI"
     | "Indikasi Tinggi Teks AI";
   summary: string;
+  windowClassifications?: AiDetectWindowClassification[];
   flaggedParagraphs: AiFlaggedParagraph[];
   modelUsed?: string;
 }
 
 export interface AiDetectWorkspaceState {
   localAiReport: LocalAiStylometryReport | null;
+  stylometryReport: TurnitinStylometryReport | null;
   aiDetectResult: AiDetectApiResult | null;
+  totalProseWords?: number;
+  belowMinimumWordCount?: boolean;
   manualText: string;
   sampleMeta: { checked: number; total: number } | null;
   notice: string | null;
@@ -168,6 +208,15 @@ export function triggerDocxDownload(blob: Blob, downloadName: string): void {
 const INITIAL_PLAGIARISM_STATE: PlagiarismWorkspaceState = {
   localSimilarity: null,
   aiSimilarity: null,
+  discoveredSources: [],
+  localReferenceDocs: [],
+  filters: {
+    excludeBibliography: false,
+    excludeQuotes: false,
+    excludeSmallMatchesWords: 8,
+  },
+  webSearchActive: undefined,
+  academicSearchCount: undefined,
   referenceText: "",
   manualText: "",
   sampleMeta: null,
@@ -176,7 +225,10 @@ const INITIAL_PLAGIARISM_STATE: PlagiarismWorkspaceState = {
 
 const INITIAL_AI_DETECT_STATE: AiDetectWorkspaceState = {
   localAiReport: null,
+  stylometryReport: null,
   aiDetectResult: null,
+  totalProseWords: undefined,
+  belowMinimumWordCount: undefined,
   manualText: "",
   sampleMeta: null,
   notice: null,
@@ -246,6 +298,7 @@ interface WorkspaceContextValue {
   activeDocBlob: Blob | null;
   editableParagraphs: EditableParagraphMeta[];
   bodyParagraphs: AnalysisParagraphInput[];
+  scannableParagraphs: ScannableParagraphInput[];
   auditSummaryText: string | undefined;
 
   // Cross-page actions
@@ -275,6 +328,7 @@ interface WorkspaceContextValue {
   sendToParaphraser: (draft: {
     text: string;
     paragraphIndex?: number | null;
+    matchedSourceText?: string | null;
     style?: ParaphraseStyle;
   }) => void;
   plagiarismState: PlagiarismWorkspaceState;
@@ -334,6 +388,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [rawEditableParagraphs, setRawEditableParagraphs] = useState<
     EditableParagraphMeta[]
   >([]);
+  const [rawScannableBlocks, setRawScannableBlocks] = useState<
+    ScannableDocxBlock[]
+  >([]);
   const [paraphraseDraft, setParaphraseDraft] =
     useState<ParaphraseDraftRequest | null>(null);
   const [plagiarismState, setPlagiarismState] = useState<PlagiarismWorkspaceState>(
@@ -358,13 +415,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     if (!activeDocBlob) return;
     void (async () => {
       try {
-        const metas = await inspectEditableParagraphs(activeDocBlob);
+        const [metas, scannables] = await Promise.all([
+          inspectEditableParagraphs(activeDocBlob),
+          inspectScannableDocxBlocks(activeDocBlob),
+        ]);
         if (!cancelled) {
           setRawEditableParagraphs(metas);
+          setRawScannableBlocks(scannables);
         }
       } catch {
         if (!cancelled) {
           setRawEditableParagraphs([]);
+          setRawScannableBlocks([]);
         }
       }
     })();
@@ -376,6 +438,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const editableParagraphs = useMemo(
     () => (activeDocBlob ? rawEditableParagraphs : []),
     [activeDocBlob, rawEditableParagraphs]
+  );
+
+  const scannableParagraphs = useMemo(
+    () =>
+      activeDocBlob
+        ? extractAllScannableParagraphs(
+            rawScannableBlocks.length > 0 ? rawScannableBlocks : editableParagraphs
+          )
+        : [],
+    [activeDocBlob, rawScannableBlocks, editableParagraphs]
   );
 
   const bodyParagraphs = useMemo(
@@ -537,6 +609,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setCaptionAudit(null);
     setStaticTocSections([]);
     setRawEditableParagraphs([]);
+    setRawScannableBlocks([]);
     setParaphraseDraft(null);
     setQualityLoading(false);
   }, [clearFixedPreview]);
@@ -576,6 +649,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (draft: {
       text: string;
       paragraphIndex?: number | null;
+      matchedSourceText?: string | null;
       style?: ParaphraseStyle;
     }) => {
       setPreviewFullscreen(false);
@@ -687,6 +761,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     activeDocBlob,
     editableParagraphs,
     bodyParagraphs,
+    scannableParagraphs,
     auditSummaryText,
     applySurgicalEditToWorkspace,
     undoEdit,

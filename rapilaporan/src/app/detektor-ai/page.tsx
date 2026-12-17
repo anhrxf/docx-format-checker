@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   FileText,
   Info,
   Loader2,
@@ -12,23 +13,43 @@ import {
 } from "lucide-react";
 import { AuditScoreRadial } from "@/components/AuditScoreRadial";
 import { IndeterminateBar, TextShimmer } from "@/components/LoadingIndicators";
-import { useWorkspace } from "@/context/WorkspaceContext";
 import {
+  useWorkspace,
+  type AiDetectWindowClassification,
+} from "@/context/WorkspaceContext";
+import {
+  buildOverlappingProseWindows,
   runLocalAiStylometry,
-  selectRepresentativeParagraphBatch,
-  type AnalysisParagraphInput,
+  runTurnitinStylometryWindows,
+  type ScannableParagraphInput,
 } from "@/lib/writingAnalysis";
 
-function splitManualParagraphs(raw: string): AnalysisParagraphInput[] {
+function splitManualParagraphs(raw: string): ScannableParagraphInput[] {
   const chunks = raw
     .split(/\n{2,}|\r?\n/)
     .map((c) => c.trim())
     .filter((c) => c.length >= 25);
   if (chunks.length > 0) {
-    return chunks.map((text, idx) => ({ index: idx + 1, text }));
+    return chunks.map((text, idx) => ({
+      index: idx + 1,
+      surgicalParagraphIndex: null,
+      sectionType: "body",
+      editable: false,
+      text,
+    }));
   }
   const single = raw.trim();
-  return single ? [{ index: 1, text: single }] : [];
+  return single
+    ? [
+        {
+          index: 1,
+          surgicalParagraphIndex: null,
+          sectionType: "body",
+          editable: false,
+          text: single,
+        },
+      ]
+    : [];
 }
 
 function getVerdictBadgeStyle(score: number): string {
@@ -39,20 +60,20 @@ function getVerdictBadgeStyle(score: number): string {
 
 function deriveLocalVerdict(score: number): string {
   if (score >= 60) return "Indikasi Tinggi Teks AI";
-  if (score >= 30) return "Campuran / Diedit AI";
+  if (score >= 25) return "Campuran / Diedit AI";
   return "Kemungkinan Besar Manusia";
 }
 
 export default function DetektorAiPage() {
   const {
     file,
-    bodyParagraphs,
+    scannableParagraphs,
     aiDetectState,
     setAiDetectState,
     sendToParaphraser,
   } = useWorkspace();
 
-  const hasDocParagraphs = bodyParagraphs.length > 0;
+  const hasDocParagraphs = scannableParagraphs.length > 0;
   const [inputMode, setInputMode] = useState<"doc" | "manual">(() =>
     hasDocParagraphs ? "doc" : "manual"
   );
@@ -62,30 +83,123 @@ export default function DetektorAiPage() {
   const effectiveMode: "doc" | "manual" =
     inputMode === "doc" && hasDocParagraphs ? "doc" : "manual";
 
-  const activeParagraphs: AnalysisParagraphInput[] =
-    effectiveMode === "doc"
-      ? bodyParagraphs
-      : splitManualParagraphs(aiDetectState.manualText);
+  const activeParagraphs: ScannableParagraphInput[] = useMemo(
+    () =>
+      effectiveMode === "doc"
+        ? scannableParagraphs
+        : splitManualParagraphs(aiDetectState.manualText),
+    [effectiveMode, scannableParagraphs, aiDetectState.manualText]
+  );
 
-  const { localAiReport, aiDetectResult, manualText, sampleMeta, notice } =
-    aiDetectState;
+  const proseParagraphs = useMemo(
+    () =>
+      activeParagraphs.filter(
+        (p) => p.sectionType !== "bibliography" && p.sectionType !== "frontmatter"
+      ),
+    [activeParagraphs]
+  );
+
+  const {
+    localAiReport,
+    stylometryReport,
+    aiDetectResult,
+    totalProseWords,
+    belowMinimumWordCount,
+    manualText,
+    sampleMeta,
+    notice,
+  } = aiDetectState;
 
   const finalScore =
-    aiDetectResult?.aiLikelihoodScore ?? localAiReport?.localScore ?? null;
+    aiDetectResult?.combinedAiPercent ??
+    aiDetectResult?.aiLikelihoodScore ??
+    (stylometryReport
+      ? Math.min(
+          100,
+          Math.max(
+            stylometryReport.localAiPercent,
+            stylometryReport.localParaphrasePercent
+          )
+        )
+      : localAiReport?.localScore ?? null);
+
+  const aiGeneratedPercent =
+    aiDetectResult?.aiGeneratedPercent ?? stylometryReport?.localAiPercent ?? 0;
+  const aiParaphrasedPercent =
+    aiDetectResult?.aiParaphrasedPercent ??
+    stylometryReport?.localParaphrasePercent ??
+    0;
+  const lowConfidenceAsterisk =
+    aiDetectResult?.lowConfidenceAsterisk ??
+    (finalScore !== null && finalScore > 0 && finalScore < 20);
   const verdictLabel =
     aiDetectResult?.verdict ??
-    (localAiReport ? deriveLocalVerdict(localAiReport.localScore) : "");
+    (finalScore !== null ? deriveLocalVerdict(finalScore) : "");
 
-  const resolveParagraphText = (paragraphIndex: number, fallback: string): string => {
-    const found = activeParagraphs.find((p) => p.index === paragraphIndex);
-    return found?.text ?? fallback;
-  };
+  // Map per-paragraph classification (AI Murni vs AI Diparafrase) dari sliding windows
+  const paragraphAiBucketMap = useMemo(() => {
+    const map = new Map<
+      number,
+      {
+        category: "human" | "ai_generated" | "ai_paraphrased";
+        confidence: number;
+        signals: string[];
+        humanizeTip: string;
+      }
+    >();
+
+    const windowsSource: AiDetectWindowClassification[] =
+      aiDetectResult?.windowClassifications ??
+      (stylometryReport?.windowMetrics.map((wm) => {
+        const category =
+          wm.localParaphraseScore >= 40 &&
+          wm.localParaphraseScore >= wm.localAiScore
+            ? ("ai_paraphrased" as const)
+            : wm.localAiScore >= 38
+              ? ("ai_generated" as const)
+              : ("human" as const);
+        return {
+          windowId: wm.windowId,
+          paragraphIndexes: wm.paragraphIndexes,
+          category,
+          confidence:
+            category === "human"
+              ? Math.max(55, 100 - Math.max(wm.localAiScore, wm.localParaphraseScore))
+              : Math.max(wm.localAiScore, wm.localParaphraseScore),
+          keySignals: wm.signals,
+          excerpt: "",
+          humanizeTip:
+            category === "ai_paraphrased"
+              ? "Tulis ulang dengan kalimat pribadi tanpa diksi kaku sinonim mekanis."
+              : "Variasikan panjang kalimat dan tambahkan detail observasi konkret.",
+        };
+      }) ?? []);
+
+    for (const w of windowsSource) {
+      for (const pIdx of w.paragraphIndexes) {
+        const existing = map.get(pIdx);
+        const rankWeight = w.category === "human" ? 0 : w.confidence;
+        const existingWeight =
+          !existing || existing.category === "human" ? 0 : existing.confidence;
+
+        if (!existing || rankWeight > existingWeight) {
+          map.set(pIdx, {
+            category: w.category,
+            confidence: w.confidence,
+            signals: w.keySignals,
+            humanizeTip: w.humanizeTip,
+          });
+        }
+      }
+    }
+    return map;
+  }, [aiDetectResult, stylometryReport]);
 
   const handleAnalyze = async () => {
-    if (activeParagraphs.length === 0) {
+    if (proseParagraphs.length === 0) {
       setError(
         effectiveMode === "doc"
-          ? "Dokumen aktif belum memiliki paragraf isi yang cukup panjang untuk dianalisis."
+          ? "Dokumen aktif belum memiliki prosa isi yang cukup panjang untuk dianalisis."
           : "Tempel minimal 25 karakter teks yang ingin dideteksi."
       );
       return;
@@ -94,20 +208,34 @@ export default function DetektorAiPage() {
     setLoading(true);
     setError(null);
 
-    const localRes = runLocalAiStylometry(activeParagraphs);
-    const priorityIndexes = localRes.flaggedParagraphs.map(
-      (f) => f.paragraphIndex
+    const localRes = runLocalAiStylometry(proseParagraphs);
+    const {
+      windows,
+      totalProseWords: computedWords,
+      belowMinimumWordCount: isTooShort,
+    } = buildOverlappingProseWindows(proseParagraphs, 180, 110);
+    const stylReport = runTurnitinStylometryWindows(windows);
+
+    const selectedWindows = windows.slice(0, 15);
+    const metricsByWindowId = new Map(
+      stylReport.windowMetrics.map((m) => [m.windowId, m])
     );
-    const sampled = selectRepresentativeParagraphBatch(
-      activeParagraphs,
-      priorityIndexes,
-      25
-    );
+
+    const paragraphWordCounts: Record<number, number> = {};
+    for (const p of proseParagraphs) {
+      paragraphWordCounts[p.index] = p.text
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean).length;
+    }
 
     setAiDetectState((prev) => ({
       ...prev,
       localAiReport: localRes,
-      sampleMeta: { checked: sampled.length, total: activeParagraphs.length },
+      stylometryReport: stylReport,
+      totalProseWords: computedWords,
+      belowMinimumWordCount: isTooShort,
+      sampleMeta: { checked: selectedWindows.length, total: windows.length },
       notice: null,
     }));
 
@@ -117,16 +245,27 @@ export default function DetektorAiPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "ai-detect",
-          paragraphs: sampled.map((p) => ({
-            index: p.index,
-            text: p.text.slice(0, 1_900),
-          })),
-          localMetrics: {
-            avgSentenceLen: localRes.avgSentenceLen,
-            burstiness: localRes.burstiness,
-            clicheHits: localRes.clicheHits.slice(0, 15),
-            ttr: localRes.ttr,
-          },
+          totalProseWords: computedWords,
+          paragraphWordCounts,
+          windows: selectedWindows.map((w) => {
+            const lm = metricsByWindowId.get(w.windowId);
+            return {
+              windowId: w.windowId,
+              paragraphIndexes: w.paragraphIndexes,
+              wordCount: w.wordCount,
+              text: w.text.slice(0, 2_300),
+              ...(lm
+                ? {
+                    localMetrics: {
+                      localAiScore: lm.localAiScore,
+                      localParaphraseScore: lm.localParaphraseScore,
+                      burstiness: lm.burstiness,
+                      clicheHits: lm.clicheHits.slice(0, 6),
+                    },
+                  }
+                : {}),
+            };
+          }),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -141,34 +280,56 @@ export default function DetektorAiPage() {
       setAiDetectState((prev) => ({
         ...prev,
         localAiReport: localRes,
+        stylometryReport: stylReport,
+        totalProseWords: computedWords,
+        belowMinimumWordCount: isTooShort,
         aiDetectResult: {
           aiLikelihoodScore:
             typeof data.aiLikelihoodScore === "number"
               ? data.aiLikelihoodScore
-              : localRes.localScore,
+              : stylReport.localAiPercent,
+          aiGeneratedPercent:
+            typeof data.aiGeneratedPercent === "number"
+              ? data.aiGeneratedPercent
+              : stylReport.localAiPercent,
+          aiParaphrasedPercent:
+            typeof data.aiParaphrasedPercent === "number"
+              ? data.aiParaphrasedPercent
+              : stylReport.localParaphrasePercent,
+          combinedAiPercent:
+            typeof data.combinedAiPercent === "number"
+              ? data.combinedAiPercent
+              : stylReport.localAiPercent,
+          lowConfidenceAsterisk: Boolean(data.lowConfidenceAsterisk),
           verdict:
             typeof data.verdict === "string"
               ? data.verdict
-              : deriveLocalVerdict(localRes.localScore),
+              : deriveLocalVerdict(stylReport.localAiPercent),
           summary: typeof data.summary === "string" ? data.summary : "",
+          windowClassifications: Array.isArray(data.windowClassifications)
+            ? data.windowClassifications
+            : [],
           flaggedParagraphs: Array.isArray(data.flaggedParagraphs)
             ? data.flaggedParagraphs
             : [],
           modelUsed: typeof data.modelUsed === "string" ? data.modelUsed : undefined,
         },
-        sampleMeta: { checked: sampled.length, total: activeParagraphs.length },
+        sampleMeta: { checked: selectedWindows.length, total: windows.length },
         notice: null,
       }));
     } catch (err) {
       setAiDetectState((prev) => ({
         ...prev,
         localAiReport: localRes,
+        stylometryReport: stylReport,
+        totalProseWords: computedWords,
+        belowMinimumWordCount: isTooShort,
         aiDetectResult: null,
-        sampleMeta: { checked: sampled.length, total: activeParagraphs.length },
+        sampleMeta: { checked: selectedWindows.length, total: windows.length },
         notice:
           err instanceof Error
-            ? `Metrik stilometri lokal selesai. Evaluasi AI linguistik dilewati sementara: ${err.message}`
-            : "Metrik stilometri lokal selesai. Evaluasi AI dilewati sementara.",
+            ? `Metrik sliding-window lokal selesai. Evaluasi AI linguistik dilewati sementara: ${err.message}`
+            : "Metrik sliding-window lokal selesai. Evaluasi AI dilewati sementara.",
       }));
     } finally {
       setLoading(false);
@@ -181,19 +342,19 @@ export default function DetektorAiPage() {
       tabIndex={-1}
       className="min-h-screen px-4 pt-5 pb-24 focus:outline-none sm:px-6 md:pt-8 md:pb-12 lg:px-8"
     >
-      <div className="mx-auto max-w-5xl">
+      <div className="mx-auto max-w-6xl">
         {/* Header */}
         <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0">
             <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
               <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
-              AI Detektor & Stilometri
+              AI Detektor · Dual-Category Sliding Window
             </div>
             <h1 className="mt-1.5 text-balance text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
-              Deteksi Pola Kalimat AI & Humanisasi
+              Deteksi Teks AI Murni &amp; AI Diparafrase
             </h1>
             <p className="mt-1 text-pretty text-sm text-slate-600">
-              Analisis burstiness panjang kalimat, keragaman kosakata, serta frasa klise yang sering ditandai detektor AI.
+              Analisis overlapping sliding-window (~180 kata) mengevaluasi burstiness, entropi kosakata, konektor wacana, serta jejak AI paraphraser.
             </p>
           </div>
 
@@ -220,7 +381,7 @@ export default function DetektorAiPage() {
         >
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
           <p className="text-pretty">
-            <strong>Indikator Probabilistik:</strong> Deteksi AI mengukur variasi ritme kalimat (burstiness), keragaman kata (TTR), dan frasa klise. Skor tinggi menunjukkan pola tulisan terlalu seragam—bukan bukti mutlak penggunaan AI.
+            <strong>Indikator Probabilistik:</strong> Mengabaikan Daftar Pustaka dan Frontmatter persis seperti standar evaluasi prosa Turnitin. Skor mengukur keseragaman ritme kalimat, entropi kata, &amp; jejak paraphraser AI — bukan bukti mutlak kepengarangan.
           </p>
         </div>
 
@@ -265,7 +426,7 @@ export default function DetektorAiPage() {
                 <FileText className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
                 <span className="max-w-52 truncate font-medium text-slate-800">{file.name}</span>
                 <span className="tabular-nums text-slate-500">
-                  ({bodyParagraphs.length} paragraf isi)
+                  ({proseParagraphs.length} paragraf prosa)
                 </span>
               </div>
             )}
@@ -273,16 +434,8 @@ export default function DetektorAiPage() {
 
           {effectiveMode === "doc" ? (
             <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-xs text-slate-700">
-              Siap menganalisis stilometri lokal pada{" "}
-              <strong className="tabular-nums">{bodyParagraphs.length}</strong> paragraf isi{" "}
-              {bodyParagraphs.length > 25 ? (
-                <>
-                  dan evaluasi linguistik AI pada{" "}
-                  <strong className="tabular-nums">25</strong> paragraf representatif lintas bab.
-                </>
-              ) : (
-                "dan evaluasi linguistik AI pada seluruh paragraf."
-              )}
+              Siap menganalisis{" "}
+              <strong className="tabular-nums">{proseParagraphs.length}</strong> paragraf prosa (Abstrak, isi bab, &amp; sel tabel naratif; mengabaikan Daftar Pustaka) dalam segmen sliding-window bertumpang tindih.
             </div>
           ) : (
             <div className="mt-4">
@@ -290,7 +443,7 @@ export default function DetektorAiPage() {
                 htmlFor="aidetect-manual-text"
                 className="mb-1.5 block text-xs font-semibold text-slate-700"
               >
-                Teks yang Ingin Dianalisis
+                Teks Prosa yang Ingin Dianalisis
               </label>
               <textarea
                 id="aidetect-manual-text"
@@ -303,7 +456,7 @@ export default function DetektorAiPage() {
                     manualText: e.target.value,
                   }))
                 }
-                placeholder="Tempel minimal 1 paragraf tulisan Anda untuk memeriksa burstiness, TTR, dan klise AI..."
+                placeholder="Tempel minimal 300 kata prosa agar deteksi AI akurat (tetap dapat dicoba pada teks pendek)..."
                 className="w-full resize-y rounded-xl border border-slate-300 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
               />
             </div>
@@ -311,23 +464,23 @@ export default function DetektorAiPage() {
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
             <span className="text-xs tabular-nums text-slate-500">
-              {activeParagraphs.length} paragraf siap dianalisis
+              {proseParagraphs.length} paragraf prosa siap dipindai
             </span>
             <button
               type="button"
-              disabled={loading || activeParagraphs.length === 0}
+              disabled={loading || proseParagraphs.length === 0}
               onClick={handleAnalyze}
               className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl bg-indigo-700 px-5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {loading ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Menganalisis Gaya Bahasa...
+                  Menganalisis Sliding Windows...
                 </>
               ) : (
                 <>
                   <ScanSearch className="h-4 w-4" aria-hidden="true" />
-                  Deteksi Pola AI Sekarang
+                  Deteksi AI &amp; Parafrase AI
                 </>
               )}
             </button>
@@ -359,254 +512,285 @@ export default function DetektorAiPage() {
             className="mt-5 space-y-2 rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-xs"
           >
             <TextShimmer className="text-xs">
-              Menganalisis stilometri &amp; pola AI...
+              Menganalisis stilometri sliding-window &amp; klasifikasi AI dua-kategori...
             </TextShimmer>
-            <IndeterminateBar label="Menganalisis stilometri & pola AI..." />
+            <IndeterminateBar label="Menganalisis stilometri dan pola AI..." />
           </div>
         )}
 
-        {/* Results */}
-        {localAiReport && finalScore !== null && (
+        {/* Turnitin Dual-Color AI Report */}
+        {(stylometryReport || localAiReport) && finalScore !== null && (
           <section
-            aria-label="Hasil Analisis AI Detektor"
-            className="mt-6 space-y-5"
+            aria-label="Hasil Dual-Color AI Detektor"
+            className="mt-6 space-y-4"
           >
-            {/* Verdict Card */}
-            <div className="flex flex-col items-center gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs sm:flex-row sm:items-center">
-              <div className="shrink-0">
-                <AuditScoreRadial
-                  score={finalScore}
-                  label="Indikasi AI"
-                  invertScale
-                  size={96}
-                />
-              </div>
-              <div className="min-w-0 flex-1 text-center sm:text-left">
-                <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
-                  <h2 className="text-balance text-lg font-bold text-slate-900">
-                    Hasil Deteksi Gaya Bahasa
-                  </h2>
-                  <span
-                    className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${getVerdictBadgeStyle(
-                      finalScore
-                    )}`}
-                  >
-                    {verdictLabel}
-                  </span>
-                </div>
-                <p className="mt-1.5 text-pretty text-sm text-slate-600">
-                  {aiDetectResult?.summary ||
-                    "Analisis stilometri lokal mengevaluasi variasi kalimat, TTR, dan klise akademik."}
+            {/* < 300 words Turnitin Minimum Eligibility Warning */}
+            {belowMinimumWordCount && (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <p className="text-pretty">
+                  <strong>Peringatan Ambang Minimum (&lt; 300 kata):</strong> Jumlah prosa aktif hanya{" "}
+                  <strong className="tabular-nums">{totalProseWords ?? 0} kata</strong>. Sesuai pedoman Turnitin, detektor AI membutuhkan minimal 300 kata prosa agar tingkat kesalahan deteksi (false positive) tetap rendah.
                 </p>
-                {sampleMeta && (
-                  <p className="mt-2 text-xs tabular-nums text-slate-400">
-                    {sampleMeta.total > sampleMeta.checked
-                      ? `Sampel dianalisis: ${sampleMeta.checked} paragraf representatif lintas bab dari ${sampleMeta.total} paragraf`
-                      : `Sampel dianalisis: ${sampleMeta.checked}/${sampleMeta.total} paragraf`}
-                    {aiDetectResult?.modelUsed ? ` · Model ${aiDetectResult.modelUsed}` : ""}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {/* 4 Stylometry Stat Cards */}
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Burstiness
-                </p>
-                <p className="mt-1 text-xl font-extrabold tabular-nums text-slate-900">
-                  {localAiReport.burstiness.toFixed(2)}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  Target alami &ge; 0.35
-                </p>
-              </div>
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Rata-rata Kata/Kalimat
-                </p>
-                <p className="mt-1 text-xl font-extrabold tabular-nums text-slate-900">
-                  {localAiReport.avgSentenceLen.toFixed(1)}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  Standar deviasi {localAiReport.sentenceStdDev.toFixed(1)}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Keragaman Kata (TTR)
-                </p>
-                <p className="mt-1 text-xl font-extrabold tabular-nums text-slate-900">
-                  {Math.round(localAiReport.ttr * 100)}%
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  Rasio kosakata unik
-                </p>
-              </div>
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Klise AI Terdeteksi
-                </p>
-                <p className="mt-1 text-xl font-extrabold tabular-nums text-slate-900">
-                  {localAiReport.clicheHits.length}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  Frasa khas template AI
-                </p>
-              </div>
-            </div>
-
-            {/* Cliche Hits */}
-            {localAiReport.clicheHits.length > 0 && (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 text-xs">
-                <p className="font-bold text-amber-950">
-                  Frasa Klise AI yang Terdeteksi
-                </p>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {localAiReport.clicheHits.map((phrase, idx) => (
-                    <span
-                      key={idx}
-                      className="rounded-md border border-amber-200 bg-white px-2.5 py-1 font-medium text-amber-900"
-                    >
-                      “{phrase}”
-                    </span>
-                  ))}
-                </div>
               </div>
             )}
 
-            {/* Flagged Paragraphs (prefer Gemini detailed results, fallback local) */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-              <h3 className="text-sm font-bold text-slate-900">
-                Paragraf dengan Pola AI / Monoton Tertinggi
-              </h3>
-              {aiDetectResult && aiDetectResult.flaggedParagraphs.length > 0 ? (
-                <div className="mt-3 space-y-3">
-                  {aiDetectResult.flaggedParagraphs.map((item, idx) => (
-                    <div
-                      key={`${item.paragraphIndex}-${idx}`}
-                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 tabular-nums">
-                            Paragraf #{item.paragraphIndex}
-                          </span>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${getVerdictBadgeStyle(
-                              item.score
-                            )}`}
-                          >
-                            {item.score}% indikasi AI
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            sendToParaphraser({
-                              text: resolveParagraphText(
-                                item.paragraphIndex,
-                                item.highlightedPhrase
-                              ),
-                              paragraphIndex:
-                                effectiveMode === "doc" ? item.paragraphIndex : null,
-                              style: "humanize",
-                            })
-                          }
-                          className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
-                        >
-                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                          Humanisasi Paragraf
-                        </button>
-                      </div>
-                      {item.highlightedPhrase && (
-                        <p className="mt-2 rounded-lg bg-white px-2.5 py-2 text-slate-700 italic">
-                          “{item.highlightedPhrase}”
-                        </p>
-                      )}
-                      {item.signals.length > 0 && (
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {item.signals.map((sig, sIdx) => (
-                            <span
-                              key={sIdx}
-                              className="rounded bg-slate-200/70 px-2 py-0.5 text-[11px] text-slate-700"
-                            >
-                              {sig}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      <p className="mt-2 text-pretty font-medium text-indigo-800">
-                        Saran: {item.humanizeTip}
-                      </p>
-                    </div>
-                  ))}
+            {/* 2-Column AI Report Grid */}
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
+              {/* Left (8 cols): Dual-Color Highlighted Prose Viewer */}
+              <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6 lg:col-span-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Penampil Prosa Dual-Highlight AI
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Menyorot blok prosa yang terindikasi AI Murni vs AI yang Diparafrase.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 bg-sky-100 px-2 py-0.5 text-sky-950">
+                      AI Murni
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-violet-300 bg-violet-100 px-2 py-0.5 text-violet-950">
+                      AI Diparafrase
+                    </span>
+                  </div>
                 </div>
-              ) : localAiReport.flaggedParagraphs.length > 0 ? (
-                <div className="mt-3 space-y-3">
-                  {localAiReport.flaggedParagraphs.map((item) => {
-                    const paraText = resolveParagraphText(item.paragraphIndex, "");
+
+                <div className="space-y-3">
+                  {proseParagraphs.map((para) => {
+                    const bucket = paragraphAiBucketMap.get(para.index);
+                    const cat = bucket?.category ?? "human";
+                    const isAiGen = cat === "ai_generated";
+                    const isAiPara = cat === "ai_paraphrased";
+
                     return (
                       <div
-                        key={item.paragraphIndex}
-                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+                        key={para.index}
+                        className={`rounded-xl border p-3.5 text-sm leading-relaxed ${
+                          isAiGen
+                            ? "border-sky-300 border-l-4 border-l-sky-500 bg-sky-50/50"
+                            : isAiPara
+                              ? "border-violet-300 border-l-4 border-l-violet-500 bg-violet-50/50"
+                              : "border-slate-100 bg-white"
+                        }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-slate-900 tabular-nums">
-                              Paragraf #{item.paragraphIndex}
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold tabular-nums text-slate-500">
+                              Blok #{para.index + 1}
                             </span>
-                            <span
-                              className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${getVerdictBadgeStyle(
-                                item.score
-                              )}`}
-                            >
-                              Skor Lokal {item.score}%
-                            </span>
+                            {isAiGen && (
+                              <span className="rounded-full border border-sky-300 bg-sky-100 px-2 py-0.5 text-[10px] font-bold tabular-nums text-sky-900">
+                                AI Murni · {bucket?.confidence}%
+                              </span>
+                            )}
+                            {isAiPara && (
+                              <span className="rounded-full border border-violet-300 bg-violet-100 px-2 py-0.5 text-[10px] font-bold tabular-nums text-violet-900">
+                                AI Diparafrase · {bucket?.confidence}%
+                              </span>
+                            )}
                           </div>
-                          {paraText && (
+
+                          {(isAiGen || isAiPara) && (
                             <button
                               type="button"
                               onClick={() =>
                                 sendToParaphraser({
-                                  text: paraText,
+                                  text: para.text,
                                   paragraphIndex:
-                                    effectiveMode === "doc" ? item.paragraphIndex : null,
+                                    effectiveMode === "doc" && para.editable
+                                      ? (para.surgicalParagraphIndex ?? null)
+                                      : null,
                                   style: "humanize",
                                 })
                               }
-                              className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                              className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 text-[11px] font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
                             >
-                              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                              Humanisasi Paragraf
+                              <Sparkles className="h-3 w-3" aria-hidden="true" />
+                              Humanisasi Segmen Ini
                             </button>
                           )}
                         </div>
-                        {paraText && (
-                          <p className="mt-2 line-clamp-3 text-slate-600">
-                            {paraText}
-                          </p>
+
+                        <p
+                          className={`text-pretty text-[13px] leading-relaxed ${
+                            isAiGen
+                              ? "rounded bg-sky-100/75 px-1.5 py-1 text-sky-950 border-b-2 border-sky-400"
+                              : isAiPara
+                                ? "rounded bg-violet-100/75 px-1.5 py-1 text-violet-950 border-b-2 border-violet-400"
+                                : "text-slate-700"
+                          }`}
+                        >
+                          {para.text}
+                        </p>
+
+                        {(isAiGen || isAiPara) && bucket && (
+                          <div className="mt-2 space-y-1 text-[11px]">
+                            {bucket.signals.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {bucket.signals.map((sig, sIdx) => (
+                                  <span
+                                    key={sIdx}
+                                    className="rounded bg-white/90 px-2 py-0.5 font-medium text-slate-700 ring-1 ring-slate-200"
+                                  >
+                                    {sig}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {bucket.humanizeTip && (
+                              <p className="font-medium text-indigo-800">
+                                Saran: {bucket.humanizeTip}
+                              </p>
+                            )}
+                          </div>
                         )}
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {item.signals.map((sig, sIdx) => (
-                            <span
-                              key={sIdx}
-                              className="rounded bg-slate-200/70 px-2 py-0.5 text-[11px] text-slate-700"
-                            >
-                              {sig}
-                            </span>
-                          ))}
-                        </div>
                       </div>
                     );
                   })}
                 </div>
-              ) : (
-                <p className="mt-2 text-xs text-emerald-700">
-                  Variasi kalimat terlihat alami dan tidak ada paragraf yang melampaui ambang risiko.
-                </p>
-              )}
+              </div>
+
+              {/* Right (4 cols): Breakdown Sidebar */}
+              <aside className="space-y-4 lg:sticky lg:top-20 lg:col-span-4">
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                  <div className="flex items-center gap-4">
+                    <div className="relative shrink-0">
+                      <AuditScoreRadial
+                        score={finalScore}
+                        label={lowConfidenceAsterisk ? "Indikasi*" : "Indikasi AI"}
+                        invertScale
+                        size={92}
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${getVerdictBadgeStyle(
+                            finalScore
+                          )}`}
+                        >
+                          {verdictLabel}
+                        </span>
+                        {lowConfidenceAsterisk && (
+                          <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-amber-900">
+                            * (&lt; 20%)
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-pretty text-xs leading-relaxed text-slate-600">
+                        {aiDetectResult?.summary ||
+                          "Evaluasi stilometri sliding-window mengevaluasi burstiness, entropi kosakata, & jejak spinner."}
+                      </p>
+                    </div>
+                  </div>
+
+                  {lowConfidenceAsterisk && (
+                    <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
+                      <strong>* Sinyal Rendah (&lt; 20%):</strong> Penandaan di bawah 20% memiliki tingkat ketidakyakinan lebih tinggi dan sering muncul akibat gaya penulisan akademik yang kaku.
+                    </p>
+                  )}
+
+                  {/* AI-Generated vs AI-Paraphrased Split */}
+                  <div className="mt-4 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3 text-xs tabular-nums">
+                    <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-2.5">
+                      <span className="text-[11px] font-semibold text-sky-900">
+                        AI Murni
+                      </span>
+                      <p className="mt-0.5 text-lg font-extrabold text-sky-950">
+                        {aiGeneratedPercent}%
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-2.5">
+                      <span className="text-[11px] font-semibold text-violet-900">
+                        AI Diparafrase
+                      </span>
+                      <p className="mt-0.5 text-lg font-extrabold text-violet-950">
+                        {aiParaphrasedPercent}%
+                      </p>
+                    </div>
+                  </div>
+
+                  {sampleMeta && (
+                    <p className="mt-3 text-[11px] tabular-nums text-slate-400">
+                      {sampleMeta.checked}/{sampleMeta.total} sliding window ·{" "}
+                      {totalProseWords ?? 0} kata prosa
+                      {aiDetectResult?.modelUsed ? ` · ${aiDetectResult.modelUsed}` : ""}
+                    </p>
+                  )}
+                </div>
+
+                {/* 4 Local Stylometry Cards */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Burstiness
+                    </p>
+                    <p className="mt-1 text-lg font-extrabold tabular-nums text-slate-900">
+                      {(stylometryReport?.burstiness ?? localAiReport?.burstiness ?? 0).toFixed(2)}
+                    </p>
+                    <p className="text-[10px] text-slate-500">Target &ge; 0.35</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Entropi / TTR
+                    </p>
+                    <p className="mt-1 text-lg font-extrabold tabular-nums text-slate-900">
+                      {(stylometryReport?.bigramEntropy ?? 0).toFixed(2)} ·{" "}
+                      {Math.round((stylometryReport?.ttr ?? localAiReport?.ttr ?? 0) * 100)}%
+                    </p>
+                    <p className="text-[10px] text-slate-500">Keragaman kata</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Konektor AI
+                    </p>
+                    <p className="mt-1 text-lg font-extrabold tabular-nums text-slate-900">
+                      {(stylometryReport?.connectorDensity ?? 0).toFixed(2)}
+                    </p>
+                    <p className="text-[10px] text-slate-500">Per kalimat</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Klise &amp; Spinner
+                    </p>
+                    <p className="mt-1 text-lg font-extrabold tabular-nums text-slate-900">
+                      {(stylometryReport?.clicheHits.length ??
+                        localAiReport?.clicheHits.length ??
+                        0) + (stylometryReport?.paraphraseFootprintHits.length ?? 0)}
+                    </p>
+                    <p className="text-[10px] text-slate-500">Pola terdeteksi</p>
+                  </div>
+                </div>
+
+                {/* Cliche & Paraphrase Footprint Pills */}
+                {((stylometryReport?.clicheHits.length ?? 0) > 0 ||
+                  (stylometryReport?.paraphraseFootprintHits.length ?? 0) > 0) && (
+                  <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 text-xs">
+                    <p className="font-bold text-amber-950">
+                      Jejak Klise &amp; Spinner Terdeteksi
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {[
+                        ...(stylometryReport?.clicheHits ?? []),
+                        ...(stylometryReport?.paraphraseFootprintHits ?? []),
+                      ].map((phrase, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900"
+                        >
+                          {phrase}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </aside>
             </div>
           </section>
         )}

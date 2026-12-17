@@ -98,13 +98,26 @@ const {
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost, maxDuration } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { POST: aiAssistantPost } = require(path.join(PROJECT_ROOT, "src/app/api/ai-assistant/route.ts"));
-const { convertStaticListsToWordFields, detectStaticWordLists, inspectEditableParagraphs, applySurgicalEdit, renumberCaptions, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
 const {
+  convertStaticListsToWordFields,
+  detectStaticWordLists,
+  inspectEditableParagraphs,
+  inspectScannableDocxBlocks,
+  applySurgicalEdit,
+  renumberCaptions,
+  sortBibliographyAlphabetically,
+} = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const {
+  buildOverlappingProseWindows,
+  computeTurnitinSimilarityReport,
+  extractAllScannableParagraphs,
   extractBodyParagraphsForAnalysis,
   runLocalAiStylometry,
   runLocalSimilarityCheck,
+  runTurnitinStylometryWindows,
   selectRelevantDocumentContext,
   selectRepresentativeParagraphBatch,
+  verifyParaphraseQuality,
 } = require(path.join(PROJECT_ROOT, "src/lib/writingAnalysis.ts"));
 const { stripMarkdownForPlainCopy } = require(path.join(PROJECT_ROOT, "src/components/ChatMarkdown.tsx"));
 const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
@@ -12693,6 +12706,147 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.ok(plain.includes("  - Menggunakan uji statistik p < 0.05"), "Plain copy must normalize indented '* ' bullet to '  - '");
     assert.ok(plain.includes("- Gunakan spasi 1.5 pada tabel ringkasan."), "Plain copy must normalize top-level '* ' bullet to '- '");
     assert.ok(plain.includes("1. Penelitian Kuantitatif"), "Plain copy must preserve ordered numbers");
+  }
+
+  // Test 39: Turnitin-grade full-doc extraction, Winnowing + gap bridging, sliding-window stylometry & paraphrase verifier
+  {
+    console.log("Test 39: Turnitin similarity filters, gap bridging, sliding-window AI & paraphrase verifier...");
+
+    // 1. Inspect table cells + abstract + body + bibliography in DOCX
+    const z39 = new JSZip();
+    z39.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    z39.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`
+    );
+    z39.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body><w:p><w:r><w:t>KATA PENGANTAR</w:t></w:r></w:p><w:p><w:r><w:t>Puji syukur penulis panjatkan ke hadirat Tuhan Yang Maha Esa atas selesainya laporan ini.</w:t></w:r></w:p><w:p><w:r><w:t>ABSTRAK</w:t></w:r></w:p><w:p><w:r><w:t>Penelitian ini mengkaji implementasi sistem informasi manajemen inventori gudang berbasis web secara menyeluruh.</w:t></w:r></w:p><w:p><w:r><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p><w:p><w:r><w:t>Sistem pencatatan persediaan material produksi mengalami hambatan keterlambatan pelaporan harian secara signifikan dan berulang pada akhir kuartal pertama.</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Prosedur verifikasi kartu stok gudang harian dilakukan oleh kepala shift setiap sore sebelum penutupan.</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>DAFTAR PUSTAKA</w:t></w:r></w:p><w:p><w:r><w:t>Murod, A., et al. (2024). Manajemen Rantai Pasok Digital. Jakarta: Penerbit Akademika Press.</w:t></w:r></w:p></w:body></w:document>`
+    );
+    const scannableBlocks39 = await inspectScannableDocxBlocks(
+      new Blob([await z39.generateAsync({ type: "arraybuffer" })], {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      })
+    );
+    const scannableParas39 = extractAllScannableParagraphs(scannableBlocks39);
+    assert.ok(scannableParas39.some((p) => p.sectionType === "abstract"), "Must extract Abstract section");
+    assert.ok(scannableParas39.some((p) => p.sectionType === "body"), "Must extract Body section");
+    assert.ok(scannableParas39.some((p) => p.sectionType === "table" && p.editable === false), "Must extract narrative table cells as non-editable");
+    assert.ok(scannableParas39.some((p) => p.sectionType === "bibliography"), "Must tag bibliography section");
+
+    // 2. Turnitin similarity + gap bridging + filters
+    const parasTurnitin = [
+      {
+        index: 0,
+        surgicalParagraphIndex: 0,
+        sectionType: "body",
+        editable: true,
+        text: "Sistem manajemen inventori berbasis cloud dirancang untuk memantau pergerakan bahan baku secara realtime, mempercepat rekonsiliasi stok gudang pada akhir pekan secara akurat.",
+      },
+      {
+        index: 1,
+        surgicalParagraphIndex: 1,
+        sectionType: "body",
+        editable: true,
+        text: 'Menurut pakar, "perancangan arsitektur basis data relasional wajib menerapkan normalisasi tahap ketiga agar anomali pembaruan data dapat dicegah". Kalimat lanjutan observasi bengkel ditulis mandiri oleh penulis.',
+      },
+      {
+        index: 2,
+        surgicalParagraphIndex: 2,
+        sectionType: "bibliography",
+        editable: true,
+        text: "Murod, A., & Pratama, B. (2024). Perancangan Sistem Informasi Inventori Terpadu Pada Perusahaan Manufaktur Nasional.",
+      },
+    ];
+
+    const sourcesTurnitin = [
+      {
+        id: "src-1",
+        title: "Jurnal Cloud Inventori",
+        url: "https://openalex.org/W123",
+        sourceType: "academic",
+        // Has 2 matching chunks separated by 2 synonym-swapped words ("secara realtime," replaced by "di gudang," -> <= 3 words gap)
+        text: "Sistem manajemen inventori berbasis cloud dirancang untuk memantau pergerakan bahan baku utama pabrik mempercepat rekonsiliasi stok gudang pada akhir pekan secara akurat dan konsisten.",
+      },
+      {
+        id: "src-quote",
+        title: "Buku Normalisasi Database",
+        url: "https://example.org/db",
+        sourceType: "web",
+        text: "perancangan arsitektur basis data relasional wajib menerapkan normalisasi tahap ketiga agar anomali pembaruan data dapat dicegah",
+      },
+      {
+        id: "src-bib",
+        title: "Referensi Jurnal Nasional",
+        sourceType: "academic",
+        text: "Murod, A., & Pratama, B. (2024). Perancangan Sistem Informasi Inventori Terpadu Pada Perusahaan Manufaktur Nasional.",
+      },
+      {
+        id: "src-small",
+        title: "Sumber Pendek",
+        sourceType: "web",
+        text: "observasi bengkel ditulis mandiri oleh penulis",
+      },
+    ];
+
+    const repAll = computeTurnitinSimilarityReport(parasTurnitin, sourcesTurnitin, {
+      excludeBibliography: false,
+      excludeQuotes: false,
+      excludeSmallMatchesWords: 0,
+    });
+    assert.ok(repAll.paragraphs[0].spans.length === 1, `Gap bridging (<=3 swapped words) must merge into 1 continuous span, got ${repAll.paragraphs[0].spans.length}`);
+    assert.ok(repAll.academicPercent > 0 && repAll.internetPercent > 0, "Must compute academic and internet breakdown percentages");
+
+    const repNoBibNoQuotes = computeTurnitinSimilarityReport(parasTurnitin, sourcesTurnitin, {
+      excludeBibliography: true,
+      excludeQuotes: true,
+      excludeSmallMatchesWords: 8,
+    });
+    assert.equal(repNoBibNoQuotes.paragraphs[2].matchedWords, 0, "Exclude Bibliography must zero bibliography matches");
+    assert.equal(
+      repNoBibNoQuotes.topSources.some((s) => s.id === "src-quote"),
+      false,
+      "Exclude Quotes must drop quote-only matches"
+    );
+    assert.equal(
+      repNoBibNoQuotes.topSources.some((s) => s.id === "src-small"),
+      false,
+      "Exclude Small Matches (< 8 words) must drop tiny matches"
+    );
+
+    // 3. Sliding-window stylometry & < 300 word flag
+    const shortProseWin = buildOverlappingProseWindows(scannableParas39, 180, 110);
+    assert.equal(shortProseWin.belowMinimumWordCount, true, "Prose under 300 words must set belowMinimumWordCount");
+    assert.ok(
+      shortProseWin.windows.every((w) => !w.text.includes("Penerbit Akademika Press") && !w.text.includes("Puji syukur")),
+      "Overlapping prose windows must exclude bibliography and frontmatter"
+    );
+
+    const spinnerParas = [
+      {
+        index: 0,
+        sectionType: "body",
+        editable: true,
+        text: "Selain itu, organisasi modern memanfaatkan kecerdasan buatan guna merealisasikan efisiensi kerja secara komprehensif. Kendati demikian, implementasi sistem bertransformasi secara signifikan demi optimalisasi berkelanjutan. Lebih lanjut, hal ini menunjukkan bahwa kerangka kerja digital memainkan peran krusial. Dengan demikian, perusahaan mengimplementasikan mekanisme evaluasi yang dapat disimpulkan bahwa sangat penting untuk dicatat.",
+      },
+    ];
+    const spinnerWin = buildOverlappingProseWindows(spinnerParas, 180, 110);
+    const spinnerReport = runTurnitinStylometryWindows(spinnerWin.windows);
+    assert.ok(spinnerReport.paraphraseFootprintHits.length >= 2, "Must detect AI paraphraser / spinner footprints");
+    assert.ok(spinnerReport.localAiPercent >= 35 && spinnerReport.localParaphrasePercent >= 40, "Must score spinner + AI clichés accurately");
+
+    // 4. Paraphrase verifier & word diff
+    const origP = "Sistem informasi manajemen inventori dirancang untuk mengurangi kesalahan pencatatan stok gudang pada perusahaan manufaktur modern.";
+    const weakP = "Sistem informasi manajemen inventori dibuat guna mengurangi kesalahan pencatatan stok gudang pada perusahaan manufaktur saat ini.";
+    const strongP = "Pencatatan ketersediaan bahan baku di pabrik kerap meleset sehingga perlu ditangani lewat perangkat lunak pemantau terpusat yang merekam mutasi barang secara otomatis.";
+    const verWeak = verifyParaphraseQuality(origP, weakP);
+    const verStrong = verifyParaphraseQuality(origP, strongP);
+    assert.equal(verWeak.needsStrongerRewrite, true, `Near-copy rewrite (${verWeak.ngram4OverlapOriginal}% 4-gram) must trigger needsStrongerRewrite`);
+    assert.equal(verStrong.needsStrongerRewrite, false, `Structural rewrite (${verStrong.ngram4OverlapOriginal}% 4-gram) must pass verifier`);
+    assert.ok(verStrong.wordChangeRatio >= 50 && verStrong.diffSegments.length > 0, "Verifier must return change ratio & diff segments");
   }
 }
 

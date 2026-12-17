@@ -1,4 +1,7 @@
-import type { EditableParagraphMeta } from "./docxSurgicalEditor";
+import type {
+  EditableParagraphMeta,
+  ScannableDocxBlock,
+} from "./docxSurgicalEditor";
 
 export interface AnalysisParagraphInput {
   index: number;
@@ -595,4 +598,1175 @@ export function selectRepresentativeParagraphBatch(
   return Array.from(chosenOrds)
     .sort((a, b) => a - b)
     .map((ord) => paragraphs[ord]);
+}
+
+// ============================================================================
+// TURNITIN-GRADE EXTRACTION, WINNOWING SPAN MATCHING & SLIDING-WINDOW STYLOMETRY
+// ============================================================================
+
+export type ScannableSectionType =
+  | "frontmatter"
+  | "abstract"
+  | "body"
+  | "table"
+  | "bibliography";
+
+export interface ScannableParagraphInput extends AnalysisParagraphInput {
+  surgicalParagraphIndex?: number | null;
+  sectionType: ScannableSectionType;
+  editable: boolean;
+}
+
+const FRONTMATTER_SECTION_RE =
+  /^(?:HALAMAN\s+JUDUL|LEMBAR\s+PENGESAHAN|HALAMAN\s+PERSETUJUAN|HALAMAN\s+PERNYATAAN|KATA\s+PENGANTAR|PRAKATA|UCAPAN\s+TERIMA\s+KASIH|DAFTAR\s+(?:ISI|TABEL|GAMBAR|LAMPIRAN|SINGKATAN|SIMBOL))\b/i;
+const ABSTRACT_SECTION_RE = /^(?:ABSTRAK|ABSTRACT|INTISARI|SUMMARY)\b/i;
+const BIBLIOGRAPHY_SECTION_RE =
+  /^(?:DAFTAR\s+PUSTAKA|REFERENSI|REFERENCES|BIBLIOGRAPHY)\b/i;
+const BODY_RESUME_SECTION_RE =
+  /^(?:BAB\s+[IVXLCDM0-9]+\b|PENDAHULUAN\b|LANDASAN\s+TEORI\b|TINJAUAN\s+PUSTAKA\b|METODOLOGI\b|METODE\s+PENELITIAN\b|HASIL\s+DAN\s+PEMBAHASAN\b|PEMBAHASAN\b|KESIMPULAN\b|SIMPULAN\b|PENUTUP\b|SARAN\b|LAMPIRAN(?:\s+[A-Z0-9]+)?\b|INTRODUCTION\b|LITERATURE\s+REVIEW\b|RELATED\s+WORK\b|METHODOLOGY\b|METHODS\b|RESULTS\b|DISCUSSION\b|CONCLUSION\b|APPENDIX\b|\d+\.(?:\s+[A-Z]|\d+\s+))/i;
+
+/**
+ * Mengekstrak seluruh paragraf yang dapat dipindai dari blok dokumen penuh
+ * (mencakup Abstrak, tubuh laporan, sel tabel naratif >= 40 karakter, serta
+ * Daftar Pustaka agar filter Exclude Bibliography berfungsi akurat).
+ */
+export function extractAllScannableParagraphs(
+  blocks: Array<ScannableDocxBlock | EditableParagraphMeta>
+): ScannableParagraphInput[] {
+  const out: ScannableParagraphInput[] = [];
+  let activeSection: "frontmatter" | "abstract" | "body" | "bibliography" =
+    "body";
+
+  for (const blk of blocks) {
+    const clean = normalizeClean(blk.text);
+    if (!clean) continue;
+
+    const isTableCell = "isTableCell" in blk ? blk.isTableCell : false;
+    const blockIndex = "index" in blk ? blk.index : blk.paragraphIndex;
+    const surgicalParagraphIndex =
+      "surgicalParagraphIndex" in blk
+        ? blk.surgicalParagraphIndex
+        : blk.paragraphIndex;
+
+    if (!isTableCell && clean.length < 120) {
+      if (BIBLIOGRAPHY_SECTION_RE.test(clean)) {
+        activeSection = "bibliography";
+        continue;
+      }
+      if (ABSTRACT_SECTION_RE.test(clean) && !/[.!?]$/.test(clean)) {
+        activeSection = "abstract";
+        continue;
+      }
+      if (FRONTMATTER_SECTION_RE.test(clean) && !/[.!?]$/.test(clean)) {
+        activeSection = "frontmatter";
+        continue;
+      }
+      if (BODY_RESUME_SECTION_RE.test(clean) && !/[.!?]$/.test(clean)) {
+        activeSection = "body";
+        continue;
+      }
+    }
+
+    if (
+      blk.currentRole === "h2" ||
+      blk.currentRole === "h3" ||
+      blk.currentRole === "caption"
+    ) {
+      continue;
+    }
+    if (TOC_DOT_LINE_RE.test(clean)) continue;
+    if (clean.length < 85 && HEADING_PREFIX_RE.test(clean) && !/[.!?]$/.test(clean)) {
+      continue;
+    }
+
+    const minChars = activeSection === "bibliography" ? 30 : 40;
+    if (clean.length < minChars) continue;
+
+    const sectionType: ScannableSectionType = isTableCell
+      ? "table"
+      : activeSection;
+
+    out.push({
+      index: blockIndex,
+      surgicalParagraphIndex,
+      text: clean,
+      sectionType,
+      editable: blk.editable,
+    });
+  }
+
+  return out;
+}
+
+export type TurnitinSourceType = "web" | "academic" | "local-doc" | "internal";
+
+export interface TurnitinCandidateSource {
+  id: string;
+  title: string;
+  url?: string;
+  year?: number;
+  sourceType: TurnitinSourceType;
+  text: string;
+  selfParagraphIndex?: number;
+}
+
+export interface TurnitinSimilarityFilters {
+  excludeBibliography: boolean;
+  excludeQuotes: boolean;
+  excludeSmallMatchesWords: number;
+}
+
+export interface TurnitinHighlightSpan {
+  start: number;
+  end: number;
+  sourceId: string;
+  sourceNumber: number;
+  sourceType: TurnitinSourceType;
+  wordCount: number;
+}
+
+export interface TurnitinParagraphMatchResult {
+  paragraphIndex: number;
+  surgicalParagraphIndex?: number | null;
+  sectionType: ScannableSectionType;
+  editable: boolean;
+  text: string;
+  matchedWords: number;
+  totalWords: number;
+  spans: TurnitinHighlightSpan[];
+}
+
+export interface TurnitinRankedSource {
+  id: string;
+  sourceNumber: number;
+  title: string;
+  url?: string;
+  year?: number;
+  sourceType: TurnitinSourceType;
+  matchedWords: number;
+  percent: number;
+  firstParagraphIndex: number;
+}
+
+export interface TurnitinSimilarityReport {
+  similarityIndex: number;
+  totalEligibleWords: number;
+  totalMatchedUniqueWords: number;
+  internetPercent: number;
+  academicPercent: number;
+  localPercent: number;
+  internalPercent: number;
+  bibliographyWordSharePercent: number;
+  topSources: TurnitinRankedSource[];
+  paragraphs: TurnitinParagraphMatchResult[];
+  boilerplateFlags: Array<{
+    paragraphIndex: number;
+    reason: string;
+    excerpt: string;
+  }>;
+}
+
+interface WordTokenWithOffset {
+  word: string;
+  start: number;
+  end: number;
+  inQuote: boolean;
+}
+
+function findQuotedCharRanges(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const quoteRe = /"([^"\n]{8,1500})"|“([^”\n]{8,1500})”/g;
+  let m: RegExpExecArray | null;
+  while ((m = quoteRe.exec(text)) !== null) {
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  return ranges;
+}
+
+function tokenizeWordsWithOffsets(text: string): WordTokenWithOffset[] {
+  const quoteRanges = findQuotedCharRanges(text);
+  const tokens: WordTokenWithOffset[] = [];
+  const re = /[\p{L}\p{N}]+/gu;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const inQuote = quoteRanges.some(([qs, qe]) => start >= qs && end <= qe);
+    tokens.push({
+      word: m[0].toLowerCase(),
+      start,
+      end,
+      inQuote,
+    });
+  }
+  return tokens;
+}
+
+const BOILERPLATE_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\bdengan\s+ini\s+menyatakan\s+bahwa\s+(?:laporan|skripsi|karya|tugas)\b/i,
+    reason: "Pernyataan keaslian standar institusi",
+  },
+  {
+    re: /\bhak\s+cipta\s+dilindungi\s+(?:undang-undang)?\b/i,
+    reason: "Frasa boilerplate hak cipta standar",
+  },
+  {
+    re: /\bprogram\s+studi\s+[\p{L}\s]{3,40}\s+fakultas\s+[\p{L}\s]{3,40}\s+universitas\b/iu,
+    reason: "Header afiliasi program studi/universitas standar",
+  },
+  {
+    re: /\bdiajukan\s+(?:untuk\s+memenuhi|sebagai\s+salah\s+satu\s+syarat)\s+(?:memperoleh\s+gelar|kelulusan)\b/i,
+    reason: "Kalimat tujuan penyusunan standar template kampus",
+  },
+];
+
+/**
+ * Menghitung indeks kemiripan ala Turnitin dengan Winnowing k-gram (5-word primary +
+ * 4-word tight paraphrase), Gap Bridging (menjembatani <= 3 kata sisipan/sinonim),
+ * penugasan sumber per kata, filter instan, dan span highlight akurat.
+ */
+export function computeTurnitinSimilarityReport(
+  paragraphs: Array<AnalysisParagraphInput | ScannableParagraphInput>,
+  sources: TurnitinCandidateSource[],
+  filters: TurnitinSimilarityFilters = {
+    excludeBibliography: false,
+    excludeQuotes: false,
+    excludeSmallMatchesWords: 8,
+  }
+): TurnitinSimilarityReport {
+  const normalizedParas: ScannableParagraphInput[] = paragraphs.map((p) => {
+    const clean = normalizeClean(p.text);
+    return {
+      index: p.index,
+      surgicalParagraphIndex:
+        "surgicalParagraphIndex" in p ? p.surgicalParagraphIndex : p.index,
+      sectionType: "sectionType" in p ? p.sectionType : "body",
+      editable: "editable" in p ? p.editable : true,
+      text: clean,
+    };
+  });
+
+  // Pre-index source k-grams
+  const indexedSources = sources
+    .map((src, order) => {
+      const cleanSrc = normalizeClean(src.text);
+      const words = tokenizeWords(cleanSrc);
+      const set5 = new Set(buildWordShingles(words, 5));
+      const set4 = new Set(buildWordShingles(words, 4));
+      return { src, order, set5, set4 };
+    })
+    .filter((item) => item.set5.size > 0 || item.set4.size > 0);
+
+  let allScannedWords = 0;
+  let bibliographyWords = 0;
+  let totalEligibleWords = 0;
+
+  interface PreparedParaWork {
+    para: ScannableParagraphInput;
+    eligibleTokens: WordTokenWithOffset[];
+    matchesBySource: Map<string, Set<number>>;
+  }
+
+  const boilerplateFlags: Array<{
+    paragraphIndex: number;
+    reason: string;
+    excerpt: string;
+  }> = [];
+
+  const preparedWork: PreparedParaWork[] = [];
+
+  for (const para of normalizedParas) {
+    const allTokens = tokenizeWordsWithOffsets(para.text);
+    allScannedWords += allTokens.length;
+    if (para.sectionType === "bibliography") {
+      bibliographyWords += allTokens.length;
+    }
+
+    for (const bp of BOILERPLATE_PATTERNS) {
+      if (bp.re.test(para.text)) {
+        boilerplateFlags.push({
+          paragraphIndex: para.index,
+          reason: bp.reason,
+          excerpt: para.text.slice(0, 140),
+        });
+        break;
+      }
+    }
+
+    const skipParagraph =
+      para.sectionType === "frontmatter" ||
+      (filters.excludeBibliography && para.sectionType === "bibliography");
+
+    if (skipParagraph) {
+      preparedWork.push({
+        para,
+        eligibleTokens: [],
+        matchesBySource: new Map(),
+      });
+      continue;
+    }
+
+    const eligibleTokens = filters.excludeQuotes
+      ? allTokens.filter((t) => !t.inQuote)
+      : allTokens;
+
+    totalEligibleWords += eligibleTokens.length;
+
+    const wordsOnly = eligibleTokens.map((t) => t.word);
+    const p5Shingles = buildWordShingles(wordsOnly, 5);
+    const p4Shingles = buildWordShingles(wordsOnly, 4);
+    const matchesBySource = new Map<string, Set<number>>();
+
+    if (eligibleTokens.length >= 4) {
+      for (const { src, set5, set4 } of indexedSources) {
+        if (
+          src.sourceType === "internal" &&
+          src.selfParagraphIndex === para.index
+        ) {
+          continue;
+        }
+
+        const matchedPos = new Set<number>();
+
+        // 5-gram exact window matches
+        for (let i = 0; i < p5Shingles.length; i++) {
+          if (set5.has(p5Shingles[i])) {
+            for (let k = 0; k < 5; k++) matchedPos.add(i + k);
+          }
+        }
+
+        // 4-gram tight paraphrase matches (requires multiple 4-gram hits OR adjacency to 5-gram)
+        if (p4Shingles.length > 0 && set4.size > 0) {
+          const hit4Indexes: number[] = [];
+          for (let i = 0; i < p4Shingles.length; i++) {
+            if (set4.has(p4Shingles[i])) {
+              hit4Indexes.push(i);
+            }
+          }
+          if (hit4Indexes.length >= 2 || matchedPos.size > 0) {
+            for (const i of hit4Indexes) {
+              const nearFive =
+                matchedPos.has(Math.max(0, i - 1)) ||
+                matchedPos.has(i) ||
+                matchedPos.has(i + 3) ||
+                matchedPos.has(i + 4);
+              if (hit4Indexes.length >= 2 || nearFive) {
+                for (let k = 0; k < 4; k++) matchedPos.add(i + k);
+              }
+            }
+          }
+        }
+
+        if (matchedPos.size === 0) continue;
+
+        // Turnitin Gap Bridging: gabungkan span dari sumber sama jika terpisah <= 3 kata tak cocok
+        const sortedPos = Array.from(matchedPos).sort((a, b) => a - b);
+        for (let idx = 1; idx < sortedPos.length; idx++) {
+          const prev = sortedPos[idx - 1];
+          const curr = sortedPos[idx];
+          const gap = curr - prev - 1;
+          if (gap >= 1 && gap <= 3) {
+            for (let g = prev + 1; g < curr; g++) {
+              matchedPos.add(g);
+            }
+          }
+        }
+
+        matchesBySource.set(src.id, matchedPos);
+      }
+    }
+
+    preparedWork.push({ para, eligibleTokens, matchesBySource });
+  }
+
+  // Hitung total kata unik per sumber di seluruh dokumen sebelum filter small-match
+  const rawCoverageBySource = new Map<string, number>();
+  const firstParaBySource = new Map<string, number>();
+  for (const work of preparedWork) {
+    for (const [srcId, posSet] of work.matchesBySource.entries()) {
+      rawCoverageBySource.set(
+        srcId,
+        (rawCoverageBySource.get(srcId) ?? 0) + posSet.size
+      );
+      if (!firstParaBySource.has(srcId)) {
+        firstParaBySource.set(srcId, work.para.index);
+      }
+    }
+  }
+
+  const minWordsThreshold = Math.max(0, filters.excludeSmallMatchesWords);
+  const survivingSourceMeta = new Map<
+    string,
+    { src: TurnitinCandidateSource; order: number; rawWords: number }
+  >();
+  for (const { src, order } of indexedSources) {
+    const rawWords = rawCoverageBySource.get(src.id) ?? 0;
+    if (rawWords === 0) continue;
+    if (minWordsThreshold > 0 && rawWords < minWordsThreshold) continue;
+    survivingSourceMeta.set(src.id, { src, order, rawWords });
+  }
+
+  // Penugasan pemenang per kata (sumber cakupan tertinggi) untuk mencegah double counting
+  const assignedWordsBySource = new Map<string, number>();
+  const paragraphWinners: Array<Array<string | null>> = [];
+
+  for (const work of preparedWork) {
+    const winners: Array<string | null> = new Array(
+      work.eligibleTokens.length
+    ).fill(null);
+
+    if (work.matchesBySource.size > 0 && survivingSourceMeta.size > 0) {
+      for (let tIdx = 0; tIdx < work.eligibleTokens.length; tIdx++) {
+        let bestSrcId: string | null = null;
+        let bestScore = -1;
+        let bestOrder = Number.MAX_SAFE_INTEGER;
+
+        for (const [srcId, posSet] of work.matchesBySource.entries()) {
+          if (!posSet.has(tIdx)) continue;
+          const meta = survivingSourceMeta.get(srcId);
+          if (!meta) continue;
+          if (
+            meta.rawWords > bestScore ||
+            (meta.rawWords === bestScore && meta.order < bestOrder)
+          ) {
+            bestSrcId = srcId;
+            bestScore = meta.rawWords;
+            bestOrder = meta.order;
+          }
+        }
+
+        if (bestSrcId) {
+          winners[tIdx] = bestSrcId;
+          assignedWordsBySource.set(
+            bestSrcId,
+            (assignedWordsBySource.get(bestSrcId) ?? 0) + 1
+          );
+        }
+      }
+    }
+
+    paragraphWinners.push(winners);
+  }
+
+  // Rank surviving sources after winner assignment & drop sources < minWordsThreshold after dedup
+  const rankedList = Array.from(assignedWordsBySource.entries())
+    .map(([srcId, matchedWords]) => ({
+      meta: survivingSourceMeta.get(srcId)!,
+      matchedWords,
+    }))
+    .filter(
+      (item) =>
+        item.matchedWords > 0 &&
+        (minWordsThreshold === 0 || item.matchedWords >= minWordsThreshold)
+    )
+    .sort(
+      (a, b) =>
+        b.matchedWords - a.matchedWords || a.meta.order - b.meta.order
+    );
+
+  const sourceNumberMap = new Map<string, number>();
+  const topSources: TurnitinRankedSource[] = rankedList.map((item, idx) => {
+    const sourceNumber = idx + 1;
+    sourceNumberMap.set(item.meta.src.id, sourceNumber);
+    const pct =
+      totalEligibleWords > 0
+        ? Math.max(1, Math.round((item.matchedWords / totalEligibleWords) * 100))
+        : 0;
+    return {
+      id: item.meta.src.id,
+      sourceNumber,
+      title: item.meta.src.title,
+      ...(item.meta.src.url ? { url: item.meta.src.url } : {}),
+      ...(item.meta.src.year ? { year: item.meta.src.year } : {}),
+      sourceType: item.meta.src.sourceType,
+      matchedWords: item.matchedWords,
+      percent: Math.min(100, pct),
+      firstParagraphIndex: firstParaBySource.get(item.meta.src.id) ?? 0,
+    };
+  });
+
+  // Build paragraph highlight spans
+  let totalMatchedUniqueWords = 0;
+  let webWords = 0;
+  let academicWords = 0;
+  let localWords = 0;
+  let internalWords = 0;
+
+  const paragraphResults: TurnitinParagraphMatchResult[] = preparedWork.map(
+    (work, workIdx) => {
+      const winners = paragraphWinners[workIdx];
+      const spans: TurnitinHighlightSpan[] = [];
+      let paraMatchedCount = 0;
+
+      let runSrcId: string | null = null;
+      let runStartIdx = -1;
+      let runEndIdx = -1;
+      let runWords = 0;
+
+      const flushRun = () => {
+        if (runSrcId && runStartIdx >= 0 && runEndIdx >= runStartIdx) {
+          const srcNum = sourceNumberMap.get(runSrcId);
+          const meta = survivingSourceMeta.get(runSrcId);
+          if (srcNum !== undefined && meta) {
+            spans.push({
+              start: work.eligibleTokens[runStartIdx].start,
+              end: work.eligibleTokens[runEndIdx].end,
+              sourceId: runSrcId,
+              sourceNumber: srcNum,
+              sourceType: meta.src.sourceType,
+              wordCount: runWords,
+            });
+          }
+        }
+        runSrcId = null;
+        runStartIdx = -1;
+        runEndIdx = -1;
+        runWords = 0;
+      };
+
+      for (let tIdx = 0; tIdx < winners.length; tIdx++) {
+        const wSrc = winners[tIdx];
+        if (!wSrc || !sourceNumberMap.has(wSrc)) {
+          flushRun();
+          continue;
+        }
+
+        paraMatchedCount += 1;
+        totalMatchedUniqueWords += 1;
+        const stype = survivingSourceMeta.get(wSrc)?.src.sourceType;
+        if (stype === "web") webWords += 1;
+        else if (stype === "academic") academicWords += 1;
+        else if (stype === "local-doc") localWords += 1;
+        else if (stype === "internal") internalWords += 1;
+
+        if (wSrc === runSrcId) {
+          runEndIdx = tIdx;
+          runWords += 1;
+        } else {
+          flushRun();
+          runSrcId = wSrc;
+          runStartIdx = tIdx;
+          runEndIdx = tIdx;
+          runWords = 1;
+        }
+      }
+      flushRun();
+
+      return {
+        paragraphIndex: work.para.index,
+        surgicalParagraphIndex: work.para.surgicalParagraphIndex,
+        sectionType: work.para.sectionType,
+        editable: work.para.editable,
+        text: work.para.text,
+        matchedWords: paraMatchedCount,
+        totalWords: work.eligibleTokens.length,
+        spans,
+      };
+    }
+  );
+
+  const pctOfEligible = (n: number) =>
+    totalEligibleWords > 0
+      ? Math.min(100, Math.round((n / totalEligibleWords) * 100))
+      : 0;
+
+  return {
+    similarityIndex: pctOfEligible(totalMatchedUniqueWords),
+    totalEligibleWords,
+    totalMatchedUniqueWords,
+    internetPercent: pctOfEligible(webWords),
+    academicPercent: pctOfEligible(academicWords),
+    localPercent: pctOfEligible(localWords),
+    internalPercent: pctOfEligible(internalWords),
+    bibliographyWordSharePercent:
+      allScannedWords > 0
+        ? Math.min(100, Math.round((bibliographyWords / allScannedWords) * 100))
+        : 0,
+    topSources,
+    paragraphs: paragraphResults,
+    boilerplateFlags: boilerplateFlags.slice(0, 10),
+  };
+}
+
+// ============================================================================
+// OVERLAPPING SLIDING-WINDOW STYLOMETRY & AI PARAPHRASE FOOTPRINT DETECTOR
+// ============================================================================
+
+export interface OverlappingProseWindow {
+  windowId: number;
+  paragraphIndexes: number[];
+  wordCount: number;
+  text: string;
+}
+
+export interface OverlappingWindowResult {
+  windows: OverlappingProseWindow[];
+  totalProseWords: number;
+  belowMinimumWordCount: boolean;
+}
+
+/**
+ * Membagi prosa laporan menjadi sliding windows tumpang tindih (~180 kata per window,
+ * langkah ~110 kata), mengabaikan Daftar Pustaka & Frontmatter persis seperti Turnitin AI.
+ */
+export function buildOverlappingProseWindows(
+  paragraphs: Array<AnalysisParagraphInput | ScannableParagraphInput>,
+  targetWords = 180,
+  strideWords = 110
+): OverlappingWindowResult {
+  const prose = paragraphs
+    .map((p) => ({
+      index: p.index,
+      sectionType:
+        "sectionType" in p ? p.sectionType : ("body" as ScannableSectionType),
+      text: normalizeClean(p.text),
+      wc: tokenizeWords(p.text).length,
+    }))
+    .filter(
+      (p) =>
+        p.wc > 0 &&
+        p.sectionType !== "bibliography" &&
+        p.sectionType !== "frontmatter"
+    );
+
+  const totalProseWords = prose.reduce((sum, p) => sum + p.wc, 0);
+  const belowMinimumWordCount = totalProseWords < 300;
+  if (prose.length === 0) {
+    return { windows: [], totalProseWords: 0, belowMinimumWordCount: true };
+  }
+
+  const windows: OverlappingProseWindow[] = [];
+  let startPtr = 0;
+  let seq = 1;
+
+  while (startPtr < prose.length) {
+    let accWords = 0;
+    let endPtr = startPtr;
+    const pickedIndexes: number[] = [];
+    const pickedTexts: string[] = [];
+
+    while (endPtr < prose.length && (accWords < targetWords || pickedIndexes.length === 0)) {
+      accWords += prose[endPtr].wc;
+      pickedIndexes.push(prose[endPtr].index);
+      pickedTexts.push(prose[endPtr].text);
+      endPtr++;
+    }
+
+    windows.push({
+      windowId: seq++,
+      paragraphIndexes: pickedIndexes,
+      wordCount: accWords,
+      text: pickedTexts.join("\n\n"),
+    });
+
+    if (endPtr >= prose.length) break;
+
+    // Advance pointer by strideWords (minimal 1 paragraf agar selalu maju)
+    let steppedWords = 0;
+    let nextStart = startPtr;
+    while (nextStart < prose.length && steppedWords < strideWords) {
+      steppedWords += prose[nextStart].wc;
+      nextStart++;
+    }
+    startPtr = Math.max(startPtr + 1, nextStart);
+  }
+
+  return { windows, totalProseWords, belowMinimumWordCount };
+}
+
+const DISCOURSE_CONNECTORS: Array<{ label: string; re: RegExp }> = [
+  { label: "Selain itu", re: /(?:^|[.!?]\s+)Selain\s+itu\s*,/g },
+  { label: "Lebih lanjut", re: /(?:^|[.!?]\s+)Lebih\s+lanjut\s*,/g },
+  { label: "Di sisi lain", re: /(?:^|[.!?]\s+)Di\s+sisi\s+lain\s*,/g },
+  { label: "Oleh karena itu", re: /(?:^|[.!?]\s+)Oleh\s+karena\s+itu\s*,/g },
+  { label: "Dengan demikian", re: /(?:^|[.!?]\s+)Dengan\s+demikian\s*,/g },
+  { label: "Secara keseluruhan", re: /(?:^|[.!?]\s+)Secara\s+keseluruhan\s*,/g },
+  { label: "Hal ini menunjukkan bahwa", re: /\bHal\s+ini\s+menunjukkan\s+bahwa\b/gi },
+  { label: "Dalam konteks ini", re: /(?:^|[.!?]\s+)Dalam\s+konteks\s+ini\s*,/g },
+  { label: "Furthermore / Moreover", re: /(?:^|[.!?]\s+)(?:Furthermore|Moreover|Additionally|Consequently)\s*,/g },
+];
+
+const AI_PARAPHRASE_FOOTPRINTS: Array<{ label: string; re: RegExp }> = [
+  {
+    label: "memanfaatkan ... guna merealisasikan/mengoptimalkan",
+    re: /\bmemanfaatkan\b[^.!?]{1,50}\bguna\s+(?:merealisasikan|mengoptimalkan|mencapai|menunjang)\b/gi,
+  },
+  { label: "kendati demikian", re: /\bkendati\s+demikian\b/gi },
+  {
+    label: "bertransformasi secara signifikan",
+    re: /\bbertransformasi\s+secara\s+(?:signifikan|masif|fundamental|drastis)\b/gi,
+  },
+  {
+    label: "mengimplementasikan mekanisme",
+    re: /\bmengimplementasikan\s+(?:mekanisme|paradigma|skema)\b/gi,
+  },
+  { label: "mengeksplorasi secara mendalam", re: /\bmengeksplorasi\s+secara\s+mendalam\b/gi },
+  { label: "menyuguhkan wawasan", re: /\bmenyuguhkan\s+wawasan\b/gi },
+  {
+    label: "merangkul teknologi/inovasi",
+    re: /\bmerangkul\s+(?:teknologi|inovasi|pendekatan|solusi)\b/gi,
+  },
+  { label: "mengoptimalisasi", re: /\bmengoptimalisasi\b/gi },
+  { label: "memfasilitasi pencapaian", re: /\bmemfasilitasi\s+(?:pencapaian|terwujudnya)\b/gi },
+  { label: "leverage ... to facilitate", re: /\bleverage(?:s|d)?\b[^.!?]{1,35}\bto\s+facilitate\b/gi },
+  { label: "utilize ... in order to", re: /\butilize(?:s|d)?\b[^.!?]{1,35}\bin\s+order\s+to\b/gi },
+];
+
+export interface WindowStylometryMetrics {
+  windowId: number;
+  paragraphIndexes: number[];
+  wordCount: number;
+  burstiness: number;
+  avgSentenceLen: number;
+  wordLengthEntropy: number;
+  bigramRepetition: number;
+  connectorDensity: number;
+  paraphraseFootprints: string[];
+  clicheHits: string[];
+  localAiScore: number;
+  localParaphraseScore: number;
+  signals: string[];
+}
+
+export interface TurnitinStylometryReport {
+  windowMetrics: WindowStylometryMetrics[];
+  avgSentenceLen: number;
+  burstiness: number;
+  bigramEntropy: number;
+  connectorDensity: number;
+  ttr: number;
+  clicheHits: string[];
+  paraphraseFootprintHits: string[];
+  localAiPercent: number;
+  localParaphrasePercent: number;
+}
+
+function computeWordLengthEntropy(words: string[]): number {
+  if (words.length === 0) return 0;
+  const counts = new Map<number, number>();
+  for (const w of words) {
+    const lenBucket = Math.min(14, w.length);
+    counts.set(lenBucket, (counts.get(lenBucket) ?? 0) + 1);
+  }
+  let entropy = 0;
+  for (const c of counts.values()) {
+    const p = c / words.length;
+    entropy -= p * Math.log2(p);
+  }
+  return Number(entropy.toFixed(2));
+}
+
+function computeBigramRepetitionRatio(words: string[]): number {
+  if (words.length < 6) return 0;
+  const bigrams: string[] = [];
+  for (let i = 0; i < words.length - 1; i++) {
+    bigrams.push(`${words[i]} ${words[i + 1]}`);
+  }
+  const unique = new Set(bigrams).size;
+  return Number((1 - unique / bigrams.length).toFixed(2));
+}
+
+/**
+ * Mengevaluasi metrik stilometri Turnitin per sliding window (Burstiness, Entropi/Perpleksitas,
+ * kepadatan konektor wacana AI, klise, serta jejak AI Paraphraser/Spinner).
+ */
+export function runTurnitinStylometryWindows(
+  windows: OverlappingProseWindow[]
+): TurnitinStylometryReport {
+  const windowMetrics: WindowStylometryMetrics[] = [];
+  const allWords: string[] = [];
+  const allSentenceLengths: number[] = [];
+  const allCliches = new Set<string>();
+  const allFootprints = new Set<string>();
+  let totalConnectors = 0;
+
+  for (const w of windows) {
+    const words = tokenizeWords(w.text);
+    allWords.push(...words);
+
+    const sentences = w.text
+      .split(/[.!?]+(?:\s+|$)/)
+      .map((s) => s.trim())
+      .filter((s) => tokenizeWords(s).length >= 3);
+    const sLens = sentences.map((s) => tokenizeWords(s).length);
+    allSentenceLengths.push(...sLens);
+
+    const meanLen =
+      sLens.length > 0 ? sLens.reduce((a, b) => a + b, 0) / sLens.length : 0;
+    let burstiness = 0.45;
+    if (sLens.length >= 3 && meanLen > 0) {
+      const variance =
+        sLens.reduce((sum, l) => sum + (l - meanLen) ** 2, 0) / sLens.length;
+      burstiness = Number((Math.sqrt(variance) / meanLen).toFixed(2));
+    }
+
+    const wordLengthEntropy = computeWordLengthEntropy(words);
+    const bigramRepetition = computeBigramRepetitionRatio(words);
+
+    let connectorHits = 0;
+    const connectorLabels: string[] = [];
+    for (const pat of DISCOURSE_CONNECTORS) {
+      pat.re.lastIndex = 0;
+      const matches = w.text.match(pat.re);
+      if (matches && matches.length > 0) {
+        connectorHits += matches.length;
+        connectorLabels.push(pat.label);
+      }
+    }
+    totalConnectors += connectorHits;
+    const connectorDensity =
+      sentences.length > 0
+        ? Number((connectorHits / sentences.length).toFixed(2))
+        : 0;
+
+    const clicheHits: string[] = [];
+    for (const pat of AI_CLICHE_PATTERNS) {
+      pat.re.lastIndex = 0;
+      if (pat.re.test(w.text)) {
+        clicheHits.push(pat.label);
+        allCliches.add(pat.label);
+      }
+    }
+
+    const paraphraseFootprints: string[] = [];
+    for (const pat of AI_PARAPHRASE_FOOTPRINTS) {
+      pat.re.lastIndex = 0;
+      if (pat.re.test(w.text)) {
+        paraphraseFootprints.push(pat.label);
+        allFootprints.add(pat.label);
+      }
+    }
+
+    const passiveVerbs = w.text.match(/\bdi[a-z]{3,}\b/gi) ?? [];
+    const passiveChainHigh =
+      words.length >= 60 && passiveVerbs.length / words.length >= 0.085;
+
+    const signals: string[] = [];
+    let aiScore = clicheHits.length * 22;
+    if (clicheHits.length > 0) {
+      signals.push(`Klise retorika AI (${clicheHits.slice(0, 2).join(", ")})`);
+    }
+    if (sLens.length >= 3 && burstiness < 0.27) {
+      aiScore += Math.round(((0.27 - burstiness) / 0.27) * 34);
+      signals.push(`Burstiness rendah (${burstiness.toFixed(2)})`);
+    }
+    if (connectorDensity >= 0.35 && connectorHits >= 2) {
+      aiScore += 18;
+      signals.push(
+        `Konektor AI berulang (${connectorLabels.slice(0, 2).join(", ")})`
+      );
+    }
+    if (bigramRepetition >= 0.22) {
+      aiScore += 14;
+      signals.push("Prediktabilitas frasa (bigram) tinggi");
+    }
+
+    let paraScore = paraphraseFootprints.length * 30;
+    if (paraphraseFootprints.length > 0) {
+      signals.push(
+        `Jejak spinner/sinonim mekanis (${paraphraseFootprints[0]})`
+      );
+    }
+    if (passiveChainHigh && burstiness < 0.34) {
+      paraScore += 25;
+      signals.push("Rantai kalimat pasif seragam khas parafrase otomatis");
+    }
+    if (wordLengthEntropy > 0 && wordLengthEntropy < 2.65 && burstiness < 0.3) {
+      paraScore += 16;
+    }
+
+    windowMetrics.push({
+      windowId: w.windowId,
+      paragraphIndexes: w.paragraphIndexes,
+      wordCount: w.wordCount,
+      burstiness,
+      avgSentenceLen: Number(meanLen.toFixed(1)),
+      wordLengthEntropy,
+      bigramRepetition,
+      connectorDensity,
+      paraphraseFootprints,
+      clicheHits,
+      localAiScore: Math.min(96, aiScore),
+      localParaphraseScore: Math.min(96, paraScore),
+      signals: signals.slice(0, 4),
+    });
+  }
+
+  const avgSentenceLen =
+    allSentenceLengths.length > 0
+      ? Number(
+          (
+            allSentenceLengths.reduce((a, b) => a + b, 0) /
+            allSentenceLengths.length
+          ).toFixed(1)
+        )
+      : 0;
+  let burstiness = 0;
+  if (allSentenceLengths.length >= 2 && avgSentenceLen > 0) {
+    const variance =
+      allSentenceLengths.reduce(
+        (sum, len) => sum + (len - avgSentenceLen) ** 2,
+        0
+      ) / allSentenceLengths.length;
+    burstiness = Number((Math.sqrt(variance) / avgSentenceLen).toFixed(2));
+  }
+
+  const ttr = Number(computeWindowedTtr(allWords, 100).toFixed(2));
+  const bigramEntropy = computeWordLengthEntropy(allWords);
+  const connectorDensity =
+    allSentenceLengths.length > 0
+      ? Number((totalConnectors / allSentenceLengths.length).toFixed(2))
+      : 0;
+
+  const avgAi =
+    windowMetrics.length > 0
+      ? Math.round(
+          windowMetrics.reduce((s, m) => s + m.localAiScore, 0) /
+            windowMetrics.length
+        )
+      : 0;
+  const avgPara =
+    windowMetrics.length > 0
+      ? Math.round(
+          windowMetrics.reduce((s, m) => s + m.localParaphraseScore, 0) /
+            windowMetrics.length
+        )
+      : 0;
+
+  return {
+    windowMetrics,
+    avgSentenceLen,
+    burstiness,
+    bigramEntropy,
+    connectorDensity,
+    ttr,
+    clicheHits: Array.from(allCliches),
+    paraphraseFootprintHits: Array.from(allFootprints),
+    localAiPercent: Math.min(95, avgAi),
+    localParaphrasePercent: Math.min(95, avgPara),
+  };
+}
+
+/**
+ * Memilih 4–8 kalimat unik lintas Abstrak, Pendahuluan, Metodologi, dan Pembahasan
+ * sebagai kueri pencarian OpenAlex, Crossref, dan Google Search Grounding.
+ */
+export function extractDistinctiveSearchQueries(
+  paragraphs: Array<AnalysisParagraphInput | ScannableParagraphInput>,
+  maxQueries = 6
+): string[] {
+  const candidates = paragraphs
+    .map((p) => ({
+      sectionType: "sectionType" in p ? p.sectionType : "body",
+      text: normalizeClean(p.text),
+    }))
+    .filter(
+      (p) =>
+        p.text.length >= 60 &&
+        p.sectionType !== "bibliography" &&
+        p.sectionType !== "frontmatter"
+    );
+
+  if (candidates.length === 0) return [];
+
+  const chosen: string[] = [];
+  const step = Math.max(1, Math.floor(candidates.length / maxQueries));
+  const seen = new Set<string>();
+
+  // Prioritize abstract first if present
+  const abstractPara = candidates.find((c) => c.sectionType === "abstract");
+  if (abstractPara) {
+    const firstSent =
+      abstractPara.text.split(/(?<=[.!?])\s+/)[0] ?? abstractPara.text;
+    const q = normalizeClean(firstSent).slice(0, 140);
+    if (q.length >= 35) {
+      seen.add(q);
+      chosen.push(q);
+    }
+  }
+
+  for (let i = 0; i < candidates.length && chosen.length < maxQueries; i += step) {
+    const cand = candidates[i];
+    const sentences = cand.text
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => normalizeClean(s))
+      .filter((s) => s.length >= 45);
+    const pick = sentences[0] ?? cand.text.slice(0, 140);
+    const trimmed = pick.slice(0, 140);
+    if (trimmed.length >= 35 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      chosen.push(trimmed);
+    }
+  }
+
+  return chosen.slice(0, maxQueries);
+}
+
+// ============================================================================
+// REAL-TIME PARAPHRASE VERIFICATION & WORD-LEVEL DIFF
+// ============================================================================
+
+export interface WordDiffSegment {
+  type: "unchanged" | "added" | "removed";
+  text: string;
+}
+
+export interface ParaphraseVerificationReport {
+  ngram4OverlapOriginal: number;
+  ngram5OverlapOriginal: number;
+  ngram4OverlapSource: number | null;
+  wordChangeRatio: number;
+  beforeAiScore: number;
+  afterAiScore: number;
+  needsStrongerRewrite: boolean;
+  diffSegments: WordDiffSegment[];
+}
+
+function computeNgramOverlapPercent(baseText: string, testText: string, n: number): number {
+  const baseSet = new Set(buildWordShingles(tokenizeWords(baseText), n));
+  const testShingles = buildWordShingles(tokenizeWords(testText), n);
+  if (baseSet.size === 0 || testShingles.length === 0) return 0;
+  let hits = 0;
+  for (const sh of testShingles) {
+    if (baseSet.has(sh)) hits++;
+  }
+  return Math.min(100, Math.round((hits / testShingles.length) * 100));
+}
+
+function computeWordDiffSegments(
+  originalText: string,
+  rewrittenText: string
+): WordDiffSegment[] {
+  const origWords = originalText.trim().split(/\s+/).filter(Boolean).slice(0, 260);
+  const newWords = rewrittenText.trim().split(/\s+/).filter(Boolean).slice(0, 260);
+  const m = origWords.length;
+  const n = newWords.length;
+  if (m === 0 && n === 0) return [];
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0)
+  );
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (origWords[i].toLowerCase() === newWords[j].toLowerCase()) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const rawSegments: WordDiffSegment[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (origWords[i].toLowerCase() === newWords[j].toLowerCase()) {
+      rawSegments.push({ type: "unchanged", text: newWords[j] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      rawSegments.push({ type: "removed", text: origWords[i] });
+      i++;
+    } else {
+      rawSegments.push({ type: "added", text: newWords[j] });
+      j++;
+    }
+  }
+  while (i < m) {
+    rawSegments.push({ type: "removed", text: origWords[i++] });
+  }
+  while (j < n) {
+    rawSegments.push({ type: "added", text: newWords[j++] });
+  }
+
+  // Coalesce adjacent same-type tokens
+  const coalesced: WordDiffSegment[] = [];
+  for (const seg of rawSegments) {
+    const last = coalesced[coalesced.length - 1];
+    if (last && last.type === seg.type) {
+      last.text += ` ${seg.text}`;
+    } else {
+      coalesced.push({ ...seg });
+    }
+  }
+  return coalesced;
+}
+
+/**
+ * Memverifikasi mutu hasil parafrase secara real-time: mengecek sisa 4-gram/5-gram
+ * terhadap teks asli maupun sumber terdeteksi, rasio perubahan diksi, risiko stilometri AI,
+ * serta menghasilkan segmen word-level diff.
+ */
+export function verifyParaphraseQuality(
+  originalText: string,
+  rewrittenText: string,
+  matchedSourceText?: string | null
+): ParaphraseVerificationReport {
+  const ngram4OverlapOriginal = computeNgramOverlapPercent(
+    originalText,
+    rewrittenText,
+    4
+  );
+  const ngram5OverlapOriginal = computeNgramOverlapPercent(
+    originalText,
+    rewrittenText,
+    5
+  );
+  const ngram4OverlapSource =
+    matchedSourceText && matchedSourceText.trim().length >= 25
+      ? computeNgramOverlapPercent(matchedSourceText, rewrittenText, 4)
+      : null;
+
+  const origSet = new Set(tokenizeWords(originalText));
+  const newSet = new Set(tokenizeWords(rewrittenText));
+  let inter = 0;
+  for (const w of newSet) {
+    if (origSet.has(w)) inter++;
+  }
+  const union = origSet.size + newSet.size - inter;
+  const jaccard = union > 0 ? inter / union : 1;
+  const wordChangeRatio = Math.max(0, Math.min(100, Math.round((1 - jaccard) * 100)));
+
+  const beforeStyl = runTurnitinStylometryWindows([
+    {
+      windowId: 1,
+      paragraphIndexes: [0],
+      wordCount: tokenizeWords(originalText).length,
+      text: originalText,
+    },
+  ]);
+  const afterStyl = runTurnitinStylometryWindows([
+    {
+      windowId: 1,
+      paragraphIndexes: [0],
+      wordCount: tokenizeWords(rewrittenText).length,
+      text: rewrittenText,
+    },
+  ]);
+
+  const beforeAiScore = Math.min(
+    100,
+    Math.max(beforeStyl.localAiPercent, beforeStyl.localParaphrasePercent)
+  );
+  const afterAiScore = Math.min(
+    100,
+    Math.max(afterStyl.localAiPercent, afterStyl.localParaphrasePercent)
+  );
+
+  const needsStrongerRewrite =
+    ngram4OverlapOriginal >= 15 ||
+    (ngram4OverlapSource !== null && ngram4OverlapSource >= 12) ||
+    afterAiScore >= 55;
+
+  return {
+    ngram4OverlapOriginal,
+    ngram5OverlapOriginal,
+    ngram4OverlapSource,
+    wordChangeRatio,
+    beforeAiScore,
+    afterAiScore,
+    needsStrongerRewrite,
+    diffSegments: computeWordDiffSegments(originalText, rewrittenText),
+  };
 }
