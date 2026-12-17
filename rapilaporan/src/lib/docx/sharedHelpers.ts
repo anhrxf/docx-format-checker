@@ -860,6 +860,7 @@ export function getEffectiveRunProps(
   pPrRPr: Element | null = null
 ): { font: string; sizePt: number; color: string; hasThemeMismatch: boolean } {
   const rPr = findDirectChild(r, "rPr");
+  const rStyleVal = (getWAttr(rPr ? findDirectChild(rPr, "rStyle") : null, "val") ?? "").trim();
   const rf = rPr ? findDirectChild(rPr, "rFonts") : null;
   const pRf = pPrRPr ? findDirectChild(pPrRPr, "rFonts") : null;
   const asciiTheme = getWAttr(rf, "asciiTheme") ?? getWAttr(pRf, "asciiTheme");
@@ -868,22 +869,25 @@ export function getEffectiveRunProps(
     getWAttr(rf, "hAnsi") ??
     getWAttr(pRf, "ascii") ??
     getWAttr(pRf, "hAnsi");
+  const charStyleFont = rStyleVal ? resolveStyleProp(styleCtx, rStyleVal, "font") : undefined;
   const styleFont = resolveStyleProp(styleCtx, pStyleVal, "font");
-  const font = explicitFont ?? styleFont ?? styleCtx.defaultFont;
+  const font = explicitFont ?? charStyleFont ?? styleFont ?? styleCtx.defaultFont;
 
   const szAttr =
     getWAttr(rPr ? findDirectChild(rPr, "sz") : null, "val") ??
     getWAttr(pPrRPr ? findDirectChild(pPrRPr, "sz") : null, "val");
   const explicitSize = szAttr && Number(szAttr) > 0 ? Number(szAttr) / 2 : undefined;
+  const charStyleSize = rStyleVal ? resolveStyleProp(styleCtx, rStyleVal, "sizePt") : undefined;
   const styleSize = resolveStyleProp(styleCtx, pStyleVal, "sizePt");
-  const sizePt = explicitSize ?? styleSize ?? styleCtx.defaultSizePt;
+  const sizePt = explicitSize ?? charStyleSize ?? styleSize ?? styleCtx.defaultSizePt;
 
   const colEl = rPr ? findDirectChild(rPr, "color") : null;
   const pColEl = pPrRPr ? findDirectChild(pPrRPr, "color") : null;
   const explicitColor = getWAttr(colEl, "val") ?? getWAttr(pColEl, "val");
   const themeColor = getWAttr(colEl, "themeColor") ?? getWAttr(pColEl, "themeColor");
+  const charStyleColor = rStyleVal ? resolveStyleProp(styleCtx, rStyleVal, "color") : undefined;
   const styleColor = resolveStyleProp(styleCtx, pStyleVal, "color");
-  const color = explicitColor ?? styleColor ?? "000000";
+  const color = explicitColor ?? charStyleColor ?? styleColor ?? "000000";
 
   return {
     font,

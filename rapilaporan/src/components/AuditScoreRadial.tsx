@@ -7,6 +7,8 @@ interface AuditScoreRadialProps {
   score: number;
   beforeScore?: number | null;
   size?: number;
+  label?: string;
+  invertScale?: boolean;
 }
 
 const emptySubscribe = () => () => {};
@@ -23,28 +25,42 @@ export function AuditScoreRadial({
   score,
   beforeScore,
   size = 92,
+  label = "Skor",
+  invertScale = false,
 }: AuditScoreRadialProps) {
   const isClient = useIsClient();
   const clamped = Math.max(0, Math.min(100, Math.round(score)));
 
+  const tone: "pass" | "warn" | "danger" = invertScale
+    ? clamped <= 20
+      ? "pass"
+      : clamped < 60
+        ? "warn"
+        : "danger"
+    : clamped >= 85
+      ? "pass"
+      : clamped >= 60
+        ? "warn"
+        : "danger";
+
   const palette =
-    clamped >= 85
+    tone === "pass"
       ? {
           arc: "#059669",
           surfaceClass: "border-emerald-200/80 bg-emerald-50/60",
           textClass: "text-emerald-800",
         }
-      : clamped >= 60
-      ? {
-          arc: "#d97706",
-          surfaceClass: "border-amber-200/80 bg-amber-50/60",
-          textClass: "text-amber-800",
-        }
-      : {
-          arc: "#e11d48",
-          surfaceClass: "border-rose-200/80 bg-rose-50/60",
-          textClass: "text-rose-800",
-        };
+      : tone === "warn"
+        ? {
+            arc: "#d97706",
+            surfaceClass: "border-amber-200/80 bg-amber-50/60",
+            textClass: "text-amber-800",
+          }
+        : {
+            arc: "#e11d48",
+            surfaceClass: "border-rose-200/80 bg-rose-50/60",
+            textClass: "text-rose-800",
+          };
 
   const delta =
     typeof beforeScore === "number" && clamped > Math.round(beforeScore)
@@ -58,7 +74,7 @@ export function AuditScoreRadial({
       <div
         className="relative flex items-center justify-center"
         style={{ width: size, height: size }}
-        aria-label={`Skor format ${clamped} persen`}
+        aria-label={`${label} ${clamped} persen`}
       >
         {isClient ? (
           <RadialBarChart
@@ -69,7 +85,7 @@ export function AuditScoreRadial({
             innerRadius="74%"
             outerRadius="96%"
             barSize={8}
-            data={[{ name: "Skor", value: clamped, fill: palette.arc }]}
+            data={[{ name: label, value: clamped, fill: palette.arc }]}
             startAngle={90}
             endAngle={-270}
           >
@@ -99,7 +115,7 @@ export function AuditScoreRadial({
             {clamped}%
           </span>
           <span className="mt-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Skor
+            {label}
           </span>
         </div>
       </div>

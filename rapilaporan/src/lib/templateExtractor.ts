@@ -1291,9 +1291,7 @@ export async function extractRuleFromTemplate(
     if (txtUpper) h1UpperVotes++;
     const styleBold = resolveStyleProp(styleCtx, blk.pStyleVal, "bold") === true;
     if (isParagraphBold(blk.el, styleBold)) h1BoldVotes++;
-    if (metrics.dominantColor) {
-      h1ColorVotes.push({ value: metrics.dominantColor, weight: 1 });
-    }
+    h1ColorVotes.push({ value: metrics.dominantColor ?? "000000", weight: 1 });
     if (i > 0) {
       h1BreakEligible++;
       let hasBreakBefore = pProps.pageBreakBefore || blk.precededBySectionBreak;
@@ -1340,7 +1338,9 @@ export async function extractRuleFromTemplate(
 
   const h1ColorMode = weightedMode(h1ColorVotes);
   const h1Color =
-    h1ColorMode.value && h1ColorMode.totalWeight >= Math.max(1, Math.floor(h1Count * 0.5))
+    h1ColorMode.value &&
+    h1ColorMode.value !== "000000" &&
+    h1ColorMode.topShare >= 0.6
       ? h1ColorMode.value
       : undefined;
 

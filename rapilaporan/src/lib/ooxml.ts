@@ -363,6 +363,19 @@ export function hasPartialInlineItalic(p: Element): boolean {
   return false;
 }
 
+const VISUAL_OVERRIDE_RSTYLE_RE =
+  /^(?:heading\s*\d*(?:\s*char)?|judul\s*\d*(?:\s*char)?|title(?:\s*char)?|subtitle(?:\s*char)?|toc\s*heading(?:\s*char)?|strong|emphasis|intense.*|subtle.*|book\s*title|quote(?:\s*char)?|default\s*paragraph\s*font)$/i;
+
+export function stripVisualRunStyle(rPr: Element | null): void {
+  if (!rPr) return;
+  for (const rs of findDirectChildren(rPr, "rStyle")) {
+    const val = (getWAttr(rs, "val") ?? "").trim();
+    if (val && VISUAL_OVERRIDE_RSTYLE_RE.test(val) && rs.parentNode === rPr) {
+      rPr.removeChild(rs);
+    }
+  }
+}
+
 export function clearRunStyleOverrides(
   p: Element,
   options?: { preserveExplicitItalic?: boolean }
@@ -395,6 +408,7 @@ export function clearRunStyleOverrides(
     }
   }
   for (const { rPr, keepItalic } of targets) {
+    stripVisualRunStyle(rPr);
     const props = keepItalic
       ? basePropsToClear
       : [...basePropsToClear, "i", "iCs"];
@@ -1040,6 +1054,81 @@ export function clearThemeColorAttrs(colorEl: Element): void {
   removeWAttr(colorEl, "themeShade");
 }
 
+function applyRPrFormatting(
+  doc: Document,
+  rPr: Element,
+  isLink: boolean,
+  opts: {
+    font: string;
+    sizeHalfPt?: number;
+    color?: string;
+    bold?: boolean;
+    italic?: boolean;
+    caps?: boolean;
+  }
+): void {
+  if (!isLink) {
+    stripVisualRunStyle(rPr);
+  }
+
+  const rFonts = getOrCreateOrderedChild(doc, rPr, "rFonts", RPR_SEQUENCE);
+  clearThemeFontAttrs(rFonts);
+  setWAttr(rFonts, "ascii", opts.font);
+  setWAttr(rFonts, "hAnsi", opts.font);
+  setWAttr(rFonts, "cs", opts.font);
+  setWAttr(rFonts, "eastAsia", opts.font);
+
+  if (opts.sizeHalfPt !== undefined) {
+    const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
+    setWAttr(sz, "val", String(opts.sizeHalfPt));
+    const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
+    setWAttr(szCs, "val", String(opts.sizeHalfPt));
+  }
+
+  if (opts.color !== undefined && !isLink) {
+    const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
+    clearThemeColorAttrs(color);
+    setWAttr(color, "val", opts.color);
+  }
+
+  if (!isLink) {
+    if (opts.bold === true) {
+      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+      removeWAttr(b, "val");
+      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+      removeWAttr(bCs, "val");
+    } else if (opts.bold === false) {
+      const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
+      setWAttr(b, "val", "0");
+      const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
+      setWAttr(bCs, "val", "0");
+    }
+
+    if (opts.italic === true) {
+      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+      removeWAttr(it, "val");
+      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+      removeWAttr(itCs, "val");
+    } else if (opts.italic === false) {
+      const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
+      setWAttr(it, "val", "0");
+      const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
+      setWAttr(itCs, "val", "0");
+    }
+
+    if (opts.caps === true) {
+      const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
+      removeWAttr(caps, "val");
+    } else if (opts.caps === false) {
+      removeDirectChildren(rPr, "caps");
+    }
+  }
+
+  removeDirectChildren(rPr, "highlight");
+  removeDirectChildren(rPr, "shd");
+  sortChildrenBySequence(rPr, RPR_SEQUENCE);
+}
+
 export function applyRunFormatting(
   doc: Document,
   p: Element,
@@ -1052,6 +1141,12 @@ export function applyRunFormatting(
     caps?: boolean;
   }
 ): void {
+  const pPr = findDirectChild(p, "pPr");
+  const pPrRPr = pPr ? findDirectChild(pPr, "rPr") : null;
+  if (pPrRPr) {
+    applyRPrFormatting(doc, pPrRPr, false, opts);
+  }
+
   const runs = getParagraphVisibleRuns(p);
   for (const r of runs) {
     const existingRPr = findDirectChild(r, "rPr");
@@ -1061,62 +1156,7 @@ export function applyRunFormatting(
 
     const isLink = isHyperlinkRun(r);
     const rPr = getOrCreateFirstChild(doc, r, "rPr");
-
-    const rFonts = getOrCreateOrderedChild(doc, rPr, "rFonts", RPR_SEQUENCE);
-    clearThemeFontAttrs(rFonts);
-    setWAttr(rFonts, "ascii", opts.font);
-    setWAttr(rFonts, "hAnsi", opts.font);
-    setWAttr(rFonts, "cs", opts.font);
-    setWAttr(rFonts, "eastAsia", opts.font);
-
-    if (opts.sizeHalfPt !== undefined) {
-      const sz = getOrCreateOrderedChild(doc, rPr, "sz", RPR_SEQUENCE);
-      setWAttr(sz, "val", String(opts.sizeHalfPt));
-      const szCs = getOrCreateOrderedChild(doc, rPr, "szCs", RPR_SEQUENCE);
-      setWAttr(szCs, "val", String(opts.sizeHalfPt));
-    }
-
-    if (opts.color !== undefined && !isLink) {
-      const color = getOrCreateOrderedChild(doc, rPr, "color", RPR_SEQUENCE);
-      clearThemeColorAttrs(color);
-      setWAttr(color, "val", opts.color);
-    }
-
-    if (!isLink) {
-      if (opts.bold === true) {
-        const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-        removeWAttr(b, "val");
-        const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-        removeWAttr(bCs, "val");
-      } else if (opts.bold === false) {
-        const b = getOrCreateOrderedChild(doc, rPr, "b", RPR_SEQUENCE);
-        setWAttr(b, "val", "0");
-        const bCs = getOrCreateOrderedChild(doc, rPr, "bCs", RPR_SEQUENCE);
-        setWAttr(bCs, "val", "0");
-      }
-
-      if (opts.italic === true) {
-        const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-        removeWAttr(it, "val");
-        const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-        removeWAttr(itCs, "val");
-      } else if (opts.italic === false) {
-        const it = getOrCreateOrderedChild(doc, rPr, "i", RPR_SEQUENCE);
-        setWAttr(it, "val", "0");
-        const itCs = getOrCreateOrderedChild(doc, rPr, "iCs", RPR_SEQUENCE);
-        setWAttr(itCs, "val", "0");
-      }
-
-      if (opts.caps === true) {
-        const caps = getOrCreateOrderedChild(doc, rPr, "caps", RPR_SEQUENCE);
-        removeWAttr(caps, "val");
-      } else if (opts.caps === false) {
-        removeDirectChildren(rPr, "caps");
-      }
-    }
-
-    removeDirectChildren(rPr, "highlight");
-    removeDirectChildren(rPr, "shd");
+    applyRPrFormatting(doc, rPr, isLink, opts);
   }
 }
 

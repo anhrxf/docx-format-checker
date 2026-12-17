@@ -35,6 +35,7 @@ import {
   normalizeHeaderFooterXml,
   normalizeNumberingXml,
   syncStylesXml,
+  syncThemeFontsXml,
   verifyAndHealDocxXml,
 } from "./docx/stylesAndSettings";
 import {
@@ -294,13 +295,15 @@ export async function autoFixDocx(
     }
     syncStylesXml(stylesDoc, rule, autoCorrect, headingStylesWithNumPr);
 
-    if (autoCorrect && numberingDoc) {
-      normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds);
+    if (numberingDoc) {
+      normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds, {
+        headingsOnly: !autoCorrect,
+      });
       zip.file("word/numbering.xml", serializer.serializeToString(numberingDoc), {
         createFolders: false,
       });
     }
-  } else if (autoCorrect && numberingDoc) {
+  } else if (numberingDoc) {
     const protectedHeadingNumIds = new Set<string>();
     for (const blk of blocks) {
       if (
@@ -315,8 +318,17 @@ export async function autoFixDocx(
         if (blkNumInfo) protectedHeadingNumIds.add(blkNumInfo.numId);
       }
     }
-    normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds);
+    normalizeNumberingXml(numberingDoc, rule, protectedHeadingNumIds, {
+      headingsOnly: !autoCorrect,
+    });
     zip.file("word/numbering.xml", serializer.serializeToString(numberingDoc), {
+      createFolders: false,
+    });
+  }
+
+  if (autoCorrect && themeDoc) {
+    syncThemeFontsXml(themeDoc, font);
+    zip.file("word/theme/theme1.xml", serializer.serializeToString(themeDoc), {
       createFolders: false,
     });
   }

@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { motion } from "motion/react";
-import { Eye, FileCheck2, SlidersHorizontal, Upload } from "lucide-react";
+import { Eye, FileCheck2, SlidersHorizontal, Sparkles, Upload } from "lucide-react";
 
-export type MobileNavSection = "aturan" | "upload" | "audit" | "preview";
+export type MobileNavSection = "aturan" | "upload" | "audit" | "preview" | "studio";
 
 interface MobileBottomNavProps {
   hasReport: boolean;
@@ -23,6 +23,7 @@ const NAV_ITEMS: Array<{
   { id: "upload", label: "Upload", Icon: Upload },
   { id: "audit", label: "Audit", Icon: FileCheck2 },
   { id: "preview", label: "Preview", Icon: Eye },
+  { id: "studio", label: "AI", Icon: Sparkles },
 ];
 
 export function MobileBottomNav({
@@ -38,7 +39,7 @@ export function MobileBottomNav({
   useEffect(() => {
     if (hidden || typeof IntersectionObserver === "undefined") return;
     const ratios = new Map<MobileNavSection, number>();
-    const ids: MobileNavSection[] = ["aturan", "upload", "audit", "preview"];
+    const ids: MobileNavSection[] = ["aturan", "upload", "audit", "preview", "studio"];
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -93,7 +94,7 @@ export function MobileBottomNav({
       aria-label="Navigasi cepat mobile"
       className="fixed inset-x-3 bottom-3 z-40 pb-[env(safe-area-inset-bottom)] md:hidden"
     >
-      <div className="grid grid-cols-4 gap-1 rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-lg backdrop-blur-md">
+      <div className="grid grid-cols-5 gap-1 rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-lg backdrop-blur-md">
         {NAV_ITEMS.map(({ id, label, Icon }) => {
           const disabled =
             (id === "audit" && !hasReport) || (id === "preview" && !hasPreview);

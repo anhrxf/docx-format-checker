@@ -8,7 +8,10 @@ import {
   Eye,
   FileCheck2,
   Maximize2,
+  MessageSquare,
+  ScanSearch,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   ToggleLeft,
@@ -27,7 +30,10 @@ export type CommandPaletteIcon =
   | "maximize"
   | "download"
   | "toggle"
-  | "preset";
+  | "preset"
+  | "shield"
+  | "scan"
+  | "chat";
 
 export interface CommandPaletteItem {
   id: string;
@@ -73,6 +79,12 @@ function renderCommandIcon(icon: CommandPaletteIcon, active: boolean) {
       return <ToggleLeft className={cls} aria-hidden="true" />;
     case "preset":
       return <BookmarkCheck className={cls} aria-hidden="true" />;
+    case "shield":
+      return <ShieldAlert className={cls} aria-hidden="true" />;
+    case "scan":
+      return <ScanSearch className={cls} aria-hidden="true" />;
+    case "chat":
+      return <MessageSquare className={cls} aria-hidden="true" />;
   }
 }
 

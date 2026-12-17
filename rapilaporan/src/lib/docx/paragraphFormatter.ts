@@ -298,40 +298,48 @@ export function formatParagraphBlocksPass(
           blk.role === "h1" &&
           !blk.pStyleVal &&
           isAllCapsInstitutionOrTitle(blk.text.trim(), blk.hasSoftBreak);
-        if (el.localName === "p" && blk.role !== "toc-heading" && !isUnstyledInstitutionH1) {
+        const isTocHeading = blk.role === "toc-heading";
+        if (el.localName === "p" && isUnstyledInstitutionH1) {
+          applyRunFormatting(doc, el, {
+            font,
+            color: "000000",
+          });
+        } else if (el.localName === "p") {
           const pPr = getOrCreateFirstChild(doc, el, "pPr");
-          if (
-            (blk.role === "h1" || blk.role === "h2" || blk.role === "h3") &&
-            !findDirectChild(pPr, "pStyle") &&
-            !blk.pStyleVal
-          ) {
-            const targetStyle =
+          if (!isTocHeading) {
+            if (
+              (blk.role === "h1" || blk.role === "h2" || blk.role === "h3") &&
+              !findDirectChild(pPr, "pStyle") &&
+              !blk.pStyleVal
+            ) {
+              const targetStyle =
+                blk.role === "h1"
+                  ? "Heading1"
+                  : blk.role === "h2"
+                    ? "Heading2"
+                    : "Heading3";
+              const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
+              setWAttr(ps, "val", targetStyle);
+            }
+            const allowFrontCenter =
+              blk.role === "h1" &&
+              !BIB_HEADING_RE.test(blk.text.trim()) &&
+              !/^LAMPIRAN\b/i.test(blk.text.trim()) &&
+              FRONT_MATTER_HEADING_RE.test(blk.text.trim()) &&
+              rule.hasCoverPage !== false &&
+              Boolean(rule.pageNumbering?.frontMatterRoman);
+            setAlignment(
+              doc,
+              pPr,
               blk.role === "h1"
-                ? "Heading1"
-                : blk.role === "h2"
-                  ? "Heading2"
-                  : "Heading3";
-            const ps = getOrCreateOrderedChild(doc, pPr, "pStyle", PPR_SEQUENCE);
-            setWAttr(ps, "val", targetStyle);
-          }
-          const allowFrontCenter =
-            blk.role === "h1" &&
-            !BIB_HEADING_RE.test(blk.text.trim()) &&
-            !/^LAMPIRAN\b/i.test(blk.text.trim()) &&
-            FRONT_MATTER_HEADING_RE.test(blk.text.trim()) &&
-            rule.hasCoverPage !== false &&
-            Boolean(rule.pageNumbering?.frontMatterRoman);
-          setAlignment(
-            doc,
-            pPr,
-            blk.role === "h1"
-              ? rule.headings.h1Center || allowFrontCenter
-                ? "center"
+                ? rule.headings.h1Center || allowFrontCenter
+                  ? "center"
+                  : "left"
                 : "left"
-              : "left"
-          );
+            );
+          }
           const headingSize =
-            blk.role === "h1"
+            blk.role === "h1" || isTocHeading
               ? h1HalfPt
               : blk.role === "h2"
                 ? h2HalfPt
@@ -346,11 +354,17 @@ export function formatParagraphBlocksPass(
               : hasPartialInlineItalic(el)
                 ? undefined
                 : false;
+          const strictHeadingBold =
+            blk.role === "h1" || isTocHeading
+              ? rule.headings.h1Bold !== false
+              : blk.role === "h4" && !isApaCap && rule.headings.indentSubheadings
+                ? false
+                : true;
           applyRunFormatting(doc, el, {
             font,
             ...(headingSize !== undefined ? { sizeHalfPt: headingSize } : {}),
-            color: "000000",
-            bold: blk.role === "h1" ? rule.headings.h1Bold !== false : true,
+            color: blk.role === "h1" || isTocHeading ? h1Color : "000000",
+            bold: strictHeadingBold,
             ...(strictHeadingItalic !== undefined ? { italic: strictHeadingItalic } : {}),
           });
         }
@@ -365,6 +379,18 @@ export function formatParagraphBlocksPass(
             : headingIndent.visualLeftTwip;
         }
         fixPrevWasHeading = blk.role !== "toc-heading";
+      } else if (blk.role === "abstract-heading" || blk.role === "paper-header") {
+        if (el.localName === "p") {
+          applyRunFormatting(doc, el, {
+            font,
+            color:
+              blk.role === "paper-header" && rule.headings.h1Color && blk.index === 0
+                ? rule.headings.h1Color
+                : "000000",
+            ...(blk.role === "abstract-heading" ? { bold: true } : {}),
+          });
+        }
+        fixPrevWasHeading = false;
       } else if (
         (blk.role === "list" && !strictProtectedListZone) ||
         blk.role === "caption" ||
@@ -1277,16 +1303,15 @@ export function formatParagraphBlocksPass(
       const preserveH1Italics = !isApaCap && hasPartialInlineItalic(el);
       if (stylesDoc) {
         clearRunStyleOverrides(el, { preserveExplicitItalic: preserveH1Italics });
-      } else {
-        applyRunFormatting(doc, el, {
-          font,
-          sizeHalfPt: h1HalfPt,
-          color: h1Color,
-          bold: h1Bold,
-          ...(preserveH1Italics ? {} : { italic: false }),
-          caps: Boolean(rule.headings.h1Uppercase),
-        });
       }
+      applyRunFormatting(doc, el, {
+        font,
+        sizeHalfPt: h1HalfPt,
+        color: h1Color,
+        bold: h1Bold,
+        ...(preserveH1Italics ? {} : { italic: false }),
+        caps: Boolean(rule.headings.h1Uppercase),
+      });
 
       prevWasBabOnly = canMergeSplitBab ? false : BAB_ONLY_RE.test(txt);
       fixPrevWasHeading = true;
@@ -1458,16 +1483,15 @@ export function formatParagraphBlocksPass(
       const preserveSubItalics = !isItalic && hasPartialInlineItalic(el);
       if (stylesDoc) {
         clearRunStyleOverrides(el, { preserveExplicitItalic: preserveSubItalics });
-      } else {
-        applyRunFormatting(doc, el, {
-          font,
-          sizeHalfPt: headingSize,
-          color: "000000",
-          bold: isBold,
-          ...(preserveSubItalics ? {} : { italic: isItalic }),
-          caps: false,
-        });
       }
+      applyRunFormatting(doc, el, {
+        font,
+        sizeHalfPt: headingSize,
+        color: "000000",
+        bold: isBold,
+        ...(preserveSubItalics ? {} : { italic: isItalic }),
+        caps: false,
+      });
       fixPrevWasHeading = true;
       continue;
     }

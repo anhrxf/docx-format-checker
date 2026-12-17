@@ -46,6 +46,7 @@ import {
   inspectEditableParagraphs,
   renumberCaptions,
   sortBibliographyAlphabetically,
+  type EditableParagraphMeta,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
 import {
@@ -77,6 +78,12 @@ import {
   CommandPalette,
   type CommandPaletteItem,
 } from "@/components/CommandPalette";
+import {
+  WritingToolsPanel,
+  type ParaphraseDraftRequest,
+  type StudioTab,
+} from "@/components/WritingToolsPanel";
+import { ReportChatbotDrawer } from "@/components/ReportChatbotDrawer";
 
 type ResultTab = "audit" | "preview";
 
@@ -150,6 +157,11 @@ export default function HomePage() {
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackCopied, setFeedbackCopied] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [editableParagraphs, setEditableParagraphs] = useState<EditableParagraphMeta[]>([]);
+  const [studioTab, setStudioTab] = useState<StudioTab>("paraphrase");
+  const [paraphraseDraft, setParaphraseDraft] = useState<ParaphraseDraftRequest | null>(null);
+  const [studioApplyingEdit, setStudioApplyingEdit] = useState(false);
+  const [chatbotOpen, setChatbotOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -216,6 +228,28 @@ export default function HomePage() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [previewFullscreen, feedbackOpen]);
+
+  const activeDocBlob = fixedBlob ?? file;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeDocBlob) return;
+    void (async () => {
+      try {
+        const metas = await inspectEditableParagraphs(activeDocBlob);
+        if (!cancelled) {
+          setEditableParagraphs(metas);
+        }
+      } catch {
+        if (!cancelled) {
+          setEditableParagraphs([]);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocBlob]);
 
   const clearFixedPreview = () => {
     lastAiAnalysisRef.current = undefined;
@@ -989,6 +1023,8 @@ export default function HomePage() {
     setCitationAudit(null);
     setCaptionAudit(null);
     setStaticTocSections([]);
+    setEditableParagraphs([]);
+    setParaphraseDraft(null);
     setTocFieldNotice(null);
     setCaptionRenumberNotice(null);
     setFeedbackOpen(false);
@@ -1084,6 +1120,50 @@ export default function HomePage() {
   };
 
   const hasPreviewContent = Boolean(fixedBlob ?? file);
+  const activeEditableParagraphs = activeDocBlob ? editableParagraphs : [];
+  const activeAuditReport = afterReport ?? report;
+  const auditSummaryText = activeAuditReport
+    ? [
+        `Aturan: ${rule.name} (${activeRuleModeLabel}).`,
+        `Skor format: ${activeAuditReport.score}% (${activeAuditReport.passedChecks}/${activeAuditReport.totalChecks} kriteria).`,
+        `Statistik: ${activeAuditReport.stats.paragraphCount} paragraf, ${activeAuditReport.stats.sectionCount} section, ${activeAuditReport.stats.detectedPaper}.`,
+        placeholders.length > 0 ? `Placeholder terdeteksi: ${placeholders.length}.` : null,
+        citationAudit && citationAudit.missingFromBibliography.length > 0
+          ? `Sitasi belum ada di Daftar Pustaka: ${citationAudit.missingFromBibliography.length}.`
+          : null,
+        captionAudit && captionAudit.sequenceIssues.length > 0
+          ? `Masalah urutan caption: ${captionAudit.sequenceIssues.length}.`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : undefined;
+
+  const handleSendToParaphrase = ({
+    paragraphIndex,
+    text,
+  }: {
+    paragraphIndex: number;
+    text: string;
+  }) => {
+    setPreviewFullscreen(false);
+    setStudioTab("paraphrase");
+    setParaphraseDraft({
+      paragraphIndex,
+      text,
+      nonce: Date.now(),
+    });
+    navigateToSection("studio");
+  };
+
+  const handleStudioApplyEdit = async (edit: SurgicalEdit) => {
+    setStudioApplyingEdit(true);
+    try {
+      await handleApplySurgicalEdit(edit);
+    } finally {
+      setStudioApplyingEdit(false);
+    }
+  };
 
   const commandItems: CommandPaletteItem[] = [
     {
@@ -1181,6 +1261,51 @@ export default function HomePage() {
         setRuleSourceTab("template");
         void handleToggleAutoCorrectTemplate(!autoCorrectTemplate);
       },
+    },
+    {
+      id: "act-open-paraphrase",
+      group: "Aksi Cepat",
+      label: "Buka Parafrase Akademik",
+      subtitle: "Tulis ulang paragraf secara ilmiah & terapkan ke .docx",
+      keywords: "parafrase rewrite humanisasi akademik studio ai",
+      icon: "sparkles",
+      onSelect: () => {
+        setStudioTab("paraphrase");
+        navigateToSection("studio");
+      },
+    },
+    {
+      id: "act-open-plagiarism",
+      group: "Aksi Cepat",
+      label: "Jalankan Cek Plagiarisme",
+      subtitle: "Deteksi kemiripan internal, teks pembanding, & risiko sitasi AI",
+      keywords: "plagiarisme kemiripan similarity turnitin sitasi",
+      icon: "shield",
+      onSelect: () => {
+        setStudioTab("plagiarism");
+        navigateToSection("studio");
+      },
+    },
+    {
+      id: "act-open-aidetect",
+      group: "Aksi Cepat",
+      label: "Jalankan AI Detektor",
+      subtitle: "Analisis stilometri burstiness, TTR, & pola kalimat AI",
+      keywords: "ai detektor detector humanize chatgpt klise",
+      icon: "scan",
+      onSelect: () => {
+        setStudioTab("ai-detect");
+        navigateToSection("studio");
+      },
+    },
+    {
+      id: "act-open-chatbot",
+      group: "Aksi Cepat",
+      label: "Buka Chatbot Asisten Laporan",
+      subtitle: file ? `Tanya isi ${file.name} atau simulasi sidang` : "Konsultasi penulisan laporan ilmiah",
+      keywords: "chatbot tanya ai asisten sidang abstrak bab",
+      icon: "chat",
+      onSelect: () => setChatbotOpen(true),
     },
     ...FORMAT_PRESETS.map((presetItem) => ({
       id: `preset-${presetItem.id}`,
@@ -1684,6 +1809,7 @@ export default function HomePage() {
                           convertingTocFields={convertingTocFields}
                           tocFieldNotice={tocFieldNotice}
                           onDismissTocFieldNotice={() => setTocFieldNotice(null)}
+                          onSendToParaphrase={handleSendToParaphrase}
                         />
                       </div>
                     )}
@@ -1729,6 +1855,19 @@ export default function HomePage() {
               </div>
             )}
           </div>
+        </div>
+
+        <div id="section-studio" className="mt-6 scroll-mt-4">
+          <WritingToolsPanel
+            activeTab={studioTab}
+            onTabChange={setStudioTab}
+            editableParagraphs={activeEditableParagraphs}
+            fileName={file?.name ?? null}
+            canApplyToDoc={Boolean(fixedBlob)}
+            applyingEdit={studioApplyingEdit}
+            onApplySurgicalEdit={handleStudioApplyEdit}
+            paraphraseDraft={paraphraseDraft}
+          />
         </div>
       </div>
 
@@ -1778,6 +1917,7 @@ export default function HomePage() {
             convertingTocFields={convertingTocFields}
             tocFieldNotice={tocFieldNotice}
             onDismissTocFieldNotice={() => setTocFieldNotice(null)}
+            onSendToParaphrase={handleSendToParaphrase}
           />
         </div>
       )}
@@ -1852,11 +1992,20 @@ export default function HomePage() {
         </div>
       )}
 
+      <ReportChatbotDrawer
+        open={chatbotOpen}
+        onOpenChange={setChatbotOpen}
+        hidden={previewFullscreen || commandPaletteOpen}
+        fileName={file?.name ?? null}
+        editableParagraphs={activeEditableParagraphs}
+        auditSummaryText={auditSummaryText}
+      />
+
       <MobileBottomNav
         hasReport={Boolean(report)}
         hasPreview={hasPreviewContent}
         resultTab={resultTab}
-        hidden={previewFullscreen || commandPaletteOpen}
+        hidden={previewFullscreen || commandPaletteOpen || chatbotOpen}
         onNavigate={navigateToSection}
       />
 

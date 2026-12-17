@@ -17,6 +17,7 @@ import {
   Redo2,
   Trash2,
   Undo2,
+  Wand2,
   X,
 } from "lucide-react";
 import {
@@ -48,6 +49,7 @@ interface DocxPreviewProps {
   convertingTocFields?: boolean;
   tocFieldNotice?: string | null;
   onDismissTocFieldNotice?: () => void;
+  onSendToParaphrase?: (payload: { paragraphIndex: number; text: string }) => void;
 }
 
 type ZoomMode = "fit" | 50 | 75 | 100;
@@ -169,6 +171,7 @@ export function DocxPreview({
   convertingTocFields = false,
   tocFieldNotice = null,
   onDismissTocFieldNotice,
+  onSendToParaphrase,
 }: DocxPreviewProps) {
   const [showOriginal, setShowOriginal] = useState(false);
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
@@ -1178,7 +1181,24 @@ export function DocxPreview({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {onSendToParaphrase && (
+                <button
+                  type="button"
+                  disabled={applying || draftText.trim().length < 20}
+                  onClick={() =>
+                    onSendToParaphrase({
+                      paragraphIndex: selectedMeta.paragraphIndex,
+                      text: draftText.trim(),
+                    })
+                  }
+                  title="Kirim teks paragraf ini ke Studio Parafrase Akademik AI"
+                  className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-sm font-semibold text-indigo-700 transition-colors hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Wand2 className="h-4 w-4" aria-hidden="true" />
+                  Parafrase AI
+                </button>
+              )}
               <button
                 type="button"
                 disabled={applying}

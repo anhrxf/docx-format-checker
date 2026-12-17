@@ -79,6 +79,12 @@ const {
 } = require(path.join(PROJECT_ROOT, "src/lib/aiAnalyzerTypes.ts"));
 const { POST: aiAnalyzePost, maxDuration } = require(path.join(PROJECT_ROOT, "src/app/api/ai-analyze/route.ts"));
 const { convertStaticListsToWordFields, detectStaticWordLists, inspectEditableParagraphs, applySurgicalEdit, renumberCaptions, sortBibliographyAlphabetically } = require(path.join(PROJECT_ROOT, "src/lib/docxSurgicalEditor.ts"));
+const {
+  extractBodyParagraphsForAnalysis,
+  runLocalAiStylometry,
+  runLocalSimilarityCheck,
+  selectRelevantDocumentContext,
+} = require(path.join(PROJECT_ROOT, "src/lib/writingAnalysis.ts"));
 const { auditCaptions, detectTemplatePlaceholders, auditCitationsAndBibliography } = require(path.join(PROJECT_ROOT, "src/lib/docxQualityChecks.ts"));
 const {
   buildPresetShareUrl,
@@ -12278,6 +12284,290 @@ async function verifyUniversalArchetypesAndSelfHealing() {
     assert.ok(outLamp3, "LAMPIRAN 3 heading must exist");
     const lamp3After = attrW(directChild(directChild(outLamp3, "pPr"), "spacing"), "after");
     assert.equal(lamp3After, "480", `LAMPIRAN 3 heading after spacing must be 480 twips (24pt), got ${lamp3After}`);
+  }
+
+  // Test 36: Writing Analysis engine (local similarity, AI stylometry & document context selection)
+  {
+    console.log("Test 36: WritingTools local similarity, AI stylometry & chatbot context selector...");
+    const metas36 = [
+      {
+        paragraphIndex: 0,
+        text: "BAB 1 PENDAHULUAN",
+        editable: true,
+        deletable: false,
+        align: "center",
+        currentRole: "body",
+      },
+      {
+        paragraphIndex: 1,
+        text: "Sistem informasi manajemen inventori dirancang untuk mengurangi kesalahan pencatatan stok gudang pada perusahaan manufaktur.",
+        editable: true,
+        deletable: true,
+        align: "both",
+        currentRole: "body",
+      },
+      {
+        paragraphIndex: 2,
+        text: "2.1 Tinjauan Pustaka",
+        editable: true,
+        deletable: false,
+        align: "left",
+        currentRole: "h2",
+      },
+      {
+        paragraphIndex: 3,
+        text: "Sistem informasi manajemen inventori dirancang untuk mengurangi kesalahan pencatatan stok gudang harian secara terstruktur.",
+        editable: true,
+        deletable: true,
+        align: "both",
+        currentRole: "body",
+      },
+      {
+        paragraphIndex: 4,
+        text: "Daftar Isi ......... 1",
+        editable: true,
+        deletable: true,
+        align: "left",
+        currentRole: "body",
+      },
+      {
+        paragraphIndex: 5,
+        text: "BAB V KESIMPULAN DAN SARAN",
+        editable: true,
+        deletable: false,
+        align: "center",
+        currentRole: "body",
+      },
+      {
+        paragraphIndex: 6,
+        text: "Kesimpulannya, implementasi modul pemantauan gudang menekan selisih stok hingga nol koma lima persen per kuartal.",
+        editable: true,
+        deletable: true,
+        align: "both",
+        currentRole: "body",
+      },
+    ];
+
+    const body36 = extractBodyParagraphsForAnalysis(metas36);
+    assert.deepEqual(
+      body36.map((p) => p.index),
+      [1, 3, 6],
+      "extractBodyParagraphsForAnalysis must keep only narrative paragraphs and filter h2/headings/TOC"
+    );
+
+    const refText =
+      "Menurut literatur terdahulu, sistem informasi manajemen inventori dirancang untuk mengurangi kesalahan pencatatan stok gudang harian di pabrik.";
+    const simReport = runLocalSimilarityCheck(body36, refText);
+    assert.ok(
+      simReport.internalDuplicates.length >= 1,
+      "Expected internal duplicate between paragraphs 1 and 3"
+    );
+    assert.ok(
+      simReport.internalDuplicates[0].similarity >= 0.28,
+      `Expected Jaccard similarity >= 0.28, got ${simReport.internalDuplicates[0].similarity}`
+    );
+    assert.ok(
+      simReport.referenceMatches.length >= 1,
+      "Expected reference text overlap match on inventory paragraphs"
+    );
+    assert.ok(
+      simReport.referenceMatches[0].overlapPercent > 0 &&
+        simReport.referenceMatches[0].matchedPhrases.length > 0,
+      "Expected positive overlapPercent and matched phrases"
+    );
+    assert.ok(
+      simReport.localRiskScore > 0,
+      `Expected localRiskScore > 0, got ${simReport.localRiskScore}`
+    );
+
+    const aiStylePara = {
+      index: 10,
+      text: "Dalam era digital yang terus berkembang, sistem informasi manajemen tidak hanya mempercepat administrasi tetapi juga meningkatkan transparansi organisasi secara komprehensif. Lebih lanjut, integrasi basis data memainkan peran krusial dalam mengoptimalkan efisiensi kerja di seluruh divisi perusahaan secara berkelanjutan. Sebagai kesimpulan, penerapan teknologi modern memberikan dampak positif signifikan bagi daya saing bisnis.",
+    };
+    const humanStylePara = {
+      index: 11,
+      text: "Saat observasi minggu ketiga di lantai produksi, operator sering menunda input kartu stok karena komputer kasir terletak di gedung sebelah. Masalah itu sederhana. Kami memindahkan pemindai barcode nirkabel ke meja pengemasan, lalu selisih data harian langsung turun drastis pada hari Kamis.",
+    };
+
+    const aiReport = runLocalAiStylometry([aiStylePara]);
+    const humanReport = runLocalAiStylometry([humanStylePara]);
+    assert.ok(
+      aiReport.clicheHits.length >= 3,
+      `Expected >= 3 AI cliche hits, got ${aiReport.clicheHits.join(", ")}`
+    );
+    assert.ok(
+      aiReport.localScore > humanReport.localScore,
+      `AI-patterned paragraph (${aiReport.localScore}) should score higher than natural human prose (${humanReport.localScore})`
+    );
+    assert.ok(
+      aiReport.flaggedParagraphs.some((p) => p.paragraphIndex === 10),
+      "AI-patterned paragraph #10 should appear in flaggedParagraphs"
+    );
+
+    const chatCtx = selectRelevantDocumentContext(
+      "Cek konsistensi Bab 1 vs Kesimpulan mengenai stok gudang",
+      metas36,
+      2
+    );
+    assert.ok(
+      chatCtx.headings.some((h) => h.includes("BAB 1")) &&
+        chatCtx.headings.some((h) => h.includes("KESIMPULAN")),
+      "selectRelevantDocumentContext must extract key document headings"
+    );
+    assert.equal(
+      chatCtx.relevantParagraphs.length,
+      2,
+      "selectRelevantDocumentContext must honor maxParagraphs=2"
+    );
+    assert.ok(
+      chatCtx.relevantParagraphs.some((p) => p.index === 1) &&
+        chatCtx.relevantParagraphs.some((p) => p.index === 6),
+      "Query asking Bab 1 vs Kesimpulan should balance intro (#1) and conclusion (#6)"
+    );
+  }
+
+  // Test 37: Heading font (Times New Roman) & color (000000) across runs, linked Heading*Char, TOCHeading, numbering & theme1.xml
+  {
+    console.log("Test 37: Heading TNR font, black color, linked Char styles, numbering & theme1.xml cleanup...");
+    const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const z37 = new JSZip();
+    z37.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>`
+    );
+    z37.file(
+      "word/theme/theme1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="${A_NS}" name="Office Theme"><a:themeElements><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Aptos Display" panose="02110004020202020204"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Aptos" panose="02110004020202020204"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme></a:themeElements></a:theme>`
+    );
+    z37.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:link w:val="Heading1Char"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/><w:color w:val="2F5496" w:themeColor="accent1"/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="character" w:customStyle="1" w:styleId="Heading1Char"><w:name w:val="Heading 1 Char"/><w:link w:val="Heading1"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/><w:b/><w:color w:val="2F5496" w:themeColor="accent1"/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:link w:val="Heading2Char"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/><w:color w:val="2F5496" w:themeColor="accent1"/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="character" w:customStyle="1" w:styleId="Heading2Char"><w:name w:val="Heading 2 Char"/><w:link w:val="Heading2"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/><w:b/><w:color w:val="2F5496" w:themeColor="accent1"/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi"/><w:color w:val="2E74B5" w:themeColor="accent1"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi"/><w:color w:val="17365D"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Heading1"/><w:rPr><w:color w:val="2F5496" w:themeColor="accent1"/></w:rPr></w:style></w:styles>`
+    );
+    z37.file(
+      "word/numbering.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="${W_NS}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading2"/><w:lvlText w:val="%1.%2"/><w:pPr><w:ind w:left="480" w:hanging="480"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:color w:val="2F5496" w:themeColor="accent1"/></w:rPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>`
+    );
+    z37.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="TOCHeading"/><w:rPr><w:rStyle w:val="Heading1Char"/><w:color w:val="2F5496" w:themeColor="accent1"/></w:rPr></w:pPr><w:r><w:rPr><w:rStyle w:val="Heading1Char"/><w:rFonts w:ascii="Calibri"/><w:color w:val="2F5496"/></w:rPr><w:t>DAFTAR ISI</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/><w:rPr><w:rStyle w:val="Heading1Char"/></w:rPr></w:pPr><w:r><w:rPr><w:rStyle w:val="Heading1Char"/></w:rPr><w:t>BAB 1 PENDAHULUAN</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:rPr><w:rStyle w:val="Heading2Char"/></w:rPr><w:t xml:space="preserve">Analisis </w:t></w:r><w:r><w:rPr><w:rStyle w:val="Heading2Char"/><w:i/></w:rPr><w:t>System</w:t></w:r></w:p><w:p><w:r><w:t>Paragraf isi penelitian ini disusun untuk menguji perataan serta font judul bab dan subbab.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`
+    );
+
+    const file37 = new File([await z37.generateAsync({ type: "nodebuffer" })], "heading-color-font.docx", {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const skripsiRule37 = FORMAT_PRESETS.find((p) => p.id === "skripsi-4433");
+    const kpStrict37 = {
+      ...skripsiRule37,
+      id: "custom-template-kp-37",
+      badge: "Dari Template",
+      autoCorrectStructure: false,
+      headings: { ...skripsiRule37.headings, h1Pt: 12, h2Pt: 12, h3Pt: 12, chapterNumbering: "arabic" },
+    };
+
+    const auditBefore37 = await auditDocx(file37, skripsiRule37);
+    assert.equal(auditBefore37.issues.some((i) => i.id === "font-family"), true, "Before fix must flag Heading1Char Calibri/Aptos font");
+    assert.equal(auditBefore37.issues.some((i) => i.id === "font-size-color"), true, "Before fix must flag Heading1Char blue color");
+
+    for (const [modeLabel, targetRule, useAc] of [
+      ["Mode Murni", kpStrict37, false],
+      ["Auto-Correct", skripsiRule37, true],
+    ]) {
+      const outBlob = await autoFixDocx(file37, targetRule, {
+        autoCorrectStructure: useAc,
+        mode: "standard",
+      });
+      const outZip = await JSZip.loadAsync(Buffer.from(await outBlob.arrayBuffer()));
+      const outDoc = parser.parseFromString(await outZip.file("word/document.xml").async("text"), "application/xml");
+      const outStyles = parser.parseFromString(await outZip.file("word/styles.xml").async("text"), "application/xml");
+      const outNum = parser.parseFromString(await outZip.file("word/numbering.xml").async("text"), "application/xml");
+
+      const outParas = directChildren(outDoc.getElementsByTagNameNS(W_NS, "body")[0], "p");
+      for (const fragment of ["DAFTAR ISI", "PENDAHULUAN", "Analisis"]) {
+        const p = outParas.find((el) => getParaText(el).includes(fragment));
+        assert.ok(p, `[${modeLabel}] Missing heading '${fragment}'`);
+        const pPr = directChild(p, "pPr");
+        const pPrRPr = pPr ? directChild(pPr, "rPr") : null;
+        if (pPrRPr) {
+          assert.equal(directChild(pPrRPr, "rStyle"), null, `[${modeLabel}] '${fragment}' pPr/rPr must not keep Heading*Char rStyle`);
+        }
+        for (const r of directChildren(p, "r")) {
+          const rPr = directChild(r, "rPr");
+          assert.ok(rPr, `[${modeLabel}] '${fragment}' run must have explicit rPr`);
+          assert.equal(directChild(rPr, "rStyle"), null, `[${modeLabel}] '${fragment}' run must clear Heading*Char rStyle`);
+          const rf = directChild(rPr, "rFonts");
+          assert.equal(attrW(rf, "ascii"), "Times New Roman", `[${modeLabel}] '${fragment}' ascii must be Times New Roman`);
+          assert.equal(attrW(rf, "hAnsi"), "Times New Roman", `[${modeLabel}] '${fragment}' hAnsi must be Times New Roman`);
+          assert.equal(attrW(rf, "asciiTheme"), null, `[${modeLabel}] '${fragment}' asciiTheme must be cleared`);
+          const col = directChild(rPr, "color");
+          assert.equal(attrW(col, "val"), "000000", `[${modeLabel}] '${fragment}' color must be 000000`);
+          assert.equal(attrW(col, "themeColor"), null, `[${modeLabel}] '${fragment}' themeColor must be cleared`);
+        }
+      }
+
+      // Inline italic inside partial-italic heading must remain intact
+      const h2Para = outParas.find((el) => getParaText(el).includes("Analisis"));
+      const italicRun = directChildren(h2Para, "r").find((r) => getParaTextLikeRun(r).includes("System"));
+      assert.ok(italicRun && directChild(directChild(italicRun, "rPr"), "i"), `[${modeLabel}] inline italic run in heading must stay italic`);
+
+      // Check linked character styles, Heading5, Title, TOCHeading in styles.xml
+      const outStyleEls = Array.from(outStyles.getElementsByTagNameNS(W_NS, "style"));
+      for (const sid of ["Heading1", "Heading1Char", "Heading2", "Heading2Char", "Heading5", "Title", "TOCHeading"]) {
+        const st = outStyleEls.find((s) => attrW(s, "styleId") === sid);
+        assert.ok(st, `[${modeLabel}] Missing style ${sid}`);
+        const stRPr = directChild(st, "rPr");
+        const rf = directChild(stRPr, "rFonts");
+        const col = directChild(stRPr, "color");
+        assert.equal(attrW(rf, "ascii"), "Times New Roman", `[${modeLabel}] Style ${sid} font must be Times New Roman`);
+        assert.equal(attrW(rf, "asciiTheme"), null, `[${modeLabel}] Style ${sid} must strip asciiTheme`);
+        assert.equal(attrW(col, "val"), "000000", `[${modeLabel}] Style ${sid} color must be 000000`);
+        assert.equal(attrW(col, "themeColor"), null, `[${modeLabel}] Style ${sid} must strip themeColor`);
+      }
+
+      // Protected heading numbering abstractNumId=1 must preserve hanging="480" while fixing rPr font/color
+      const abs1 = Array.from(outNum.getElementsByTagNameNS(W_NS, "abstractNum"))[0];
+      const lvl0 = directChildren(abs1, "lvl")[0];
+      assert.equal(attrW(directChild(directChild(lvl0, "pPr"), "ind"), "hanging"), "480", `[${modeLabel}] Heading numbering indent preserved`);
+      assert.equal(attrW(directChild(directChild(lvl0, "rPr"), "rFonts"), "ascii"), "Times New Roman", `[${modeLabel}] Heading numbering label must be Times New Roman`);
+      assert.equal(attrW(directChild(directChild(lvl0, "rPr"), "color"), "val"), "000000", `[${modeLabel}] Heading numbering label color must be 000000`);
+
+      if (useAc) {
+        const themeOut = await outZip.file("word/theme/theme1.xml").async("text");
+        assert.ok(
+          themeOut.includes('typeface="Times New Roman"') && !themeOut.includes("Aptos Display"),
+          "Auto-Correct must sync majorFont/minorFont in word/theme/theme1.xml to Times New Roman"
+        );
+        const auditAfter37 = await auditDocx(
+          new File([await outBlob.arrayBuffer()], "after37.docx", { type: outBlob.type }),
+          targetRule
+        );
+        assert.equal(
+          auditAfter37.issues.filter((i) => i.id === "font-family" || i.id === "font-size-color" || i.id === "headings").length,
+          0,
+          `Auto-Correct font/color/headings audit issues should be 0, got: ${JSON.stringify(auditAfter37.issues)}`
+        );
+      }
+    }
+
+    // Template extractor: 1 stray blue H1 out of 3 must NOT poison h1Color
+    const zTplColor = new JSZip();
+    zTplColor.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`
+    );
+    zTplColor.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/><w:color w:val="000000"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style></w:styles>`
+    );
+    zTplColor.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="${W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:color w:val="2F5496"/></w:rPr><w:t>BAB I</w:t></w:r></w:p><w:p><w:r><w:t>Paragraf isi laporan akademik pertama yang cukup panjang untuk mendeteksi ukuran font dan jenis huruf.</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:color w:val="000000"/></w:rPr><w:t>BAB II</w:t></w:r></w:p><w:p><w:r><w:t>Paragraf isi laporan akademik kedua yang menjelaskan metodologi penelitian secara sistematis.</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:color w:val="000000"/></w:rPr><w:t>BAB III</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`
+    );
+    const tplColorRes = await extractRuleFromTemplate(
+      new File([await zTplColor.generateAsync({ type: "nodebuffer" })], "tpl-stray-color.docx", {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      })
+    );
+    assert.equal(tplColorRes.rule.headings.h1Color, undefined, "1 stray blue H1 out of 3 must keep h1Color black/undefined");
   }
 }
 
