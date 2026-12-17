@@ -190,12 +190,17 @@ export function DocxPreview({
   const viewportRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const applyScaleRef = useRef<() => void>(() => {});
+  const prevScaleRef = useRef<number | null>(null);
   const pendingScrollRestoreRef = useRef<number | null>(null);
   const domToMetaRef = useRef<Map<HTMLParagraphElement, EditableParagraphMeta>>(new Map());
   const selectedIdxRef = useRef<number | null>(null);
+  const isLoadingRef = useRef(false);
 
   const activeBlob = showOriginal && originalBlob ? originalBlob : fixedBlob;
   const isLoading = Boolean(activeBlob) && loading;
+  useIsomorphicLayoutEffect(() => {
+    isLoadingRef.current = isLoading;
+  }, [isLoading]);
   const effectiveEditMode = editMode && canEdit && !showOriginal && Boolean(fixedBlob);
 
   // Bersihkan pilihan saat dokumen baru dimuat atau hak edit berubah nonaktif,
@@ -246,6 +251,17 @@ export function DocxPreview({
     const scaledHost = renderContainerRef.current;
     const wrapper = scaledHost?.querySelector<HTMLElement>(".docx-wrapper");
     if (!viewport || !sizer || !scaledHost || !wrapper) return;
+    if (isLoadingRef.current) return;
+
+    const prevScale = prevScaleRef.current;
+    const prevScrollTop = viewport.scrollTop;
+    const prevScrollLeft = viewport.scrollLeft;
+    const clientH = viewport.clientHeight;
+    const clientW = viewport.clientWidth;
+    const centerY =
+      prevScale && prevScale > 0 ? (prevScrollTop + clientH / 2) / prevScale : 0;
+    const centerX =
+      prevScale && prevScale > 0 ? (prevScrollLeft + clientW / 2) / prevScale : 0;
 
     // Reset transform & size sementara agar dimensi alami halaman terukur akurat
     scaledHost.style.transform = "none";
@@ -291,14 +307,32 @@ export function DocxPreview({
     scaledHost.style.position = "absolute";
     scaledHost.style.top = "0";
     scaledHost.style.left = "0";
+
+    const wasUnpanned =
+      prevScale !== null &&
+      prevScrollLeft <= 2 &&
+      Math.round(naturalWidth * prevScale) <= clientW + 4;
+    prevScaleRef.current = effectiveScale;
+
+    if (prevScale !== null && Math.abs(prevScale - effectiveScale) > 0.0005) {
+      viewport.scrollTop = Math.max(0, centerY * effectiveScale - clientH / 2);
+      if (zoomMode === "fit" || scaledWidth <= viewport.clientWidth) {
+        viewport.scrollLeft = 0;
+      } else {
+        const maxScrollLeft = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+        const targetLeft = wasUnpanned
+          ? maxScrollLeft / 2
+          : centerX * effectiveScale - viewport.clientWidth / 2;
+        viewport.scrollLeft = Math.max(0, Math.min(maxScrollLeft, targetLeft));
+      }
+    } else if (zoomMode === "fit" || scaledWidth <= viewport.clientWidth) {
+      viewport.scrollLeft = 0;
+    }
   }, [zoomMode]);
 
   useIsomorphicLayoutEffect(() => {
     applyScaleRef.current = applyScale;
     applyScale();
-    if (zoomMode === "fit" && viewportRef.current) {
-      viewportRef.current.scrollLeft = 0;
-    }
   }, [applyScale, zoomMode, isFullscreen, showOriginal, renderVersion, isLoading]);
 
   useEffect(() => {
@@ -326,6 +360,7 @@ export function DocxPreview({
     renderContainer.style.width = "max-content";
     renderContainer.style.height = "";
     renderContainer.style.transform = "";
+    prevScaleRef.current = null;
     domToMetaRef.current.clear();
     setPageCount(null);
     setError(null);
@@ -815,11 +850,11 @@ export function DocxPreview({
       {tocFieldNotice && (
         <div
           role="status"
-          className="flex items-start justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-950"
+          className="flex items-start justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] leading-snug text-emerald-950 sm:px-3 sm:py-2 sm:text-xs"
         >
           <div className="flex min-w-0 items-start gap-2">
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-            <p className="text-pretty leading-relaxed">
+            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700 sm:h-4 sm:w-4" aria-hidden="true" />
+            <p className="text-pretty leading-snug sm:leading-relaxed">
               {tocFieldNotice} Buka di Word lalu tekan <strong>Ctrl + A</strong> →{" "}
               <strong>F9</strong> agar nomor halaman otomatis menyesuaikan.
             </p>
@@ -829,7 +864,7 @@ export function DocxPreview({
               type="button"
               onClick={onDismissTocFieldNotice}
               aria-label="Tutup pemberitahuan Daftar Isi Field"
-              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded p-0.5 text-emerald-800 transition-colors hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 sm:min-w-8"
+              className="inline-flex min-h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded p-0.5 text-emerald-800 transition-colors hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -851,7 +886,8 @@ export function DocxPreview({
       <div className="relative flex min-h-0 min-w-0 w-full flex-1 flex-col">
         <div
           ref={viewportRef}
-          className={`docx-preview-canvas relative min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 pb-20 sm:pb-16 ${
+          style={{ touchAction: "pan-x pan-y" }}
+          className={`docx-preview-canvas relative min-h-0 min-w-0 w-full flex-1 overflow-auto bg-neutral-100 p-3 pb-16 ${
             isFullscreen ? "h-full" : "max-h-[75vh]"
           }`}
         >
@@ -906,27 +942,28 @@ export function DocxPreview({
 
         {/* Floating Pill Kontrol Perbandingan & Zoom */}
         {activeBlob && !error && (
-          <div className="pointer-events-none absolute inset-x-2 bottom-3 z-20 flex justify-center">
+          <div className="pointer-events-none absolute inset-x-2 bottom-2.5 z-20 flex justify-center sm:bottom-3">
             <div
               role="toolbar"
               aria-label="Kontrol tampilan dan zoom preview"
-              className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-slate-200/90 bg-white/92 px-2 py-1.5 shadow-md backdrop-blur-md"
+              className="no-scrollbar pointer-events-auto flex max-w-[calc(100%-16px)] flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl border border-slate-200/90 bg-white/95 px-1.5 py-1 shadow-md backdrop-blur-md sm:rounded-full sm:gap-1.5 sm:px-2"
             >
               {originalBlob && (
                 <div
                   role="group"
                   aria-label="Pembanding dokumen"
-                  className="flex items-center gap-0.5 rounded-full bg-slate-100/90 p-0.5"
+                  className="flex shrink-0 flex-nowrap items-center gap-0.5 rounded-xl bg-slate-100/90 p-0.5 sm:rounded-full"
                 >
                   {[
-                    { label: "Hasil Dirapikan", original: false },
-                    { label: "Dokumen Asli", original: true },
-                  ].map(({ label, original }) => {
+                    { label: "Hasil Dirapikan", shortLabel: "Rapi", original: false },
+                    { label: "Dokumen Asli", shortLabel: "Asli", original: true },
+                  ].map(({ label, shortLabel, original }) => {
                     const active = showOriginal === original;
                     return (
                       <button
                         key={label}
                         type="button"
+                        aria-label={label}
                         aria-pressed={active}
                         onClick={() => {
                           setShowOriginal(original);
@@ -937,7 +974,7 @@ export function DocxPreview({
                             setEditError(null);
                           }
                         }}
-                        className={`relative inline-flex min-h-10 cursor-pointer items-center rounded-full px-3 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 ${
+                        className={`relative inline-flex min-h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-xl px-2.5 py-1 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:rounded-full sm:px-3 ${
                           active ? "text-white" : "text-slate-700 hover:text-slate-900"
                         }`}
                       >
@@ -945,11 +982,12 @@ export function DocxPreview({
                           <motion.span
                             layoutId={`${isFullscreen ? "fs-" : ""}preview-compare-pill`}
                             transition={{ type: "spring", stiffness: 460, damping: 36 }}
-                            className="absolute inset-0 rounded-full bg-slate-900 shadow-xs"
+                            className="absolute inset-0 rounded-xl bg-slate-900 shadow-xs sm:rounded-full"
                             aria-hidden="true"
                           />
                         )}
-                        <span className="relative z-10">{label}</span>
+                        <span className="relative z-10 sm:hidden">{shortLabel}</span>
+                        <span className="relative z-10 hidden sm:inline">{label}</span>
                       </button>
                     );
                   })}
@@ -957,13 +995,13 @@ export function DocxPreview({
               )}
 
               {originalBlob && (
-                <span aria-hidden="true" className="hidden h-5 w-px bg-slate-200 sm:inline-block" />
+                <span aria-hidden="true" className="h-5 w-px shrink-0 bg-slate-200" />
               )}
 
               <div
                 role="group"
                 aria-label="Ukuran zoom preview"
-                className="flex flex-wrap items-center gap-0.5 rounded-full bg-slate-100/90 p-0.5"
+                className="flex shrink-0 flex-nowrap items-center gap-0.5 rounded-xl bg-slate-100/90 p-0.5 sm:rounded-full"
               >
                 {zoomOptions.map(({ label, value }) => {
                   const active = zoomMode === value;
@@ -973,7 +1011,7 @@ export function DocxPreview({
                       type="button"
                       aria-pressed={active}
                       onClick={() => setZoomMode(value)}
-                      className={`relative inline-flex min-h-10 cursor-pointer items-center rounded-full px-2.5 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-8 ${
+                      className={`relative inline-flex min-h-9 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-xl px-2 py-1 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:rounded-full sm:px-2.5 ${
                         active ? "text-white" : "text-slate-700 hover:text-slate-900"
                       }`}
                     >
@@ -981,7 +1019,7 @@ export function DocxPreview({
                         <motion.span
                           layoutId={`${isFullscreen ? "fs-" : ""}preview-zoom-pill`}
                           transition={{ type: "spring", stiffness: 460, damping: 36 }}
-                          className="absolute inset-0 rounded-full bg-indigo-700 shadow-xs"
+                          className="absolute inset-0 rounded-xl bg-indigo-700 shadow-xs sm:rounded-full"
                           aria-hidden="true"
                         />
                       )}
