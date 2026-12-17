@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import { MotionProvider } from "@/components/MotionProvider";
+import { WorkspaceProvider } from "@/context/WorkspaceContext";
+import { AppNavbar } from "@/components/AppNavbar";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"] });
@@ -41,7 +43,12 @@ export default function RootLayout({
         >
           Lewati ke konten utama
         </a>
-        <MotionProvider>{children}</MotionProvider>
+        <MotionProvider>
+          <WorkspaceProvider>
+            <AppNavbar />
+            {children}
+          </WorkspaceProvider>
+        </MotionProvider>
         {/* Opsional Vercel Analytics: setelah menginstal @vercel/analytics, import Analytics lalu render <Analytics /> */}
       </body>
     </html>

@@ -18,7 +18,6 @@ import {
   Copy,
   Check,
   ExternalLink,
-  Search,
 } from "lucide-react";
 import { FORMAT_PRESETS } from "@/lib/presets";
 import {
@@ -40,29 +39,15 @@ import {
 import { extractRuleFromTemplate } from "@/lib/templateExtractor";
 import { exportDocxToPdfDownload, exportDocxToVectorPdfPrint } from "@/lib/pdfExporter";
 import {
-  applySurgicalEdit,
   convertStaticListsToWordFields,
-  detectStaticWordLists,
   inspectEditableParagraphs,
   renumberCaptions,
   sortBibliographyAlphabetically,
-  type EditableParagraphMeta,
   type SurgicalEdit,
 } from "@/lib/docxSurgicalEditor";
-import {
-  auditCaptions,
-  auditCitationsAndBibliography,
-  detectTemplatePlaceholders,
-  type CaptionAuditResult,
-  type CitationAuditResult,
-  type PlaceholderFinding,
-} from "@/lib/docxQualityChecks";
-import {
-  decodePresetFromShareToken,
-  upsertSavedCustomPresets,
-} from "@/lib/presetSharing";
+import { upsertSavedCustomPresets, decodePresetFromShareToken } from "@/lib/presetSharing";
 import { generateSampleMessyReportFile } from "@/lib/sampleDocxGenerator";
-import { AuditReport, FormatRule, TemplateAnalysisResult } from "@/types/format";
+import { AuditReport, FormatRule } from "@/types/format";
 import { RuleSelector } from "@/components/RuleSelector";
 import {
   AuditResultCard,
@@ -71,115 +56,109 @@ import {
 import { QualityDiagnosticsCard } from "@/components/QualityDiagnosticsCard";
 import { DocxPreview } from "@/components/DocxPreview";
 import {
-  MobileBottomNav,
-  type MobileNavSection,
-} from "@/components/MobileBottomNav";
-import {
-  CommandPalette,
-  type CommandPaletteItem,
-} from "@/components/CommandPalette";
-import {
-  WritingToolsPanel,
-  type ParaphraseDraftRequest,
-  type StudioTab,
-} from "@/components/WritingToolsPanel";
-import { ReportChatbotDrawer } from "@/components/ReportChatbotDrawer";
-
-type ResultTab = "audit" | "preview";
+  getCleanDocxBaseName,
+  triggerDocxDownload,
+  useWorkspace,
+} from "@/context/WorkspaceContext";
 
 const MAX_DOCX_BYTES = 25 * 1024 * 1024;
 
-function getCleanDocxBaseName(fileName: string): string {
-  let baseName = fileName.replace(/\.docx$/i, "").trim();
-  let previousBaseName: string;
-  do {
-    previousBaseName = baseName;
-    baseName = baseName.replace(/\s*\(\d+\)$/i, "").replace(/_rapi$/i, "").trim();
-  } while (baseName !== previousBaseName);
-  return baseName || "dokumen";
-}
-
 export default function HomePage() {
-  const [ruleSourceTab, setRuleSourceTab] = useState<"preset" | "template">("preset");
-  const [rule, setRule] = useState<FormatRule>(FORMAT_PRESETS[0]);
-  const [autoCorrectTemplate, setAutoCorrectTemplate] = useState(false);
-  const [templateFile, setTemplateFile] = useState<File | null>(null);
-  const [templateAnalysis, setTemplateAnalysis] = useState<TemplateAnalysisResult | null>(null);
+  const {
+    ruleSourceTab,
+    setRuleSourceTab,
+    rule,
+    setRule,
+    autoCorrectTemplate,
+    setAutoCorrectTemplate,
+    templateFile,
+    setTemplateFile,
+    templateAnalysis,
+    setTemplateAnalysis,
+    processingMode,
+    setProcessingMode,
+    file,
+    setFile,
+    report,
+    setReport,
+    afterReport,
+    setAfterReport,
+    fixedBlob,
+    setFixedBlob,
+    fixedDone,
+    setFixedDone,
+    resultTab,
+    setResultTab,
+    previewFullscreen,
+    setPreviewFullscreen,
+    editHistory,
+    redoHistory,
+    lastAutoFixStats,
+    setLastAutoFixStats,
+    aiResultStatus,
+    setAiResultStatus,
+    lastAiAnalysisRef,
+    placeholders,
+    citationAudit,
+    captionAudit,
+    staticTocSections,
+    qualityLoading,
+    setQualityLoading,
+    showWordChecklist,
+    setShowWordChecklist,
+    tocFieldNotice,
+    setTocFieldNotice,
+    captionRenumberNotice,
+    setCaptionRenumberNotice,
+    applySurgicalEditToWorkspace,
+    undoEdit,
+    redoEdit,
+    commitHistoryBlobEdit,
+    runQualityChecks,
+    clearFixedPreview: clearWorkspaceFixedPreview,
+    resetWorkspace,
+    downloadFixedDocx,
+    bumpQualityRunId,
+    bumpAfterAuditRunId,
+    sendToParaphraser,
+    registerHomeActions,
+  } = useWorkspace();
+
   const [templateLoading, setTemplateLoading] = useState(false);
   const [templateError, setTemplateError] = useState<string | null>(null);
   const [fixingTemplate, setFixingTemplate] = useState(false);
-  const [file, setFile] = useState<File | null>(null);
-  const [report, setReport] = useState<AuditReport | null>(null);
-  const [fixedBlob, setFixedBlob] = useState<Blob | null>(null);
-  const [editHistory, setEditHistory] = useState<Blob[]>([]);
-  const [redoHistory, setRedoHistory] = useState<Blob[]>([]);
-  const [resultTab, setResultTab] = useState<ResultTab>("audit");
-  const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [fixingLabel, setFixingLabel] = useState<string | null>(null);
-  const [processingMode, setProcessingMode] = useState<ProcessingMode>("standard");
-  const [aiResultStatus, setAiResultStatus] = useState<{
-    source: "ai" | "fallback-local";
-    requestedModel?: string;
-    modelUsed?: string;
-    winningModel?: string;
-    batchesCompleted?: number;
-    batchesTotal?: number;
-    fallbackOccurred?: boolean;
-    fallbackReason?: string;
-    editorialWarnings?: AiEditorialWarning[];
-    stats: AutoFixStats;
-  } | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportingVectorPdf, setExportingVectorPdf] = useState(false);
-  const [fixedDone, setFixedDone] = useState(false);
-  const [afterReport, setAfterReport] = useState<AuditReport | null>(null);
-  const [lastAutoFixStats, setLastAutoFixStats] = useState<AutoFixStats | null>(null);
   const [sortingBibliography, setSortingBibliography] = useState(false);
   const [renumberingCaptions, setRenumberingCaptions] = useState(false);
   const [convertingTocFields, setConvertingTocFields] = useState(false);
-  const [tocFieldNotice, setTocFieldNotice] = useState<string | null>(null);
-  const [captionRenumberNotice, setCaptionRenumberNotice] = useState<string | null>(null);
   const [sharedPresetBanner, setSharedPresetBanner] = useState<FormatRule | null>(null);
   const [sharedPresetSaved, setSharedPresetSaved] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
-  const [placeholders, setPlaceholders] = useState<PlaceholderFinding[]>([]);
-  const [citationAudit, setCitationAudit] = useState<CitationAuditResult | null>(null);
-  const [captionAudit, setCaptionAudit] = useState<CaptionAuditResult | null>(null);
-  const [staticTocSections, setStaticTocSections] = useState<string[]>([]);
-  const [qualityLoading, setQualityLoading] = useState(false);
   const [focusParagraphRequest, setFocusParagraphRequest] = useState<{
     paragraphIndex: number;
     nonce: number;
   } | null>(null);
-  const [showWordChecklist, setShowWordChecklist] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackCopied, setFeedbackCopied] = useState(false);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [editableParagraphs, setEditableParagraphs] = useState<EditableParagraphMeta[]>([]);
-  const [studioTab, setStudioTab] = useState<StudioTab>("paraphrase");
-  const [paraphraseDraft, setParaphraseDraft] = useState<ParaphraseDraftRequest | null>(null);
-  const [studioApplyingEdit, setStudioApplyingEdit] = useState(false);
-  const [chatbotOpen, setChatbotOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const auditRunIdRef = useRef(0);
-  const afterAuditRunIdRef = useRef(0);
   const fixRunIdRef = useRef(0);
-  const qualityRunIdRef = useRef(0);
   const templateRunIdRef = useRef(0);
   const aiAbortRef = useRef<AbortController | null>(null);
-  const lastAiAnalysisRef = useRef<AiDocumentAnalysis | undefined>(undefined);
 
   const cancelPendingOperations = () => {
     aiAbortRef.current?.abort();
     aiAbortRef.current = null;
     auditRunIdRef.current += 1;
-    afterAuditRunIdRef.current += 1;
+    bumpAfterAuditRunId();
     fixRunIdRef.current += 1;
-    qualityRunIdRef.current += 1;
+    bumpQualityRunId();
     templateRunIdRef.current += 1;
     setFixing(false);
     setFixingLabel(null);
@@ -208,7 +187,7 @@ export default function HomePage() {
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [setRule]);
 
   useEffect(() => {
     return () => {
@@ -227,108 +206,20 @@ export default function HomePage() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [previewFullscreen, feedbackOpen]);
-
-  const activeDocBlob = fixedBlob ?? file;
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!activeDocBlob) return;
-    void (async () => {
-      try {
-        const metas = await inspectEditableParagraphs(activeDocBlob);
-        if (!cancelled) {
-          setEditableParagraphs(metas);
-        }
-      } catch {
-        if (!cancelled) {
-          setEditableParagraphs([]);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeDocBlob]);
+  }, [previewFullscreen, feedbackOpen, setPreviewFullscreen]);
 
   const clearFixedPreview = () => {
-    lastAiAnalysisRef.current = undefined;
-    setFixedBlob(null);
-    setAfterReport(null);
-    setLastAutoFixStats(null);
+    clearWorkspaceFixedPreview();
     setSortingBibliography(false);
     setRenumberingCaptions(false);
     setConvertingTocFields(false);
-    setTocFieldNotice(null);
-    setCaptionRenumberNotice(null);
-    setEditHistory([]);
-    setRedoHistory([]);
-    setFixedDone(false);
-    setAiResultStatus(null);
     setFixingLabel(null);
-    setShowWordChecklist(false);
     setFocusParagraphRequest(null);
     setPdfProgress(null);
-    setResultTab("audit");
-    setPreviewFullscreen(false);
-  };
-
-  const refreshAfterAudit = async (targetBlob: Blob, activeFile: File) => {
-    const runId = ++afterAuditRunIdRef.current;
-    try {
-      const auditedFile = new File([targetBlob], activeFile.name, {
-        type:
-          activeFile.type ||
-          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      });
-      const nextAfter = await auditDocx(auditedFile, rule, {
-        mode: processingMode,
-        ...(lastAiAnalysisRef.current
-          ? { aiAnalysis: lastAiAnalysisRef.current }
-          : {}),
-      });
-      if (afterAuditRunIdRef.current !== runId) return;
-      setAfterReport(nextAfter);
-    } catch {
-      // Abaikan kegagalan audit ulang sekunder
-    }
-  };
-
-  const runQualityChecks = async (targetBlob: Blob) => {
-    const runId = ++qualityRunIdRef.current;
-    setQualityLoading(true);
-    try {
-      const [ph, ca, cap, lists] = await Promise.all([
-        detectTemplatePlaceholders(targetBlob),
-        auditCitationsAndBibliography(targetBlob),
-        auditCaptions(targetBlob),
-        detectStaticWordLists(targetBlob),
-      ]);
-      if (qualityRunIdRef.current !== runId) return;
-      setPlaceholders(ph);
-      setCitationAudit(ca);
-      setCaptionAudit(cap);
-      setStaticTocSections(lists.staticSections);
-    } catch {
-      // Abaikan error analisis kualitas sekunder agar audit utama tetap berjalan
-    } finally {
-      if (qualityRunIdRef.current === runId) {
-        setQualityLoading(false);
-      }
-    }
   };
 
   const handleApplySurgicalEdit = async (edit: SurgicalEdit) => {
-    const baseBlob = fixedBlob ?? file;
-    if (!baseBlob) return;
-    const nextBlob = await applySurgicalEdit(baseBlob, edit, rule);
-    setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
-    setRedoHistory([]);
-    setFixedBlob(nextBlob);
-    void runQualityChecks(nextBlob);
-    if (file && fixedBlob) {
-      void refreshAfterAudit(nextBlob, file);
-    }
+    await applySurgicalEditToWorkspace(edit);
   };
 
   const handleApplyEditorialWarningAction = async (
@@ -398,42 +289,9 @@ export default function HomePage() {
     }
   };
 
-  const handleUndoEdit = () => {
-    const currentBlob = fixedBlob ?? file;
-    if (editHistory.length === 0 || !currentBlob) return;
-    const previousBlob = editHistory[editHistory.length - 1];
-    setEditHistory((prev) => prev.slice(0, -1));
-    setRedoHistory((prev) => [...prev.slice(-14), currentBlob]);
-    setFixedBlob(previousBlob);
-    void runQualityChecks(previousBlob);
-    if (file && fixedBlob) {
-      void refreshAfterAudit(previousBlob, file);
-    }
-  };
+  const handleUndoEdit = undoEdit;
 
-  const handleRedoEdit = () => {
-    const currentBlob = fixedBlob ?? file;
-    if (redoHistory.length === 0 || !currentBlob) return;
-    const nextBlob = redoHistory[redoHistory.length - 1];
-    setRedoHistory((prev) => prev.slice(0, -1));
-    setEditHistory((prev) => [...prev.slice(-14), currentBlob]);
-    setFixedBlob(nextBlob);
-    void runQualityChecks(nextBlob);
-    if (file && fixedBlob) {
-      void refreshAfterAudit(nextBlob, file);
-    }
-  };
-
-  const commitHistoryBlobEdit = (baseBlob: Blob, nextBlob: Blob) => {
-    setEditHistory((prev) => [...prev.slice(-14), baseBlob]);
-    setRedoHistory([]);
-    setFixedBlob(nextBlob);
-    setFixedDone(true);
-    void runQualityChecks(nextBlob);
-    if (file) {
-      void refreshAfterAudit(nextBlob, file);
-    }
-  };
+  const handleRedoEdit = redoEdit;
 
   const handleSortBibliography = async () => {
     const baseBlob = fixedBlob ?? file;
@@ -645,17 +503,6 @@ export default function HomePage() {
     }
   };
 
-  const triggerDocxDownload = (blob: Blob, downloadName: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = downloadName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
-
   const handleFixTemplate = async () => {
     if (!templateFile) return;
     setFixingTemplate(true);
@@ -721,9 +568,7 @@ export default function HomePage() {
   };
 
   const handleDownloadFixedDocx = () => {
-    if (!fixedBlob || !file) return;
-    triggerDocxDownload(fixedBlob, `${getCleanDocxBaseName(file.name)}_rapi.docx`);
-    setShowWordChecklist(true);
+    downloadFixedDocx();
   };
 
   const handleDownloadPdf = async () => {
@@ -1016,20 +861,15 @@ export default function HomePage() {
 
   const handleReset = () => {
     cancelPendingOperations();
-    clearFixedPreview();
-    setFile(null);
-    setReport(null);
-    setPlaceholders([]);
-    setCitationAudit(null);
-    setCaptionAudit(null);
-    setStaticTocSections([]);
-    setEditableParagraphs([]);
-    setParaphraseDraft(null);
-    setTocFieldNotice(null);
-    setCaptionRenumberNotice(null);
+    resetWorkspace();
+    setSortingBibliography(false);
+    setRenumberingCaptions(false);
+    setConvertingTocFields(false);
+    setFixingLabel(null);
+    setFocusParagraphRequest(null);
+    setPdfProgress(null);
     setFeedbackOpen(false);
     setError(null);
-    setFixedDone(false);
     if (inputRef.current) inputRef.current.value = "";
   };
 
@@ -1089,18 +929,7 @@ export default function HomePage() {
 
   const isAwaitingTemplate = ruleSourceTab === "template" && !templateAnalysis;
 
-  useEffect(() => {
-    const handleGlobalKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", handleGlobalKeyDown);
-    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, []);
-
-  const navigateToSection = (section: MobileNavSection) => {
+  const navigateToSection = (section: "aturan" | "upload" | "audit" | "preview") => {
     if (section === "audit" && report) {
       setResultTab("audit");
     } else if (section === "preview" && (fixedBlob || file)) {
@@ -1119,26 +948,6 @@ export default function HomePage() {
     });
   };
 
-  const hasPreviewContent = Boolean(fixedBlob ?? file);
-  const activeEditableParagraphs = activeDocBlob ? editableParagraphs : [];
-  const activeAuditReport = afterReport ?? report;
-  const auditSummaryText = activeAuditReport
-    ? [
-        `Aturan: ${rule.name} (${activeRuleModeLabel}).`,
-        `Skor format: ${activeAuditReport.score}% (${activeAuditReport.passedChecks}/${activeAuditReport.totalChecks} kriteria).`,
-        `Statistik: ${activeAuditReport.stats.paragraphCount} paragraf, ${activeAuditReport.stats.sectionCount} section, ${activeAuditReport.stats.detectedPaper}.`,
-        placeholders.length > 0 ? `Placeholder terdeteksi: ${placeholders.length}.` : null,
-        citationAudit && citationAudit.missingFromBibliography.length > 0
-          ? `Sitasi belum ada di Daftar Pustaka: ${citationAudit.missingFromBibliography.length}.`
-          : null,
-        captionAudit && captionAudit.sequenceIssues.length > 0
-          ? `Masalah urutan caption: ${captionAudit.sequenceIssues.length}.`
-          : null,
-      ]
-        .filter(Boolean)
-        .join(" ")
-    : undefined;
-
   const handleSendToParaphrase = ({
     paragraphIndex,
     text,
@@ -1147,185 +956,40 @@ export default function HomePage() {
     text: string;
   }) => {
     setPreviewFullscreen(false);
-    setStudioTab("paraphrase");
-    setParaphraseDraft({
-      paragraphIndex,
-      text,
-      nonce: Date.now(),
+    sendToParaphraser({ paragraphIndex, text });
+  };
+
+  const handleAutoFixActionRef = useRef<() => Promise<void> | void>(() => undefined);
+  const toggleAutoCorrectActionRef = useRef<() => Promise<void> | void>(() => undefined);
+  const navigateSectionActionRef = useRef<
+    (section: "aturan" | "upload" | "audit" | "preview") => void
+  >(() => undefined);
+
+  useEffect(() => {
+    handleAutoFixActionRef.current = handleAutoFix;
+    toggleAutoCorrectActionRef.current = () => {
+      setRuleSourceTab("template");
+      return handleToggleAutoCorrectTemplate(!autoCorrectTemplate);
+    };
+    navigateSectionActionRef.current = navigateToSection;
+  });
+
+  useEffect(() => {
+    registerHomeActions({
+      runAutoFix: () => handleAutoFixActionRef.current(),
+      toggleAutoCorrectMode: () => toggleAutoCorrectActionRef.current(),
+      canRunAutoFix: Boolean(file && !fixing && !isAwaitingTemplate),
+      canToggleAutoCorrect: !templateLoading,
+      navigateHomeSection: (section) => navigateSectionActionRef.current(section),
     });
-    navigateToSection("studio");
-  };
-
-  const handleStudioApplyEdit = async (edit: SurgicalEdit) => {
-    setStudioApplyingEdit(true);
-    try {
-      await handleApplySurgicalEdit(edit);
-    } finally {
-      setStudioApplyingEdit(false);
-    }
-  };
-
-  const commandItems: CommandPaletteItem[] = [
-    {
-      id: "nav-aturan",
-      group: "Navigasi",
-      label: "Lompat ke Aturan Format",
-      subtitle: "Langkah 1 · Pilih preset atau contoh template",
-      keywords: "aturan preset template margin font",
-      icon: "sliders",
-      onSelect: () => navigateToSection("aturan"),
-    },
-    {
-      id: "nav-upload",
-      group: "Navigasi",
-      label: "Lompat ke Upload Dokumen",
-      subtitle: "Langkah 2 · Pilih file .docx atau dokumen contoh",
-      keywords: "upload berkas file docx",
-      icon: "upload",
-      onSelect: () => navigateToSection("upload"),
-    },
-    {
-      id: "nav-audit",
-      group: "Navigasi",
-      label: "Lihat Hasil Audit",
-      subtitle: report
-        ? `Skor ${(afterReport ?? report).score}% · ${(afterReport ?? report).passedChecks}/${(afterReport ?? report).totalChecks} kriteria`
-        : "Unggah dokumen terlebih dahulu",
-      keywords: "skor temuan hasil audit",
-      disabled: !report,
-      icon: "audit",
-      onSelect: () => navigateToSection("audit"),
-    },
-    {
-      id: "nav-preview",
-      group: "Navigasi",
-      label: "Lihat Preview Dokumen",
-      subtitle: hasPreviewContent
-        ? "Pratinjau halaman, zoom, & Edit Cepat"
-        : "Unggah dokumen terlebih dahulu",
-      keywords: "preview pratinjau edit cepat zoom",
-      disabled: !hasPreviewContent,
-      icon: "preview",
-      onSelect: () => navigateToSection("preview"),
-    },
-    {
-      id: "act-autofix",
-      group: "Aksi Cepat",
-      label: "Jalankan Rapikan Otomatis (Auto-Fix)",
-      subtitle: file ? `Proses ${file.name}` : "Unggah dokumen terlebih dahulu",
-      keywords: "rapikan autofix perbaiki",
-      disabled: !file || fixing || isAwaitingTemplate,
-      icon: "sparkles",
-      onSelect: () => {
-        void handleAutoFix();
-      },
-    },
-    {
-      id: "act-fullscreen",
-      group: "Aksi Cepat",
-      label: "Buka Layar Penuh Preview",
-      subtitle: hasPreviewContent
-        ? "Perluas pratinjau ke layar penuh"
-        : "Unggah dokumen terlebih dahulu",
-      keywords: "fullscreen layar penuh",
-      disabled: !hasPreviewContent,
-      icon: "maximize",
-      onSelect: () => {
-        setResultTab("preview");
-        setPreviewFullscreen(true);
-      },
-    },
-    {
-      id: "act-download-docx",
-      group: "Aksi Cepat",
-      label: "Unduh .docx Hasil",
-      subtitle: fixedBlob
-        ? "Simpan file Word yang sudah dirapikan"
-        : "Jalankan Auto-Fix terlebih dahulu",
-      keywords: "download unduh simpan docx word",
-      disabled: !fixedBlob,
-      icon: "download",
-      onSelect: () => handleDownloadFixedDocx(),
-    },
-    {
-      id: "act-toggle-mode",
-      group: "Aksi Cepat",
-      label: autoCorrectTemplate
-        ? "Beralih ke Mode Murni (Ikuti Template)"
-        : "Beralih ke Mode Auto-Correct Struktur",
-      subtitle: `Saat ini: ${autoCorrectTemplate ? "Auto-Correct Aktif" : "Mode Murni"}`,
-      keywords: "mode murni autocorrect template struktur",
-      disabled: templateLoading,
-      icon: "toggle",
-      onSelect: () => {
-        setRuleSourceTab("template");
-        void handleToggleAutoCorrectTemplate(!autoCorrectTemplate);
-      },
-    },
-    {
-      id: "act-open-paraphrase",
-      group: "Aksi Cepat",
-      label: "Buka Parafrase Akademik",
-      subtitle: "Tulis ulang paragraf secara ilmiah & terapkan ke .docx",
-      keywords: "parafrase rewrite humanisasi akademik studio ai",
-      icon: "sparkles",
-      onSelect: () => {
-        setStudioTab("paraphrase");
-        navigateToSection("studio");
-      },
-    },
-    {
-      id: "act-open-plagiarism",
-      group: "Aksi Cepat",
-      label: "Jalankan Cek Plagiarisme",
-      subtitle: "Deteksi kemiripan internal, teks pembanding, & risiko sitasi AI",
-      keywords: "plagiarisme kemiripan similarity turnitin sitasi",
-      icon: "shield",
-      onSelect: () => {
-        setStudioTab("plagiarism");
-        navigateToSection("studio");
-      },
-    },
-    {
-      id: "act-open-aidetect",
-      group: "Aksi Cepat",
-      label: "Jalankan AI Detektor",
-      subtitle: "Analisis stilometri burstiness, TTR, & pola kalimat AI",
-      keywords: "ai detektor detector humanize chatgpt klise",
-      icon: "scan",
-      onSelect: () => {
-        setStudioTab("ai-detect");
-        navigateToSection("studio");
-      },
-    },
-    {
-      id: "act-open-chatbot",
-      group: "Aksi Cepat",
-      label: "Buka Chatbot Asisten Laporan",
-      subtitle: file ? `Tanya isi ${file.name} atau simulasi sidang` : "Konsultasi penulisan laporan ilmiah",
-      keywords: "chatbot tanya ai asisten sidang abstrak bab",
-      icon: "chat",
-      onSelect: () => setChatbotOpen(true),
-    },
-    ...FORMAT_PRESETS.map((presetItem) => ({
-      id: `preset-${presetItem.id}`,
-      group: "Preset Cepat" as const,
-      label: presetItem.name,
-      subtitle: presetItem.description,
-      keywords: `${presetItem.badge} ${presetItem.paper} ${presetItem.fontFamily}`,
-      icon: "preset" as const,
-      onSelect: () => {
-        setRuleSourceTab("preset");
-        handleRuleChange(presetItem);
-      },
-    })),
-  ];
+    return () => registerHomeActions(null);
+  }, [file, fixing, isAwaitingTemplate, templateLoading, registerHomeActions]);
 
   return (
     <main
       id="main-content"
       tabIndex={-1}
-      className="min-h-screen px-4 pt-8 pb-24 focus:outline-none sm:px-6 md:pb-8 lg:px-8"
+      className="min-h-screen px-4 pt-5 pb-24 focus:outline-none sm:px-6 md:pt-8 md:pb-10 lg:px-8"
     >
       <div className="mx-auto max-w-5xl">
         {/* Header */}
@@ -1343,18 +1007,6 @@ export default function HomePage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
-            <button
-              type="button"
-              onClick={() => setCommandPaletteOpen(true)}
-              aria-label="Buka Command Palette (Ctrl+K)"
-              className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 shadow-2xs transition-colors hover:border-indigo-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 sm:min-h-9"
-            >
-              <Search className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-              <span>Cari Aksi</span>
-              <kbd className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500">
-                Ctrl K
-              </kbd>
-            </button>
             <div className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 md:whitespace-nowrap">
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
               <span className="text-pretty">100% diproses di browser · Privasi aman</span>
@@ -1856,19 +1508,6 @@ export default function HomePage() {
             )}
           </div>
         </div>
-
-        <div id="section-studio" className="mt-6 scroll-mt-4">
-          <WritingToolsPanel
-            activeTab={studioTab}
-            onTabChange={setStudioTab}
-            editableParagraphs={activeEditableParagraphs}
-            fileName={file?.name ?? null}
-            canApplyToDoc={Boolean(fixedBlob)}
-            applyingEdit={studioApplyingEdit}
-            onApplySurgicalEdit={handleStudioApplyEdit}
-            paraphraseDraft={paraphraseDraft}
-          />
-        </div>
       </div>
 
       {previewFullscreen && file && (
@@ -1992,28 +1631,6 @@ export default function HomePage() {
         </div>
       )}
 
-      <ReportChatbotDrawer
-        open={chatbotOpen}
-        onOpenChange={setChatbotOpen}
-        hidden={previewFullscreen || commandPaletteOpen}
-        fileName={file?.name ?? null}
-        editableParagraphs={activeEditableParagraphs}
-        auditSummaryText={auditSummaryText}
-      />
-
-      <MobileBottomNav
-        hasReport={Boolean(report)}
-        hasPreview={hasPreviewContent}
-        resultTab={resultTab}
-        hidden={previewFullscreen || commandPaletteOpen || chatbotOpen}
-        onNavigate={navigateToSection}
-      />
-
-      <CommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        items={commandItems}
-      />
     </main>
   );
 }
