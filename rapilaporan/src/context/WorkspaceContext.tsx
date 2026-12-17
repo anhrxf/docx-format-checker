@@ -292,6 +292,8 @@ interface WorkspaceContextValue {
   registerHomeActions: (actions: HomeQuickActions | null) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  chatbotOpen: boolean;
+  setChatbotOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -343,6 +345,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [chatMessages, setChatMessages] = useState<StudioChatMessage[]>([]);
   const [homeActions, setHomeActions] = useState<HomeQuickActions | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [chatbotOpen, setChatbotOpen] = useState(false);
 
   const afterAuditRunIdRef = useRef(0);
   const qualityRunIdRef = useRef(0);
@@ -711,6 +714,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     registerHomeActions,
     commandPaletteOpen,
     setCommandPaletteOpen,
+    chatbotOpen,
+    setChatbotOpen,
   };
 
   return (

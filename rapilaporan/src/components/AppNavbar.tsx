@@ -6,7 +6,6 @@ import { usePathname, useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import {
   FileCheck2,
-  MessageSquare,
   ScanSearch,
   ShieldCheck,
   Sparkles,
@@ -17,6 +16,7 @@ import {
   CommandPalette,
   type CommandPaletteItem,
 } from "@/components/CommandPalette";
+import { ReportChatbotDrawer } from "@/components/ReportChatbotDrawer";
 
 const NAV_ROUTES: Array<{
   href: string;
@@ -42,12 +42,6 @@ const NAV_ROUTES: Array<{
     label: "AI Detektor",
     mobileLabel: "AI Cek",
     Icon: ScanSearch,
-  },
-  {
-    href: "/chatbot",
-    label: "Chatbot",
-    mobileLabel: "Chat",
-    Icon: MessageSquare,
   },
 ];
 
@@ -79,6 +73,11 @@ export function AppNavbar() {
     homeActions,
     commandPaletteOpen,
     setCommandPaletteOpen,
+    chatbotOpen,
+    setChatbotOpen,
+    chatMessages,
+    setChatMessages,
+    auditSummaryText,
   } = useWorkspace();
 
   useEffect(() => {
@@ -137,15 +136,15 @@ export function AppNavbar() {
       onSelect: () => router.push("/detektor-ai"),
     },
     {
-      id: "route-chatbot",
-      group: "Navigasi",
+      id: "act-open-chatbot",
+      group: "Aksi Cepat",
       label: "Buka Chatbot Asisten Laporan",
       subtitle: file
         ? `Tanya isi ${file.name} atau latihan pertanyaan sidang`
         : "Konsultasi penulisan laporan ilmiah",
       keywords: "chatbot tanya ai asisten sidang abstrak bab",
       icon: "chat",
-      onSelect: () => router.push("/chatbot"),
+      onSelect: () => setChatbotOpen(true),
     },
     {
       id: "act-autofix",
@@ -343,12 +342,12 @@ export function AppNavbar() {
       )}
 
       {/* Mobile Bottom Tab Bar */}
-      {!previewFullscreen && !commandPaletteOpen && (
+      {!previewFullscreen && !commandPaletteOpen && !chatbotOpen && (
         <nav
           aria-label="Navigasi cepat mobile"
           className="fixed inset-x-3 bottom-3 z-40 pb-[env(safe-area-inset-bottom)] md:hidden"
         >
-          <div className="grid grid-cols-5 gap-0.5 rounded-2xl border border-slate-200/90 bg-white/95 p-1 shadow-lg backdrop-blur-md">
+          <div className="grid grid-cols-4 gap-0.5 rounded-2xl border border-slate-200/90 bg-white/95 p-1 shadow-lg backdrop-blur-md">
             {NAV_ROUTES.map(({ href, mobileLabel, Icon }) => {
               const active = isRouteActive(pathname, href);
               return (
@@ -385,6 +384,18 @@ export function AppNavbar() {
           </div>
         </nav>
       )}
+
+      {/* Floating Chatbot Drawer */}
+      <ReportChatbotDrawer
+        open={chatbotOpen}
+        onOpenChange={setChatbotOpen}
+        hidden={previewFullscreen || commandPaletteOpen}
+        fileName={file?.name ?? null}
+        editableParagraphs={editableParagraphs}
+        auditSummaryText={auditSummaryText}
+        messages={chatMessages}
+        onMessagesChange={setChatMessages}
+      />
 
       {/* Global Command Palette */}
       <CommandPalette
