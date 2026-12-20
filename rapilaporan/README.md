@@ -1,36 +1,78 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# RapiLaporan
 
-## Getting Started
+Aplikasi Next.js untuk audit format, koreksi otomatis, parafrase akademik, pemeriksaan kemiripan, dan deteksi indikasi teks AI pada dokumen `.docx`.
 
-First, run the development server:
+## Ringkas fitur
+
+- Audit format dan preset akademik.
+- Ekstraksi aturan dari template `.docx`.
+- Perbaikan OOXML, undo/redo, pratinjau, dan ekspor PDF/DOCX.
+- Parafrase akademik, humanisasi, dan bahasa Inggris akademik.
+- Pemeriksaan kemiripan internal dan pembanding.
+- Analisis stilometri untuk indikasi teks AI.
+- Chatbot/asisten laporan berbasis konteks dokumen.
+
+## Mulai
+
+Persyaratan: Node.js 20+.
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Buka `http://localhost:3000`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Build dan pemeriksaan
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+npm run build
+npm start
+npm run lint
+npm test
+npm run eval:ai
+```
 
-## Learn More
+Untuk evaluasi AI live:
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+npm run eval:ai -- --live
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Environment variable
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Fitur AI dapat dikonfigurasi dari `.env.local`, `.env`, atau `.env` di direktori induk proyek.
 
-## Deploy on Vercel
+```dotenv
+GEMINI_API_KEY=your_api_key
+# GEMINI_API_KEYS=key_1,key_2
+# GEMINI_API_TIER=free
+# GEMINI_STRUCTURAL_MODEL=gemini-3.7-flash
+# GEMINI_BATCH_MODEL=gemini-3.5-flash-lite
+# GEMINI_USE_VERTEX=true
+# NEXT_PUBLIC_FEEDBACK_URL=https://example.com/feedback
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Gunakan `GEMINI_API_KEYS` untuk rotasi beberapa key. Jangan commit kredensial atau file environment yang berisi secret.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Route
+
+- `/`: format checker dan auto-fix.
+- `/parafrase`: parafrase akademik.
+- `/plagiarisme`: pemeriksaan kemiripan.
+- `/detektor-ai`: deteksi indikasi teks AI.
+
+## Struktur source
+
+```text
+src/
+├── app/         Route halaman dan API
+├── components/  Komponen UI
+├── context/     State workspace lintas route
+├── lib/         Engine DOCX, preset, PDF, dan analisis
+└── types/       Tipe data bersama
+```
+
+## Catatan penggunaan
+
+Dokumen diproses melalui browser dan layanan Next.js. Hasil deteksi AI atau plagiarisme bersifat indikatif dan tetap memerlukan peninjauan manusia.
